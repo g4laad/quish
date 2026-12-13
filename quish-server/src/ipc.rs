@@ -149,6 +149,12 @@ pub fn env_bool(key: &str) -> bool {
     matches!(std::env::var(key).as_deref(), Ok("true"))
 }
 
+/// Correlates a packet and its SCM_RIGHTS payload with one outstanding RPC.
+pub(crate) type Packet<T> = (u64, T);
+pub(crate) const AUTH_LIMIT: usize = 8;
+pub(crate) const SPAWN_LIMIT: usize = 32;
+pub(crate) const WAIT_LIMIT: usize = 128;
+
 /// Control-channel request (worker → monitor).
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub enum Request {
@@ -169,8 +175,7 @@ pub enum Request {
     SpawnShell { conn_id: u64, term: String },
     /// Run a command for `conn_id`'s authed user (response passes stdin/out/err fds).
     SpawnExec { conn_id: u64, command: String },
-    /// Collect a finished session's exit code, or return `Pending` without
-    /// interrupting a live session.
+    /// Defer the reply until exit; signals and cancellation remain available.
     Status { session_id: u64 },
     /// Relinquish a session and request asynchronous teardown if still live.
     Terminate { session_id: u64 },
@@ -212,8 +217,6 @@ pub enum Response {
     Challenge { challenge: quish_proto::Challenge },
     /// Session spawned; any fds ride alongside via `SCM_RIGHTS`.
     Spawned { session_id: u64 },
-    /// The session hasn't finished yet; retry `Status` later.
-    Pending,
     /// Collected exit code.
     Exited(i32),
     /// Request could not be served.
@@ -245,6 +248,7 @@ pub async fn ctrl_send<T: Serialize>(
     fds: &[BorrowedFd<'_>],
 ) -> Result<()> {
     let bytes = postcard::to_stdvec(msg).context("encode ipc")?;
+    anyhow::ensure!(bytes.len() <= IPC_CAP, "control message too large");
     let iov = [IoSlice::new(&bytes)];
     let mut anc_buf = [0u8; ANC_CAP];
     let mut anc = AncillaryMessageWriter::new(&mut anc_buf);

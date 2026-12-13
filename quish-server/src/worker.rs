@@ -3,6 +3,7 @@
 //! and never spawns sessions itself — it RPCs the monitor and pumps the returned
 //! fds. Auth verdicts are the monitor's; the worker only sees allow/deny.
 
+use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use rustls::SignatureScheme;
 use rustls::pki_types::CertificateDer;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_seqpacket::UnixSeqpacket;
 use tracing::info;
 
@@ -112,32 +113,106 @@ impl ResolvesServerCert for SingleCert {
     }
 }
 
-/// The worker's serialized RPC client to the monitor.
+type Reply = (Response, Vec<OwnedFd>);
+
+struct Pending {
+    reply: oneshot::Sender<Reply>,
+    // Cancellation after send must not free capacity until the reply arrives.
+    _permit: OwnedSemaphorePermit,
+}
+
 pub struct MonitorClient {
-    // A caller must always consume its reply before releasing this lock.
-    sock: Arc<Mutex<UnixSeqpacket>>,
+    outgoing: mpsc::Sender<(Request, Pending)>,
+    auth: Arc<Semaphore>,
+    spawns: Arc<Semaphore>,
+    waits: Arc<Semaphore>,
+    urgent: Arc<Semaphore>,
     pub fail_delay: Duration,
 }
 
 impl MonitorClient {
-    fn new(sock: UnixSeqpacket) -> Self {
+    pub(crate) fn new(sock: UnixSeqpacket) -> Self {
+        let (outgoing, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            if let Err(error) = Self::route(sock, rx).await {
+                tracing::warn!(%error, "monitor control channel failed");
+            }
+        });
         Self {
-            sock: Arc::new(Mutex::new(sock)),
+            outgoing,
+            auth: Arc::new(Semaphore::new(ipc::AUTH_LIMIT)),
+            spawns: Arc::new(Semaphore::new(ipc::SPAWN_LIMIT)),
+            waits: Arc::new(Semaphore::new(ipc::WAIT_LIMIT)),
+            urgent: Arc::new(Semaphore::new(32)),
             fail_delay: crate::FAIL_DELAY,
         }
     }
 
-    async fn call(&self, req: &Request) -> Result<(Response, Vec<OwnedFd>)> {
-        let sock = self.sock.lock().await;
-        Self::exchange(&sock, req).await
+    async fn route(sock: UnixSeqpacket, mut rx: mpsc::Receiver<(Request, Pending)>) -> Result<()> {
+        // Both halves run in this task. Never hold the map across socket I/O.
+        // On either half's failure dropping the map and queue wakes every caller.
+        let pending = std::sync::Mutex::new(HashMap::<u64, Pending>::new());
+        let writer = async {
+            let mut id = 0u64;
+            while let Some((request, caller)) = rx.recv().await {
+                if caller.reply.is_closed() {
+                    continue;
+                }
+                id = id.checked_add(1).context("control request ID exhausted")?;
+                let bytes =
+                    postcard::to_stdvec(&(id, request)).context("encode control request")?;
+                if bytes.len() > ipc::IPC_CAP {
+                    let _ = caller.reply.send((Response::Failed, Vec::new()));
+                    continue;
+                }
+                pending.lock().unwrap().insert(id, caller);
+                sock.send(&bytes).await.context("send control request")?;
+            }
+            Ok(())
+        };
+        let reader = async {
+            loop {
+                let ipc::Recv::Msg((id, response), fds) =
+                    ipc::ctrl_recv::<ipc::Packet<Response>>(&sock).await?
+                else {
+                    bail!("monitor closed or malformed control channel")
+                };
+                if let Some(caller) = pending.lock().unwrap().remove(&id) {
+                    let _ = caller.reply.send((response, fds));
+                } else {
+                    tracing::warn!(id, "unknown monitor reply");
+                }
+            }
+        };
+        tokio::select! { result = writer => result, result = reader => result }
     }
 
-    async fn exchange(sock: &UnixSeqpacket, req: &Request) -> Result<(Response, Vec<OwnedFd>)> {
-        ipc::ctrl_send(sock, req, &[]).await?;
-        match ipc::ctrl_recv::<Response>(sock).await? {
-            ipc::Recv::Msg(resp, fds) => Ok((resp, fds)),
-            ipc::Recv::Bad | ipc::Recv::Closed => bail!("monitor closed control channel"),
-        }
+    async fn exchange(&self, req: Request, permit: OwnedSemaphorePermit) -> Result<Reply> {
+        let (reply, result) = oneshot::channel();
+        self.outgoing
+            .send((
+                req,
+                Pending {
+                    reply,
+                    _permit: permit,
+                },
+            ))
+            .await
+            .map_err(|_| anyhow::anyhow!("monitor disconnected"))?;
+        result.await.context("monitor disconnected")
+    }
+
+    pub(crate) async fn call(&self, req: Request) -> Result<Reply> {
+        let slots = match &req {
+            Request::Authenticate { .. } => &self.auth,
+            Request::Status { .. } => &self.waits,
+            Request::Close { .. } | Request::Signal { .. } | Request::Terminate { .. } => {
+                &self.urgent
+            }
+            _ => &self.spawns,
+        };
+        let permit = slots.clone().acquire_owned().await?;
+        self.exchange(req, permit).await
     }
 
     pub async fn authenticate(
@@ -155,11 +230,7 @@ impl MonitorClient {
             channel_binding: conn.channel_binding,
             challenge_answer: answer.cloned(),
         };
-        // Request tasks can be aborted at connection close. Once sent, the
-        // reply belongs to this RPC, not to the next socket lock holder.
-        let sock = self.sock.clone().lock_owned().await;
-        let reply = tokio::spawn(async move { Self::exchange(&sock, &req).await }).await??;
-        match reply.0 {
+        match self.call(req).await?.0 {
             Response::Verdict(true) => Ok(AuthOutcome::Allow),
             Response::Verdict(false) => Ok(AuthOutcome::Deny),
             Response::Challenge { challenge } => Ok(AuthOutcome::Challenge(challenge)),
@@ -172,11 +243,11 @@ impl MonitorClient {
         request: Request,
     ) -> Result<(Session, [OwnedFd; N])> {
         let client = self.clone();
-        let sock = self.sock.clone().lock_owned().await;
+        let permit = self.spawns.clone().acquire_owned().await?;
         // Install the guard *inside* the independent RPC task. If the caller
         // vanishes during spawn, dropping the undelivered result cancels it.
         tokio::spawn(async move {
-            let (response, fds) = Self::exchange(&sock, &request).await?;
+            let (response, fds) = client.exchange(request, permit).await?;
             let Response::Spawned { session_id } = response else {
                 bail!("monitor refused session");
             };
@@ -200,48 +271,109 @@ impl MonitorClient {
         self: Arc<Self>,
         session_id: u64,
         mut signals: mpsc::Receiver<quish_proto::Signal>,
-        mut ready: oneshot::Receiver<()>,
+        ready: oneshot::Receiver<()>,
     ) -> Result<i32> {
-        let mut polling = false;
-        let mut next = tokio::time::Instant::now();
+        let wait = async {
+            ready.await.context("session cancelled before collection")?;
+            self.call(Request::Status { session_id }).await
+        };
+        tokio::pin!(wait);
         let result = loop {
             tokio::select! {
                 signal = signals.recv() => {
                     let Some(signal) = signal else { break Err(anyhow::anyhow!("session cancelled")) };
-                    match self.call(&Request::Signal {session_id, signal}).await {
+                    match self.call(Request::Signal {session_id, signal}).await {
                         Ok((Response::Closed, _)) => {}
                         Ok(_) => break Err(anyhow::anyhow!("monitor rejected signal")),
                         Err(e) => break Err(e),
                     }
                 }
-                start = &mut ready, if !polling => {
-                    if start.is_err() { break Err(anyhow::anyhow!("session cancelled before collection")); }
-                    polling = true;
-                }
-                _ = tokio::time::sleep_until(next), if polling => {
-                    match self.call(&Request::Status {session_id}).await {
+                reply = &mut wait => {
+                    match reply {
                         Ok((Response::Exited(code), _)) => return Ok(code),
-                        Ok((Response::Pending, _)) => {
-                            next = tokio::time::Instant::now() + Duration::from_millis(25);
-                        }
                         Ok(_) => break Err(anyhow::anyhow!("session status unavailable")),
                         Err(e) => break Err(e),
                     }
                 }
             }
         };
-        let _ = self.call(&Request::Terminate { session_id }).await;
+        let _ = self.call(Request::Terminate { session_id }).await;
         result
     }
 
     pub async fn close(&self, conn_id: u64) {
-        let _ = self.call(&Request::Close { conn_id }).await;
+        let _ = self.call(Request::Close { conn_id }).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn receive(sock: &UnixSeqpacket) -> ipc::Packet<Request> {
+        let ipc::Recv::Msg(packet, _) = ipc::ctrl_recv(sock).await.unwrap() else {
+            panic!("missing request");
+        };
+        packet
+    }
+
+    #[tokio::test]
+    async fn reversed_replies_keep_their_descriptors_and_disconnect_fails_pending() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = MonitorClient::new(worker);
+            let request = async |conn_id| {
+                let (reply, mut fds) = client
+                    .call(Request::SpawnTransfer {
+                        conn_id,
+                        path: "file".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(reply, Response::Spawned {session_id} if session_id == conn_id));
+                let mut byte = [0];
+                UnixStream::from(fds.pop().unwrap())
+                    .read_exact(&mut byte)
+                    .unwrap();
+                assert_eq!(byte[0], conn_id as u8);
+            };
+            let serve = async move {
+                let packets = [receive(&monitor).await, receive(&monitor).await];
+                for (id, req) in packets.into_iter().rev() {
+                    let Request::SpawnTransfer { conn_id, .. } = req else {
+                        panic!()
+                    };
+                    let (mut tx, rx) = UnixStream::pair().unwrap();
+                    tx.write_all(&[conn_id as u8]).unwrap();
+                    ipc::ctrl_send(&monitor, &(0u64, Response::Failed), &[rx.as_fd()])
+                        .await
+                        .unwrap();
+                    ipc::ctrl_send(
+                        &monitor,
+                        &(
+                            id,
+                            Response::Spawned {
+                                session_id: conn_id,
+                            },
+                        ),
+                        &[rx.as_fd()],
+                    )
+                    .await
+                    .unwrap();
+                }
+                receive(&monitor).await;
+            };
+            let calls = async {
+                tokio::join!(request(1), request(2));
+                assert!(client.call(Request::Close { conn_id: 1 }).await.is_err());
+            };
+            tokio::join!(serve, calls);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn cancelled_spawn_collects_late_reply_before_sibling_rpc() {
@@ -260,32 +392,33 @@ mod tests {
                         .await
                 }
             });
-            assert!(matches!(
-                ipc::ctrl_recv::<Request>(&monitor).await.unwrap(),
-                ipc::Recv::Msg(Request::SpawnMkdir { .. }, _)
-            ));
+            let (id, req) = receive(&monitor).await;
+            assert!(matches!(req, Request::SpawnMkdir { .. }));
             spawning.abort();
             assert!(matches!(spawning.await, Err(e) if e.is_cancelled()));
             let sibling =
-                tokio::spawn(async move { client.call(&Request::Status { session_id: 2 }).await });
-            ipc::ctrl_send(&monitor, &Response::Spawned { session_id: 1 }, &[])
+                tokio::spawn(async move { client.call(Request::Status { session_id: 2 }).await });
+            ipc::ctrl_send(&monitor, &(id, Response::Spawned { session_id: 1 }), &[])
                 .await
                 .unwrap();
             let mut terminated = false;
             let mut collected = false;
             for _ in 0..2 {
-                let response = match ipc::ctrl_recv::<Request>(&monitor).await.unwrap() {
-                    ipc::Recv::Msg(Request::Terminate { session_id: 1 }, _) => {
+                let (id, req) = receive(&monitor).await;
+                let response = match req {
+                    Request::Terminate { session_id: 1 } => {
                         terminated = true;
                         Response::Closed
                     }
-                    ipc::Recv::Msg(Request::Status { session_id: 2 }, _) => {
+                    Request::Status { session_id: 2 } => {
                         collected = true;
                         Response::Exited(37)
                     }
                     _ => panic!("unexpected session request"),
                 };
-                ipc::ctrl_send(&monitor, &response, &[]).await.unwrap();
+                ipc::ctrl_send(&monitor, &(id, response), &[])
+                    .await
+                    .unwrap();
             }
             assert!(terminated && collected);
             assert!(matches!(
@@ -306,11 +439,9 @@ mod tests {
         let supervisor = tokio::spawn(client.supervise(7, rx, ready));
         drop(collect);
         tokio::time::timeout(Duration::from_secs(2), async {
-            assert!(matches!(
-                ipc::ctrl_recv::<Request>(&monitor).await.unwrap(),
-                ipc::Recv::Msg(Request::Terminate { session_id: 7 }, _)
-            ));
-            ipc::ctrl_send(&monitor, &Response::Closed, &[])
+            let (id, req) = receive(&monitor).await;
+            assert!(matches!(req, Request::Terminate { session_id: 7 }));
+            ipc::ctrl_send(&monitor, &(id, Response::Closed), &[])
                 .await
                 .unwrap();
             assert!(supervisor.await.unwrap().is_err());
