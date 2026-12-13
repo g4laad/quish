@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# One-shot local runner for the privsep e2e harness (mirrors the CI job).
-# Uses sudo podman for reliable chroot/setuid; drop sudo if your podman is rootful.
+# Run rootless by default. For rootful Podman, invoke this script with sudo.
 cd "$(dirname "$0")/../.."
-sudo podman build -t quish-privsep-e2e -f dist/test/Containerfile .
-sudo podman run --rm quish-privsep-e2e
+podman build -t quish-privsep-e2e -f dist/test/Containerfile .
+podman run --rm quish-privsep-e2e
