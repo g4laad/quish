@@ -801,7 +801,7 @@ fn spawn_mkdir(user: &str, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 0]
     Ok((child, []))
 }
 
-/// Spawn an upload helper; the worker writes the file contents to its stdin.
+/// Spawn an upload helper; stdin carries framed chunks and a counted commit.
 fn spawn_transfer_write(user: &str, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 1])> {
     let u = crate::privdrop::lookup_user(user)?;
     let mut child = session_command(&u)

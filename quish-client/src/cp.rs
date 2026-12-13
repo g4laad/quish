@@ -141,19 +141,6 @@ fn local_basename(src: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
-/// The `.<final-name>.quish-part` temp path next to a download destination.
-fn part_path(final_path: &std::path::Path) -> std::path::PathBuf {
-    let name = final_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_string());
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    parent.join(format!(".{name}.quish-part"))
-}
-
 /// Resolve a cp remote spec (`user`/`host` + `--port`) through the config
 /// aliases (the same merge matrix as the connect path), and compute the
 /// identity chain (`-i` flag → block identity → `[defaults]` identity → none).
@@ -342,9 +329,7 @@ fn collect_dir(dir: &std::path::Path, rel: String, walk: &mut Walk) -> Result<()
     Ok(())
 }
 
-/// Download `remote` to `final_path`: write incoming `Data` frames to a temp
-/// file `.<name>.quish-part` beside the destination, then rename only after
-/// `ExitStatus(0)`, clean FIN and a successful local flush.
+/// Download `remote` to `final_path` without exposing partial contents.
 async fn download_one(
     send_request: &mut crate::SendRequest,
     target: &crate::Target,
@@ -352,38 +337,42 @@ async fn download_one(
     remote: &str,
     final_path: &std::path::Path,
 ) -> Result<i32> {
-    let (send, recv) = crate::open_channel(send_request, target, authorization).await?;
+    let open = ChannelOpen::ReadFile {
+        path: remote.to_string(),
+    };
+    let (send, recv) = crate::open_channel(send_request, target, authorization, &open).await?;
     let mut writer = crate::ChannelWriter::new(send);
-    writer
-        .send(&ChannelOpen::ReadFile {
-            path: remote.to_string(),
-        })
-        .await
-        .context("sending ReadFile open")?;
+    writer.send(&open).await.context("sending ReadFile open")?;
     writer.finish().await?;
 
-    let temp_path = part_path(final_path);
-    let mut file = std::fs::File::create(&temp_path)
-        .with_context(|| format!("creating temp file {}", temp_path.display()))?;
     let mut reader = crate::ChannelFrameReader::new(recv);
-    let result = receive_transfer(async || reader.next().await, Some(&mut file))
+    let code = receive_download(async || reader.next().await, final_path)
         .await
-        .with_context(|| format!("download of {remote}"));
-    drop(file);
-    let result = match result {
-        Ok(0) => std::fs::rename(&temp_path, final_path)
-            .with_context(|| format!("renaming to {}", final_path.display()))
-            .map(|()| 0),
-        Ok(code) => {
-            eprintln!("quish: download of {remote} failed (status {code})");
-            Ok(code)
-        }
-        Err(e) => Err(e),
-    };
-    if !matches!(result, Ok(0)) {
-        let _ = std::fs::remove_file(&temp_path);
+        .with_context(|| format!("download of {remote} to {}", final_path.display()))?;
+    if code != 0 {
+        eprintln!("quish: download of {remote} failed (status {code})");
     }
-    result
+    Ok(code)
+}
+
+/// Keep the cleanup guard across awaits. Only a flushed file with status 0
+/// and clean FIN may replace the destination.
+async fn receive_download(
+    next: impl AsyncFnMut() -> Result<Option<ChannelMessage>>,
+    final_path: &std::path::Path,
+) -> Result<i32> {
+    let parent = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).context("staging download")?;
+    let code = receive_transfer(next, Some(file.as_file_mut())).await?;
+    if code == 0 {
+        file.persist(final_path)
+            .map_err(|e| e.error)
+            .context("publishing download")?;
+    }
+    Ok(code)
 }
 
 /// Upload the regular file `local` to `remote`, sending its mode (`& 0o777`) in
@@ -404,31 +393,37 @@ async fn upload_one(
 
     let mut file =
         std::fs::File::open(local).with_context(|| format!("opening {}", local.display()))?;
-    let (send, recv) = crate::open_channel(send_request, target, authorization).await?;
+    let open = ChannelOpen::WriteFile {
+        path: remote.to_string(),
+        mode,
+    };
+    let (send, recv) = crate::open_channel(send_request, target, authorization, &open).await?;
     let mut writer = crate::ChannelWriter::new(send);
-    writer
-        .send(&ChannelOpen::WriteFile {
-            path: remote.to_string(),
-            mode,
-        })
-        .await
-        .context("sending WriteFile open")?;
+    writer.send(&open).await.context("sending WriteFile open")?;
 
+    let mut bytes = 0u64;
     let mut buf = vec![0u8; 32 * 1024];
     while let Some(data) = crate::read_chunk(&mut file, &mut buf)
         .with_context(|| format!("reading {}", local.display()))?
     {
+        bytes += data.len() as u64;
         writer
             .send(&ChannelMessage::Data(data))
             .await
             .context("sending upload data")?;
     }
-    writer.finish().await.context("finishing upload send")?;
+    writer
+        .send(&ChannelMessage::UploadEnd { bytes })
+        .await
+        .context("sending upload-end")?;
 
+    // Once FIN is attempted the server may publish even if its reply is lost.
+    let unknown = || format!("upload outcome unknown for {remote}");
+    writer.finish().await.with_context(unknown)?;
     let mut reader = crate::ChannelFrameReader::new(recv);
     receive_transfer(async || reader.next().await, None)
         .await
-        .with_context(|| format!("upload of {remote}"))
+        .with_context(unknown)
 }
 
 /// Create the single remote directory `remote` (mode `& 0o777`); the client
@@ -440,15 +435,13 @@ async fn mkdir_one(
     remote: &str,
     mode: u32,
 ) -> Result<i32> {
-    let (send, recv) = crate::open_channel(send_request, target, authorization).await?;
+    let open = ChannelOpen::MkDir {
+        path: remote.to_string(),
+        mode,
+    };
+    let (send, recv) = crate::open_channel(send_request, target, authorization, &open).await?;
     let mut writer = crate::ChannelWriter::new(send);
-    writer
-        .send(&ChannelOpen::MkDir {
-            path: remote.to_string(),
-            mode,
-        })
-        .await
-        .context("sending MkDir open")?;
+    writer.send(&open).await.context("sending MkDir open")?;
     writer.finish().await.context("finishing mkdir send")?;
 
     let mut reader = crate::ChannelFrameReader::new(recv);
@@ -529,6 +522,100 @@ async fn receive_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_partial_download_removes_only_its_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        std::fs::write(&dst, b"old").unwrap();
+        let mode = dst.metadata().unwrap().permissions().mode();
+        {
+            let mut chunk = Some(ChannelMessage::Data(b"partial".to_vec()));
+            let mut download = std::pin::pin!(receive_download(
+                async || match chunk.take() {
+                    Some(data) => Ok(Some(data)),
+                    None => std::future::pending().await,
+                },
+                &dst,
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(download.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+        }
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        assert_eq!(dst.metadata().unwrap().permissions().mode(), mode);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_or_nonzero_status_leaves_the_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        std::fs::write(&dst, b"old").unwrap();
+        let mode = dst.metadata().unwrap().permissions().mode();
+        for status in [None, Some(37)] {
+            let mut frames = [
+                Some(ChannelMessage::Data(b"partial".to_vec())),
+                status.map(ChannelMessage::ExitStatus),
+                None,
+            ]
+            .into_iter();
+            let result = receive_download(async || Ok(frames.next().unwrap()), &dst).await;
+            match status {
+                None => assert!(result.is_err()),
+                Some(code) => assert_eq!(result.unwrap(), code),
+            }
+            assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+            assert_eq!(dst.metadata().unwrap().permissions().mode(), mode);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_download_rename_cleans_up_while_error_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        std::fs::create_dir(&dst).unwrap();
+        let mut status = Some(ChannelMessage::ExitStatus(0));
+        let err = receive_download(async || Ok(status.take()), &dst)
+            .await
+            .unwrap_err();
+        assert!(dst.is_dir());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::IsADirectory
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_publish_only_whole_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        std::fs::write(&dst, b"old").unwrap();
+        let download = async |data: &[u8]| {
+            let mut frames = [
+                ChannelMessage::Data(data.to_vec()),
+                ChannelMessage::Data(data.to_vec()),
+                ChannelMessage::ExitStatus(0),
+            ]
+            .into_iter();
+            receive_download(
+                async || {
+                    tokio::task::yield_now().await;
+                    Ok(frames.next())
+                },
+                &dst,
+            )
+            .await
+        };
+        let (first, second) = tokio::join!(download(b"abc"), download(b"x"));
+        assert_eq!(first.unwrap(), 0);
+        assert_eq!(second.unwrap(), 0);
+        let contents = std::fs::read(dst).unwrap();
+        assert!(contents == b"abcabc" || contents == b"xx");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 
     #[tokio::test]
     async fn download_requires_status_after_data() {

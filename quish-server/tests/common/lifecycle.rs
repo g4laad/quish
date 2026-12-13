@@ -116,9 +116,19 @@ impl Client {
             .send_request(self.request.clone())
             .await
             .unwrap();
+        let response = stream.recv_response().await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let requested = self
+            .request
+            .headers()
+            .get(quish_proto::HEADER_CAPABILITIES)
+            .is_some_and(|v| v.to_str().is_ok_and(quish_proto::has_upload_end));
         assert_eq!(
-            stream.recv_response().await.unwrap().status(),
-            http::StatusCode::OK
+            response
+                .headers()
+                .get(quish_proto::HEADER_CAPABILITIES)
+                .map(|v| v.to_str().unwrap()),
+            requested.then_some(quish_proto::CAP_UPLOAD_END)
         );
         stream
             .send_data(encode(&open).unwrap().into())
@@ -273,64 +283,149 @@ async fn signal_reaches_command_after_output_eof() {
     .await;
 }
 
+pub(super) fn assert_source_error(
+    dest: &std::path::Path,
+    body: &[u8],
+    upload: impl FnOnce(&str) -> std::process::Output,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = || std::fs::metadata(dest).unwrap().permissions().mode();
+    let before = mode();
+    // Linux permits opening this regular file, but reading address zero fails.
+    let out = upload("/proc/self/mem");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reading /proc/self/mem"),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read(dest).unwrap(), body);
+    assert_eq!(mode(), before);
+}
+
+async fn reject_upload(mut stream: Channel) {
+    let mut response = quish_proto::FrameDecoder::default();
+    while let Ok(Some(chunk)) = stream.recv_data().await {
+        response.feed(chunk);
+        while let Some(body) = response.next_frame().unwrap() {
+            assert_ne!(
+                decode::<ChannelMessage>(&body).unwrap(),
+                ChannelMessage::ExitStatus(0)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore]
-async fn interrupted_upload_never_acknowledges_success() {
-    use std::os::unix::fs::PermissionsExt;
+async fn transactional_upload() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     bounded(async {
         let server = lifecycle_server();
         let mut client = server.lifecycle_client().await;
-        let dir = super::fresh_temp_dir("quish-interrupted");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
-        let path = dir.join("destination");
-        for (index, reset) in [
-            None,
-            Some(h3::error::Code::H3_REQUEST_CANCELLED),
-            Some(h3::error::Code::H3_NO_ERROR),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let file = std::fs::File::create_new(&path).unwrap();
-            file.set_permissions(std::fs::Permissions::from_mode(0o666))
-                .unwrap();
-            let mut stream = client
-                .open(ChannelOpen::WriteFile {
-                    path: path.to_str().unwrap().into(),
-                    mode: 0o600,
-                })
-                .await;
-            let prefix = vec![index as u8; 8192];
-            let data = encode(&ChannelMessage::Data(prefix.clone())).unwrap();
-            stream.send_data(data.into()).await.unwrap();
-            // Synchronize with the actual writer, not just QUIC buffering.
-            while std::fs::read(&path).unwrap() != prefix {
-                sleep(Duration::from_millis(10)).await;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        let path = dir.path().join("destination");
+        let open = || ChannelOpen::WriteFile {
+            path: path.to_str().unwrap().into(),
+            mode: 0o777,
+        };
+        let end = |bytes| Bytes::from(encode(&ChannelMessage::UploadEnd { bytes }).unwrap());
+        let data = Bytes::from(encode(&ChannelMessage::Data(b"new".to_vec())).unwrap());
+
+        // Legacy clients cannot accidentally replace a file by closing stdin.
+        for value in [None, Some("not-upload-end")] {
+            if let Some(value) = value {
+                client
+                    .request
+                    .headers_mut()
+                    .insert(quish_proto::HEADER_CAPABILITIES, value.parse().unwrap());
             }
-            if let Some(code) = reset {
-                stream.stop_stream(code);
-            } else {
-                stream
-                    .send_data(Bytes::from_static(&[0, 0, 0, 2, 0]))
-                    .await
-                    .unwrap();
-                stream.finish().await.unwrap();
-            }
-            let mut response = quish_proto::FrameDecoder::default();
-            while let Ok(Some(chunk)) = stream.recv_data().await {
-                response.feed(chunk);
-                while let Some(body) = response.next_frame().unwrap() {
-                    assert_ne!(
-                        decode::<ChannelMessage>(&body).unwrap(),
-                        ChannelMessage::ExitStatus(0)
-                    );
+            let mut stream = client.open(open()).await;
+            stream.finish().await.unwrap();
+            expect_exit(stream, b"", 1).await;
+            assert!(!path.exists());
+        }
+        client.request.headers_mut().insert(
+            quish_proto::HEADER_CAPABILITIES,
+            "unknown, upload-end".parse().unwrap(),
+        );
+        let mut stream = client.open(open()).await;
+        stream.send_data(end(0)).await.unwrap();
+        stream.finish().await.unwrap();
+        expect_exit(stream, b"", 0).await;
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        for case in [
+            "reset",
+            "no-error",
+            "truncated",
+            "missing",
+            "count",
+            "trailing",
+            "duplicate",
+        ] {
+            let mut stream = client.open(open()).await;
+            stream.send_data(data.clone()).await.unwrap();
+            match case {
+                "reset" => stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
+                "no-error" => stream.stop_stream(h3::error::Code::H3_NO_ERROR),
+                _ => {
+                    if case != "missing" {
+                        stream
+                            .send_data(end(if case == "count" { 2 } else { 3 }))
+                            .await
+                            .unwrap();
+                    }
+                    match case {
+                        "truncated" => stream
+                            .send_data(Bytes::from_static(&[0, 0, 0, 2, 0]))
+                            .await
+                            .unwrap(),
+                        "trailing" => stream.send_data(data.clone()).await.unwrap(),
+                        "duplicate" => stream.send_data(end(3)).await.unwrap(),
+                        _ => {}
+                    }
+                    stream.finish().await.unwrap();
                 }
             }
-            client.sibling().await;
-            std::fs::remove_file(&path).unwrap();
+            reject_upload(stream).await;
+            assert_eq!(fs::read(&path).unwrap(), b"old", "{case}");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-        std::fs::remove_dir(dir).unwrap();
+
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        let mut stream = client
+            .open(ChannelOpen::WriteFile {
+                path: link.to_str().unwrap().into(),
+                mode: 0o644,
+            })
+            .await;
+        stream.send_data(end(0)).await.unwrap();
+        stream.finish().await.unwrap();
+        reject_upload(stream).await;
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        let mut stream = client.open(open()).await;
+        stream.send_data(data).await.unwrap();
+        stream.send_data(end(3)).await.unwrap();
+        stream.finish().await.unwrap();
+        expect_exit(stream, b"", 0).await;
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     })
     .await;
 }

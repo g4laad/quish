@@ -206,6 +206,19 @@ quish cp ./project user@host:project/           # upload a folder (recursive)
 
 Auth matches a shell login: password (or `QUISH_PASSWORD`), or `-i <key>` for pubkey.
 
+Copies publish **one file at a time**, not a whole directory tree. Replacement
+requires write and search permission on the destination directory. It changes
+the inode: existing hard links and open descriptors still refer to the old file.
+A successful flush and atomic rename do not guarantee durability after a crash.
+
+Uploads require `upload-end` support on both peers. Older peers can still
+download. The server refuses symlinks and other non-regular destinations,
+preserves existing file permissions, and applies the source mode subject to
+umask for new files. The destination filesystem must support Linux `O_TMPFILE`
+and hard links. If the connection fails after sending the complete upload,
+publication may already have succeeded. Check the destination before retrying;
+`quish` does not retry automatically.
+
 ## Port forwarding
 
 Both directions are **off by default** and **loopback-only** — a forward can only

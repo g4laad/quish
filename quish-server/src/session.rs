@@ -35,7 +35,7 @@ pub(crate) type RecvHalf = h3::server::RequestStream<h3_quinn::RecvStream, Bytes
 
 /// Read the opening frame and dispatch to the requested channel type (dev mode:
 /// spawns the process locally via portable-pty).
-pub async fn serve(stream: FullStream, allow_forward: bool) -> Result<()> {
+pub async fn serve(stream: FullStream, allow_forward: bool, upload_end: bool) -> Result<()> {
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
 
@@ -73,6 +73,9 @@ pub async fn serve(stream: FullStream, allow_forward: bool) -> Result<()> {
             with_frames(reader, |frames| transfer(send, frames, path)).await
         }
         ChannelOpen::WriteFile { path, mode } => {
+            if !upload_end {
+                return finish_session(send, 1).await;
+            }
             info!("writefile channel");
             with_frames(reader, |frames| transfer_write(send, frames, path, mode)).await
         }
@@ -118,25 +121,10 @@ async fn transfer(mut send: SendHalf, mut frames: Frames, path: String) -> Resul
     finish_session(send, i32::from(reader.await?.is_err())).await
 }
 
-/// Dev-mode upload: create/open `path` (mode applied), refuse non-regular
-/// files, write received `Data` frames into it, then send a terminal
-/// `ExitStatus` (nonzero on failure). Dev mode is a single process with no
-/// privilege drop — the privsep worker (worker.rs) enforces the real per-user
-/// identity boundary.
+/// Dev mode runs the same publication transaction without a helper process.
 async fn transfer_write(send: SendHalf, frames: Frames, path: String, mode: u32) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .custom_flags(libc::O_NONBLOCK)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&path)?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        write_upload(file, frames)
+    let writer = tokio::task::spawn_blocking(move || {
+        crate::publication::replace(&path, mode, |file| write_upload(file, frames))
     });
 
     finish_session(send, i32::from(writer.await?.is_err())).await
@@ -359,9 +347,14 @@ impl Session {
                 SessionIo::Write(stdin) => {
                     let upload = async move {
                         let fd = descriptor(stdin)?;
-                        while let Some(bytes) = frames.data().await? {
-                            write_bytes(&fd, &bytes).await?;
+                        let mut upload = crate::upload::Input::default();
+                        while let Some(msg) = frames.recv().await? {
+                            if let Some(data) = upload.push(msg)? {
+                                write_bytes(&fd, &(data.len() as u32).to_be_bytes()).await?;
+                                write_bytes(&fd, &data).await?;
+                            }
                         }
+                        write_bytes(&fd, &upload.commit()?).await?;
                         Ok(())
                     };
                     self.complete(std::future::pending(), upload).await?
@@ -382,7 +375,7 @@ async fn no_input(mut frames: Frames) -> Result<()> {
     Ok(())
 }
 
-async fn finish_session(mut send: SendHalf, code: i32) -> Result<()> {
+pub(crate) async fn finish_session(mut send: SendHalf, code: i32) -> Result<()> {
     send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
     send.finish().await.map_err(Into::into)
 }
@@ -733,13 +726,17 @@ fn read_loop(mut reader: impl Read, tx: mpsc::Sender<Vec<u8>>) -> io::Result<()>
 }
 
 fn write_upload(mut writer: impl Write, mut frames: Frames) -> io::Result<()> {
+    let mut upload = crate::upload::Input::default();
     while let Some(msg) = frames
         .0
         .blocking_recv()
         .ok_or(io::ErrorKind::UnexpectedEof)?
     {
-        writer.write_all(&data_bytes(msg)?)?;
+        if let Some(data) = upload.push(msg)? {
+            writer.write_all(&data)?;
+        }
     }
+    upload.finish()?;
     flush_writer(&mut writer)
 }
 
@@ -956,10 +953,12 @@ mod tests {
     }
 
     fn upload_input(end: Option<ChannelMessage>) -> Frames {
-        let (tx, rx) = mpsc::channel(2);
+        let (tx, rx) = mpsc::channel(3);
         tx.try_send(Some(ChannelMessage::Data(b"abc".to_vec())))
             .unwrap();
-        tx.try_send(end).unwrap();
+        tx.try_send(Some(end.unwrap_or(ChannelMessage::UploadEnd { bytes: 3 })))
+            .unwrap();
+        tx.try_send(None).unwrap();
         Frames(rx)
     }
 

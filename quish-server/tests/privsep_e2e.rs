@@ -851,12 +851,25 @@ fn upload_writes_user_writable_file_privsep() {
         Some(&pw),
     );
 
+    assert!(out.status.success(), "upload failed: {out:?}");
+    lifecycle::assert_source_error(&dest, body, |src| {
+        run_client(
+            &server,
+            &[
+                "cp",
+                "-P",
+                &port,
+                src,
+                &format!("{user}@{ip}:{}", dest.display()),
+            ],
+            Some(&pw),
+        )
+    });
     let contents = std::fs::read(&dest).ok();
     let uid = std::fs::metadata(&dest).ok().map(|m| m.uid());
     let _ = std::fs::remove_file(&dest);
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert!(out.status.success(), "upload failed: {out:?}");
     assert_eq!(
         contents.as_deref(),
         Some(&body[..]),

@@ -615,7 +615,6 @@ async fn run(
     }
 
     // Open the shell/exec channel on the authed connection.
-    let (send, recv) = open_channel(&mut send_request, &target, &authorization).await?;
     let interactive = command.is_empty();
     let (cols, rows) = terminal::winsize();
     let open = if interactive {
@@ -629,6 +628,7 @@ async fn run(
             command: command.join(" "),
         }
     };
+    let (send, recv) = open_channel(&mut send_request, &target, &authorization, &open).await?;
     let result = terminal::run_channel(send, recv, open, interactive).await;
     finish_session(send_request, drive, result).await
 }
@@ -694,14 +694,16 @@ pub(crate) async fn open_channel(
     send_request: &mut SendRequest,
     target: &Target,
     authorization: &str,
+    open: &ChannelOpen,
 ) -> Result<(SendHalf, RecvHalf)> {
+    let upload = matches!(open, ChannelOpen::WriteFile { .. });
     // One first attempt (no answer) plus up to MAX_CHALLENGE_ROUNDS follow-up
     // rounds. Each CONNECT carries the same channel-bound `authorization`; a
     // challenge round additionally echoes the server's opaque token + our
     // responses. The per-connection challenge state lives server-side.
     let mut answer: Option<String> = None;
     for round in 0..=MAX_CHALLENGE_ROUNDS {
-        let req = build_connect_request_with(target, authorization, answer.as_deref());
+        let req = build_connect_request_with(target, authorization, answer.as_deref(), upload);
         let mut stream = send_request
             .send_request(req)
             .await
@@ -709,6 +711,9 @@ pub(crate) async fn open_channel(
         let resp = stream.recv_response().await.context("awaiting response")?;
         match resp.status() {
             http::StatusCode::OK => {
+                if upload {
+                    require_upload_end(resp.headers())?;
+                }
                 info!(user = %target.user, "session authenticated");
                 return Ok(stream.split());
             }
@@ -739,6 +744,20 @@ pub(crate) async fn open_channel(
         }
     }
     bail!("authentication failed")
+}
+
+/// An older peer may truncate the destination as soon as it sees `WriteFile`.
+/// Require agreement on this stream before the caller can send the open.
+fn require_upload_end(headers: &http::HeaderMap) -> Result<()> {
+    if !headers
+        .get_all(quish_proto::HEADER_CAPABILITIES)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(quish_proto::has_upload_end)
+    {
+        bail!("server does not support transactional uploads (missing upload-end capability)");
+    }
+    Ok(())
 }
 
 /// Cap on challenge follow-up rounds, so a misbehaving/hostile server can never
@@ -792,15 +811,15 @@ fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
 /// `authorization` is reused on every channel (it is bound to the connection, not
 /// the stream).
 fn build_connect_request(target: &Target, authorization: &str) -> http::Request<()> {
-    build_connect_request_with(target, authorization, None)
+    build_connect_request_with(target, authorization, None, false)
 }
 
-/// Like [`build_connect_request`], but also attaches the challenge-response
-/// header when `answer` is `Some` (a follow-up round of a multi-round login).
+/// Repeat the upload capability on every CONNECT, including challenge answers.
 fn build_connect_request_with(
     target: &Target,
     authorization: &str,
     answer: Option<&str>,
+    upload: bool,
 ) -> http::Request<()> {
     let mut builder = http::Request::builder()
         .method(http::Method::CONNECT)
@@ -817,6 +836,12 @@ fn build_connect_request_with(
         .extension(Protocol::WEB_TRANSPORT);
     if let Some(a) = answer {
         builder = builder.header(quish_proto::HEADER_CHALLENGE_RESPONSE, a);
+    }
+    if upload {
+        builder = builder.header(
+            quish_proto::HEADER_CAPABILITIES,
+            quish_proto::CAP_UPLOAD_END,
+        );
     }
     builder.body(()).expect("valid request")
 }
@@ -1201,6 +1226,29 @@ async fn validate_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_refuses_a_successful_connect_without_server_agreement() {
+        let response = http::Response::new(());
+        let err = require_upload_end(response.headers()).unwrap_err();
+        assert!(err.to_string().contains("upload-end"));
+    }
+
+    #[test]
+    fn only_uploads_request_upload_end_even_on_challenge_retry() {
+        let target = resolve_target(
+            parse_target("box").unwrap(),
+            &config::ClientConfig::default(),
+        )
+        .target;
+        for answer in [None, Some("answer")] {
+            let req = build_connect_request_with(&target, "Basic x", answer, true);
+            require_upload_end(req.headers()).unwrap();
+
+            let req = build_connect_request_with(&target, "Basic x", answer, false);
+            assert!(!req.headers().contains_key(quish_proto::HEADER_CAPABILITIES));
+        }
+    }
 
     #[test]
     fn challenge_answer_echoes_token_and_orders_responses() {

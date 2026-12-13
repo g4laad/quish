@@ -165,11 +165,12 @@ impl Backend {
         conn_id: u64,
         stream: crate::session::FullStream,
         allow_forward: bool,
+        upload_end: bool,
     ) -> Result<()> {
         match self {
-            Backend::Dev { .. } => crate::session::serve(stream, allow_forward).await,
+            Backend::Dev { .. } => crate::session::serve(stream, allow_forward, upload_end).await,
             Backend::Privsep { client } => {
-                serve_channel(client, conn_id, stream, allow_forward).await
+                serve_channel(client, conn_id, stream, allow_forward, upload_end).await
             }
         }
     }
@@ -418,8 +419,25 @@ async fn handle_request(
         AuthOutcome::Allow => {
             limiter.record_success(ip);
             info!(%conn_id, "quish session authenticated");
-            respond(&mut stream, StatusCode::OK).await?;
-            backend.serve(conn_id, stream, allow_forward).await
+            let upload_end = req
+                .headers()
+                .get_all(quish_proto::HEADER_CAPABILITIES)
+                .iter()
+                .any(|v| v.to_str().is_ok_and(quish_proto::has_upload_end));
+            let mut response = Response::builder().status(StatusCode::OK);
+            if upload_end {
+                response = response.header(
+                    quish_proto::HEADER_CAPABILITIES,
+                    quish_proto::CAP_UPLOAD_END,
+                );
+            }
+            stream
+                .send_response(response.body(())?)
+                .await
+                .context("send response")?;
+            backend
+                .serve(conn_id, stream, allow_forward, upload_end)
+                .await
         }
     }
 }

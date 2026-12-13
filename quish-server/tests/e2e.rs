@@ -214,6 +214,19 @@ fn upload_writes_file() {
     );
     assert!(out.status.success(), "upload failed: {out:?}");
     assert_eq!(std::fs::read(&dest).unwrap(), body);
+    lifecycle::assert_source_error(&dest, body, |src| {
+        run_client(
+            &server,
+            &[
+                "cp",
+                "-P",
+                &port,
+                src,
+                &format!("testuser@{ip}:{}", dest.display()),
+            ],
+            Some("anything"),
+        )
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

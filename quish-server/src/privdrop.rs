@@ -349,13 +349,7 @@ fn run_transfer_helper(path: String) -> Result<()> {
     Ok(())
 }
 
-/// Upload-channel entry: drop to the target user, then create/open `path` for
-/// writing and copy stdin (the pipe the monitor handed the worker) into it. The
-/// credential drop happens BEFORE open() — identical ordering to download — so
-/// the kernel enforces the *user's* permissions on the create/write, never
-/// root's or the worker's. Only regular files are written (fstat refuses
-/// devices/FIFOs/etc.). O_TRUNC means a partial write on error leaves a
-/// truncated file — acceptable, matches `cat > file`.
+/// Only the authenticated user may inspect, stage or publish the destination.
 fn run_transfer_write_helper(path: String) -> Result<()> {
     let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
     let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
@@ -371,25 +365,10 @@ fn run_transfer_write_helper(path: String) -> Result<()> {
         let _ = chdir(home.as_str());
     }
 
-    // O_NONBLOCK so opening an existing FIFO/device can't hang; no-op on a
-    // regular file. fstat and refuse anything but a regular file.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
-        .open(&path)
-        .with_context(|| format!("open {path}"))?;
-    let meta = file.metadata().context("fstat")?;
-    if !meta.file_type().is_file() {
-        bail!("refusing non-regular file: {path}");
-    }
-
-    let mut stdin = std::io::stdin().lock();
-    std::io::copy(&mut stdin, &mut file).context("copy stdin to file")?;
-    crate::session::flush_writer(&mut file).context("flush file")?;
-    Ok(())
+    crate::publication::replace(&path, mode, |file| {
+        crate::upload::receive(std::io::stdin().lock(), file)
+    })
+    .context("receiving upload")
 }
 
 /// Mkdir-channel entry: drop to the target user, then create `path` (one

@@ -26,6 +26,14 @@ pub const ALPN: &[u8] = b"h3";
 /// Header carrying [`PROTOCOL_VERSION`] as a decimal string.
 pub const HEADER_VERSION: &str = "quish-version";
 
+/// Comma-separated tokens requested on CONNECT and echoed only on success.
+pub const HEADER_CAPABILITIES: &str = "quish-capabilities";
+pub const CAP_UPLOAD_END: &str = "upload-end";
+
+pub fn has_upload_end(value: &str) -> bool {
+    value.split(',').any(|token| token.trim() == CAP_UPLOAD_END)
+}
+
 /// Whether a `quish-version` header value names a protocol version this build
 /// speaks. `None` (header absent) and any unparseable/mismatched value are
 /// unsupported. Kept here so server and client agree on the rule.
@@ -96,8 +104,8 @@ pub enum ChannelOpen {
     ReadFile { path: String },
     /// Upload a regular file to the server, created/written AS the authenticated
     /// user (open() happens in the setuid'd session helper, never as root/worker).
-    /// The client streams the bytes as `Data` frames; the server replies with a
-    /// terminal `ExitStatus` (nonzero on open/fstat/write failure). `mode` is the
+    /// Requires negotiated `upload-end`: Data*, UploadEnd, clean FIN. The server
+    /// replies with `ExitStatus` after publication or failure. `mode` is the
     /// creation mode, applied subject to the user's umask.
     WriteFile { path: String, mode: u32 },
     /// Create a directory on the server AS the authenticated user (mkdir happens
@@ -150,6 +158,8 @@ pub enum ChannelMessage {
     ExitStatus(i32),
     /// Deliver a signal to the remote process (client→server, exec only).
     Signal(Signal),
+    /// Final upload byte count. Only valid with negotiated `upload-end`.
+    UploadEnd { bytes: u64 },
 }
 
 /// Standalone control-plane frame the server sends on a

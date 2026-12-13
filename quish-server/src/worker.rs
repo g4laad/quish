@@ -258,6 +258,7 @@ pub async fn serve_channel(
     conn_id: u64,
     stream: FullStream,
     allow_forward: bool,
+    upload_end: bool,
 ) -> Result<()> {
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
@@ -329,6 +330,9 @@ pub async fn serve_channel(
             session.run(send, reader, SessionIo::Read(out)).await
         }
         ChannelOpen::WriteFile { path, mode } => {
+            if !upload_end {
+                return crate::session::finish_session(send, 1).await;
+            }
             if !spawn_arg_ok(path.len()) {
                 warn!(%conn_id, len = path.len(), "rejecting over-length upload path");
                 return Ok(());

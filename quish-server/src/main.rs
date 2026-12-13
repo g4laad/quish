@@ -14,10 +14,12 @@ mod config;
 mod ipc;
 mod monitor;
 mod privdrop;
+mod publication;
 mod ratelimit;
 mod session;
 mod signproxy;
 mod transport;
+mod upload;
 mod worker;
 
 use std::net::SocketAddr;
