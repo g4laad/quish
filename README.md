@@ -210,8 +210,13 @@ quish cp ./project user@host:project/           # upload a folder (recursive)
 
 Auth matches a shell login: password (or `QUISH_PASSWORD`), or `-i <key>` for pubkey.
 
-Copies publish **one file at a time**, not a whole directory tree. Replacement
-requires write and search permission on the destination directory. It changes
+Copies publish **one file at a time**, not a whole directory tree. Recursive
+uploads visit names in sorted order, parents before children. A later directory
+read error or a name that cannot be sent as UTF-8 stops the copy without undoing
+earlier files. For a single local file with a non-UTF-8 name, specify an explicit
+UTF-8 remote filename.
+
+Replacement requires write and search permission on the destination directory. It changes
 the inode: existing hard links and open descriptors still refer to the old file.
 A successful flush and atomic rename do not guarantee durability after a crash.
 

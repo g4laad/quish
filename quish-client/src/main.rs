@@ -701,11 +701,7 @@ async fn bridge(
         loop {
             match tcp_read.read(&mut buf).await {
                 Ok(0) => return writer.finish().await,
-                Ok(n) => {
-                    writer
-                        .send(&ChannelMessage::Data(buf[..n].to_vec()))
-                        .await?
-                }
+                Ok(n) => writer.send_data(&buf[..n]).await?,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e).context("reading forwarded data"),
             }
@@ -731,8 +727,18 @@ impl ChannelWriter {
     }
 
     async fn send(&mut self, frame: &impl serde::Serialize) -> Result<()> {
+        self.send_frame(Bytes::from(quish_proto::encode(frame)?))
+            .await
+    }
+
+    async fn send_data(&mut self, data: &[u8]) -> Result<()> {
+        self.send_frame(quish_proto::DataFrame::Data(data).encode()?)
+            .await
+    }
+
+    async fn send_frame(&mut self, frame: Bytes) -> Result<()> {
         self.send
-            .send_data(Bytes::from(quish_proto::encode(frame)?))
+            .send_data(frame)
             .await
             .context("sending channel frame")
     }
@@ -753,11 +759,14 @@ impl Drop for ChannelWriter {
 }
 
 /// Read one chunk for a Data frame. Only a successful zero-length read is EOF.
-fn read_chunk(reader: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<Option<Vec<u8>>> {
+fn read_chunk<'a>(
+    reader: &mut impl std::io::Read,
+    buf: &'a mut [u8],
+) -> std::io::Result<Option<&'a [u8]>> {
     loop {
         match reader.read(buf) {
             Ok(0) => return Ok(None),
-            Ok(n) => return Ok(Some(buf[..n].to_vec())),
+            Ok(n) => return Ok(Some(&buf[..n])),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }

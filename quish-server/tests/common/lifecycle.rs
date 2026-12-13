@@ -167,7 +167,7 @@ impl Client {
         (stream, socket, pid)
     }
 
-    async fn sibling(&mut self) {
+    pub(super) async fn sibling(&mut self) {
         let mut stream = self
             .open(ChannelOpen::Exec {
                 command: "printf sibling".into(),

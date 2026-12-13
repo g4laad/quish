@@ -18,7 +18,7 @@ use crate::worker::MonitorClient;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 pub(crate) use forward::ForwardManager;
-use quish_proto::{ChannelMessage, ChannelOpen, FrameDecoder};
+use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -216,11 +216,11 @@ async fn drain_output(
                 Ok(0) => stdout = None,
                 Err(e) if pty && shell::pty_closed(&e) => stdout = None,
                 Err(e) => return Err(e.into()),
-                Ok(n) => send_msg(send, &ChannelMessage::Data(out[..n].to_vec())).await?,
+                Ok(n) => send_frame(send, DataFrame::Data(&out[..n]).encode()?).await?,
             },
             n = read_output(stderr.as_ref(), &mut err) => match n? {
                 0 => stderr = None,
-                n => send_msg(send, &ChannelMessage::DataErr(err[..n].to_vec())).await?,
+                n => send_frame(send, DataFrame::DataErr(&err[..n]).encode()?).await?,
             },
         }
     }
@@ -231,9 +231,11 @@ async fn drain_output(
 /// data channels, [`quish_proto::AcceptedSignal`] on a remote-forward control
 /// channel). Even H3_NO_ERROR is cancellation, not successful delivery.
 async fn send_msg<T: serde::Serialize>(send: &mut SendHalf, msg: &T) -> Result<()> {
-    send.send_data(Bytes::from(quish_proto::encode(msg)?))
-        .await
-        .context("sending frame")
+    send_frame(send, Bytes::from(quish_proto::encode(msg)?)).await
+}
+
+async fn send_frame(send: &mut SendHalf, frame: Bytes) -> Result<()> {
+    send.send_data(frame).await.context("sending frame")
 }
 
 /// Owns the recv half, spooling H3 DATA into complete frame bodies.
@@ -367,7 +369,7 @@ fn read_loop(mut reader: impl Read, tx: mpsc::Sender<Vec<u8>>) -> io::Result<()>
 
 async fn drain_chunks(send: &mut SendHalf, mut chunks: mpsc::Receiver<Vec<u8>>) -> Result<()> {
     while let Some(bytes) = chunks.recv().await {
-        send_msg(send, &ChannelMessage::Data(bytes)).await?;
+        send_frame(send, DataFrame::Data(&bytes).encode()?).await?;
     }
     Ok(())
 }

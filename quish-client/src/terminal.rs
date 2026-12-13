@@ -134,7 +134,8 @@ fn spawn_stdin(
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
-            let chunk = crate::read_chunk(&mut stdin, &mut buf);
+            let chunk =
+                crate::read_chunk(&mut stdin, &mut buf).map(|data| data.map(<[u8]>::to_vec));
             let done = !matches!(chunk, Ok(Some(_)));
             if tx.blocking_send(chunk).is_err() || done {
                 break;

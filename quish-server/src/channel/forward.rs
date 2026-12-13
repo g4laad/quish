@@ -1,7 +1,7 @@
 //! One forwarding policy and bounded rendezvous table per server.
-use super::{FrameReader, SendHalf, send_msg, with_frames};
+use super::{FrameReader, SendHalf, send_frame, send_msg, with_frames};
 use anyhow::{Context, Result};
-use quish_proto::ChannelMessage;
+use quish_proto::DataFrame;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -288,7 +288,7 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
             loop {
                 match tcp_read.read(&mut buf).await {
                     Ok(0) => return stream.finish().await.context("finishing forward stream"),
-                    Ok(n) => send_msg(stream, &ChannelMessage::Data(buf[..n].to_vec())).await?,
+                    Ok(n) => send_frame(stream, DataFrame::Data(&buf[..n]).encode()?).await?,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e.into()),
                 }

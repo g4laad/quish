@@ -230,6 +230,32 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
+/// Borrowed send-side view of the first two [`ChannelMessage`] variants.
+/// Keep their order: postcard encodes enum discriminants by position.
+#[derive(Serialize)]
+pub enum DataFrame<'a> {
+    Data(#[serde(serialize_with = "serialize_bytes")] &'a [u8]),
+    DataErr(#[serde(serialize_with = "serialize_bytes")] &'a [u8]),
+}
+
+// Postcard encodes bytes identically to Vec<u8>, but writes them in bulk.
+fn serialize_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+impl DataFrame<'_> {
+    /// Write directly into one exactly sized allocation owned by the transport.
+    pub fn encode(self) -> Result<Bytes, CodecError> {
+        let len = postcard::experimental::serialized_size(&self)?;
+        if len > MAX_FRAME_LEN {
+            return Err(CodecError::TooLarge { len });
+        }
+        let mut frame = Vec::with_capacity(LEN_PREFIX + len);
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        Ok(Bytes::from(postcard::to_io(&self, frame)?))
+    }
+}
+
 /// Decode a frame body (the bytes *after* the length prefix) into a message.
 /// Each body must contain exactly one message.
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, CodecError> {
@@ -382,6 +408,28 @@ mod tests {
         let encoded = encode_challenge_answer(&a);
         assert_eq!(decode_challenge_answer(&encoded), Some(a));
         assert!(decode_challenge_answer("%%%").is_none());
+    }
+
+    #[test]
+    fn borrowed_data_matches_owned_frames_at_varint_and_size_boundaries() {
+        let payload: Vec<u8> = (0..MAX_FRAME_LEN).map(|i| i as u8).collect();
+        // One variant byte and a three-byte length at the cap.
+        let max = MAX_FRAME_LEN - 4;
+        for len in [0, 1, 127, 128, 8192, 16383, 16384, 32768, max] {
+            let bytes = &payload[..len];
+            assert_eq!(
+                DataFrame::Data(bytes).encode().unwrap(),
+                encode(&ChannelMessage::Data(bytes.to_vec())).unwrap()
+            );
+            assert_eq!(
+                DataFrame::DataErr(bytes).encode().unwrap(),
+                encode(&ChannelMessage::DataErr(bytes.to_vec())).unwrap()
+            );
+        }
+        assert!(matches!(
+            DataFrame::Data(&payload[..=max]).encode(),
+            Err(CodecError::TooLarge { len }) if len == MAX_FRAME_LEN + 1
+        ));
     }
 
     #[test]

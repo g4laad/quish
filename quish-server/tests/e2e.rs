@@ -155,6 +155,72 @@ impl DevServer {
     }
 }
 
+/// Run the release test executable under `TOKIO_WORKER_THREADS=1 strace -f
+/// --seccomp-bpf -e trace=mkdir -e inject=mkdir:delay_exit=200000` to hold
+/// mkdir in the kernel for 200 ms after the directory becomes visible.
+#[tokio::test]
+#[ignore]
+async fn sibling_during_slow_mkdir() {
+    lifecycle::bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("created");
+        let mut stream = client
+            .open(quish_proto::ChannelOpen::MkDir {
+                path: path.to_str().unwrap().into(),
+                mode: 0o700,
+            })
+            .await;
+        stream.finish().await.unwrap();
+        while !path.is_dir() {
+            tokio::task::yield_now().await;
+        }
+        let start = Instant::now();
+        client.sibling().await;
+        let sibling = start.elapsed();
+        lifecycle::expect_exit(stream, b"", 0).await;
+        eprintln!("exec: {sibling:?}, both: {:?}", start.elapsed());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn cancelling_slow_sink_closes_file_without_stalling_sibling() {
+    lifecycle::bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Sparse, much larger than the QUIC stream window. Leave the client
+        // response unread so the server cannot drain the file to completion.
+        file.as_file().set_len(256 * 1024 * 1024).unwrap();
+        let mut stream = client
+            .open(quish_proto::ChannelOpen::ReadFile {
+                path: file.path().to_str().unwrap().into(),
+            })
+            .await;
+        let fds = format!("/proc/{}/fd", server.worker_pid());
+        let open = || {
+            std::fs::read_dir(&fds).unwrap().any(|entry| {
+                std::fs::read_link(entry.unwrap().path()).is_ok_and(|p| p == file.path())
+            })
+        };
+        assert!(stream.recv_data().await.unwrap().is_some());
+        assert!(open());
+        let start = Instant::now();
+        client.sibling().await;
+        eprintln!("exec with stalled response: {:?}", start.elapsed());
+        assert!(open());
+        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        while open() {
+            tokio::task::yield_now().await;
+        }
+        client.sibling().await;
+    })
+    .await;
+}
+
 impl Drop for DevServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
