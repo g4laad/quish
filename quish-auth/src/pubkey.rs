@@ -11,8 +11,8 @@ use std::{path::PathBuf, time::SystemTime};
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use ed25519_dalek::{Signer, Verifier};
-use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 
 use crate::{AuthBackend, ConnInfo, Credentials, Verdict};
 
@@ -123,9 +123,9 @@ pub fn build_token(
 /// Generate a fresh OpenSSH ed25519 identity for pubkey auth. Returns the
 /// private key as an OpenSSH PEM (wrapped in `Zeroizing` so it is wiped on
 /// drop) and the single `authorized_keys` line for the matching public key.
-/// Randomness is the OS CSPRNG (`rand_core::OsRng`); no `unsafe`.
+/// Randomness comes from the OS CSPRNG.
 pub fn generate_keypair(comment: &str) -> anyhow::Result<(zeroize::Zeroizing<String>, String)> {
-    let mut key = ssh_key::PrivateKey::random(&mut OsRng, ssh_key::Algorithm::Ed25519)
+    let mut key = ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519)
         .map_err(|e| anyhow::anyhow!("generating key: {e}"))?;
     key.set_comment(comment);
     let pem = key
@@ -314,9 +314,7 @@ mod tests {
         ));
     }
 
-    // An OpenSSH ed25519 private key + its authorized_keys line. Verifies the
-    // `build_token` path (ssh-key parses the private key without its dalek-backed
-    // `ed25519` feature; we sign with ed25519-dalek directly).
+    // An OpenSSH ed25519 private key + its authorized_keys line for `build_token`.
     const TEST_OPENSSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
 QyNTUxOQAAACCICKPLeQiyQYZ/bpQyvnn5XIXQiUXY9nNnD5GQWsQLrQAAAJBJxtGBScbR\n\

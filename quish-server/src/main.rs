@@ -17,6 +17,7 @@ mod monitor;
 mod privdrop;
 mod publication;
 mod ratelimit;
+mod registered_fd;
 mod signproxy;
 mod transport;
 mod upload;

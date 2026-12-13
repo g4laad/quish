@@ -4,12 +4,13 @@ use super::{
     flush_writer, read_loop, with_frames, write_bytes,
 };
 use crate::ipc::Request;
+use crate::registered_fd::RegisteredFd;
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use quish_proto::ChannelMessage;
 use std::fs::File;
 use std::io::{self, Write};
-use tokio::{io::unix::AsyncFd, sync::mpsc};
+use tokio::sync::mpsc;
 
 pub(super) async fn run(
     resources: Resources<'_>,
@@ -38,7 +39,7 @@ pub(super) async fn run(
 }
 
 enum Input {
-    Master(AsyncFd<File>),
+    Master(RegisteredFd),
     Portable {
         master: Box<dyn MasterPty + Send>,
         writer: mpsc::Sender<Vec<u8>>,

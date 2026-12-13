@@ -11,18 +11,18 @@ use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
 use nix::unistd::{Pid, User};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{self, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions};
-use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::ipc;
+use crate::registered_fd::RegisteredFd;
 
 /// Observe exit without reaping: the unreaped leader reserves the numeric pid
 /// until the very last group signal, even if the command has already exited.
 pub(super) async fn observe_exit(pid: process::Pid) -> io::Result<()> {
     let fd = process::pidfd_open(pid, PidfdFlags::empty())
         .map_err(io::Error::from)
-        .and_then(AsyncFd::new);
+        .and_then(RegisteredFd::new);
     let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     while retry_on_intr(|| process::waitid(WaitId::Pid(pid), flags))?.is_none() {
         if let Ok(fd) = &fd

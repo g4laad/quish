@@ -14,16 +14,16 @@ mod forward;
 mod shell;
 mod transfer;
 
+use crate::registered_fd::RegisteredFd;
 use crate::worker::MonitorClient;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 pub(crate) use forward::ForwardManager;
 use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder};
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use tokio::io::{Interest, unix::AsyncFd};
+use tokio::io::Interest;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 pub(crate) type FullStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -163,12 +163,12 @@ impl Session {
 }
 // Pipes and PTYs are epollable on Linux. Owning them in the pump future means
 // even a blocked write releases its descriptor immediately on cancellation.
-fn descriptor(fd: OwnedFd) -> Result<AsyncFd<File>> {
+fn descriptor(fd: OwnedFd) -> Result<RegisteredFd> {
     rustix::io::ioctl_fionbio(&fd, true)?;
-    Ok(AsyncFd::new(File::from(fd))?)
+    Ok(RegisteredFd::new(fd)?)
 }
 
-async fn write_bytes(fd: &AsyncFd<File>, mut bytes: &[u8]) -> std::io::Result<()> {
+async fn write_bytes(fd: &RegisteredFd, mut bytes: &[u8]) -> std::io::Result<()> {
     while !bytes.is_empty() {
         match fd
             .async_io(Interest::WRITABLE, |mut f| f.write(bytes))
@@ -183,7 +183,7 @@ async fn write_bytes(fd: &AsyncFd<File>, mut bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
-async fn read_output(fd: Option<&AsyncFd<File>>, buf: &mut [u8]) -> std::io::Result<usize> {
+async fn read_output(fd: Option<&RegisteredFd>, buf: &mut [u8]) -> std::io::Result<usize> {
     let Some(fd) = fd else {
         return std::future::pending().await;
     };
@@ -197,8 +197,8 @@ async fn read_output(fd: Option<&AsyncFd<File>>, buf: &mut [u8]) -> std::io::Res
 
 async fn drain_output(
     send: &mut SendHalf,
-    stdout: AsyncFd<File>,
-    mut stderr: Option<AsyncFd<File>>,
+    stdout: RegisteredFd,
+    mut stderr: Option<RegisteredFd>,
     pty: bool,
 ) -> Result<()> {
     let mut stdout = Some(stdout);

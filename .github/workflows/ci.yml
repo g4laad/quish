@@ -135,8 +135,7 @@ jobs:
       - name: cargo-audit
         run: |
           cargo install --locked cargo-audit
-          # RUSTSEC-2023-0071: rsa is an optional, never-enabled ssh-key dep (see deny.toml).
-          cargo audit --ignore RUSTSEC-2023-0071
+          cargo audit
       - name: cargo-deny
         run: |
           cargo install --locked cargo-deny

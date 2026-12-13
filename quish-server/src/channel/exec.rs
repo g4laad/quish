@@ -4,14 +4,14 @@ use super::{
     write_bytes,
 };
 use crate::ipc::Request;
+use crate::registered_fd::RegisteredFd;
 use anyhow::{Context, Result};
 use quish_proto::ChannelMessage;
-use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
-use tokio::{io::unix::AsyncFd, sync::mpsc};
+use tokio::sync::mpsc;
 
 pub(super) async fn run(
     resources: Resources<'_>,
@@ -63,7 +63,7 @@ fn local(command: String) -> Result<(Session, [OwnedFd; 3])> {
 
 async fn pump_input(
     mut frames: Frames,
-    fd: AsyncFd<File>,
+    fd: RegisteredFd,
     signals: mpsc::Sender<quish_proto::Signal>,
     stdin_eof: bool,
 ) -> Result<()> {

@@ -3,9 +3,6 @@
 [advisories]
 version = 2
 yanked = "deny"
-# Note: cargo-deny walks the real dependency graph, so it never sees the optional,
-# never-enabled `rsa` (ssh-key `crypto` feature) that `cargo audit` flags from the
-# raw lockfile — RUSTSEC-2023-0071 is ignored only in the `cargo audit` invocation.
 ignore = []
 
 [licenses]
