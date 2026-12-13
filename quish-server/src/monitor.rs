@@ -3,8 +3,9 @@
 //! session spawning. Re-execs the worker and serves its control + signing RPCs.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -15,14 +16,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use nix::fcntl::OFlag;
-use nix::pty::{PtyMaster, grantpt, posix_openpt, ptsname_r, unlockpt};
-use nix::unistd::User;
+use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
+use nix::unistd::{Pid, User};
 use quish_auth::pubkey::PubkeyBackend;
 use quish_auth::{AuthBackend, ChallengeResponse, ConnInfo, Registry, Verdict};
+use rustix::io::{Errno, retry_on_intr};
+use rustix::process::{self, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions};
 use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::SigningKey;
-use tokio_seqpacket::UnixSeqpacketListener;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{mpsc, oneshot};
+use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
 use tracing::{info, warn};
 
 use crate::ipc::{self, Request, Response, SignRequest, SignResponse};
@@ -102,9 +107,19 @@ pub fn run(cfg: Config) -> Result<()> {
         info!(pid = worker.id(), "worker started");
 
         let mut worker = worker;
-        let result = serve_control(ctrl_listener, registry).await;
-        // Don't leave the worker holding the port if the monitor loop exits.
+        // PAM guards stay on the thread that opened them. Returning from the
+        // control loop (including send/recv errors) drops every session sender.
+        // Drain even supervisors already detached by a Close or Terminate.
+        let sessions = tokio::task::LocalSet::new();
+        let result = sessions
+            .run_until(serve_control(
+                ctrl_listener,
+                registry,
+                process::Pid::from_child(&worker),
+            ))
+            .await;
         let _ = worker.kill();
+        sessions.await;
         let _ = worker.wait();
         result
     });
@@ -343,88 +358,167 @@ fn sign_with(
     signer.sign(message).ok()
 }
 
-/// Reverse index: which session ids belong to which connection. Kept separate
-/// from the `Child` store so the bookkeeping is unit-testable without spawning.
-#[derive(Default)]
-struct SessionIndex {
-    sessions_by_conn: HashMap<u64, Vec<u64>>,
-}
-
-impl SessionIndex {
-    /// Record that `session_id` belongs to `conn_id`.
-    fn insert(&mut self, conn_id: u64, session_id: u64) {
-        self.sessions_by_conn
-            .entry(conn_id)
-            .or_default()
-            .push(session_id);
-    }
-
-    /// Drain and return every session id tied to `conn_id`.
-    fn take_conn(&mut self, conn_id: u64) -> Vec<u64> {
-        self.sessions_by_conn.remove(&conn_id).unwrap_or_default()
-    }
-
-    /// Remove `session_id` from its connection's list (a normal reap).
-    fn forget(&mut self, session_id: u64) {
-        for sids in self.sessions_by_conn.values_mut() {
-            sids.retain(|&s| s != session_id);
+/// Observe exit without reaping: the unreaped leader reserves the numeric pid
+/// until the very last group signal, even if the command has already exited.
+async fn observe_exit(pid: process::Pid) -> io::Result<()> {
+    let fd = process::pidfd_open(pid, PidfdFlags::empty())
+        .map_err(io::Error::from)
+        .and_then(AsyncFd::new);
+    let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    while retry_on_intr(|| process::waitid(WaitId::Pid(pid), flags))?.is_none() {
+        if let Ok(fd) = &fd
+            && let Ok(mut ready) = fd.readable().await
+        {
+            ready.clear_ready();
+        } else {
+            // Older kernels and fd exhaustion must not strand a spawned child.
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    Ok(())
 }
 
-/// Terminate (if still alive) and reap a session child, returning its exit code.
-/// Never blocks indefinitely: a child that closed its pipes but is still running
-/// is signalled first, so the subsequent wait returns promptly.
-async fn reap_child(mut child: Child) -> i32 {
-    let pid = child.id();
+fn signal_group(pid: process::Pid, signal: Signal) {
+    // Transfer helpers don't setsid, and cancellation can race setsid at startup.
+    if process::kill_process_group(pid, signal) == Err(Errno::SRCH) {
+        let _ = process::kill_process(pid, signal);
+    }
+}
+
+/// Shell job control puts jobs in separate process groups. Signal those via
+/// pidfds, checking session membership *after* opening each handle so a reused
+/// numeric pid can never redirect a privileged signal to an unrelated process.
+/// Report whether any jobs (including the leader's own group) need a grace period.
+fn signal_jobs(leader: process::Pid, signal: Signal) -> io::Result<bool> {
+    // /proc can include kernel threads with group/session 0. nix represents
+    // that value; rustix::process::Pid requires a nonzero result.
+    let leader_id = Pid::from_raw(leader.as_raw_nonzero().get());
+    let session_leader = nix::unistd::getsid(Some(leader_id)) == Ok(leader_id);
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            .and_then(process::Pid::from_raw)
+        else {
+            continue;
+        };
+        if pid == leader {
+            continue;
+        }
+        let id = Pid::from_raw(pid.as_raw_nonzero().get());
+        if nix::unistd::getpgid(Some(id)) == Ok(leader_id) {
+            found = true; // Already covered by signal_group.
+            continue;
+        }
+        if !session_leader || nix::unistd::getsid(Some(id)) != Ok(leader_id) {
+            continue;
+        }
+        let fd = match process::pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::SRCH) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if nix::unistd::getsid(Some(id)) == Ok(leader_id) {
+            found = true;
+            if let Err(e) = process::pidfd_send_signal(fd, signal)
+                && e != Errno::SRCH
+            {
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Sole waiter and signal owner for a spawned session. The caller must not
+/// wait on its Child handle. Dropping the last sender requests cancellation.
+pub(crate) async fn supervise_child(
+    pid: Pid,
+    mut signals: mpsc::Receiver<quish_proto::Signal>,
+) -> io::Result<i32> {
+    let pid = process::Pid::from_raw(pid.as_raw()).ok_or(io::ErrorKind::InvalidInput)?;
+    let exit = observe_exit(pid);
+    tokio::pin!(exit);
+    let cancelled = loop {
+        tokio::select! {
+            result = &mut exit => {
+                result?;
+                break false;
+            }
+            signal = signals.recv() => {
+                let signal = match signal {
+                    Some(quish_proto::Signal::Int) => Signal::INT,
+                    Some(quish_proto::Signal::Quit) => Signal::QUIT,
+                    Some(quish_proto::Signal::Term) => Signal::TERM,
+                    None => break true,
+                };
+                signal_group(pid, signal);
+            }
+        }
+    };
+    signals.close();
+
     tokio::task::spawn_blocking(move || {
-        if let Ok(Some(status)) = child.try_wait() {
-            return status.code().unwrap_or(-1);
+        // A normally exited transfer helper never headed a group. A shell or
+        // exec leader, on the other hand, may leave jobs holding output open.
+        if cancelled || process::getpgid(Some(pid)) == Ok(pid) {
+            signal_group(pid, Signal::HUP);
+            let jobs = signal_jobs(pid, Signal::HUP).unwrap_or_else(|e| {
+                warn!(error = %e, "could not enumerate session jobs");
+                true
+            });
+            if cancelled || jobs {
+                std::thread::sleep(Duration::from_millis(100));
+                signal_group(pid, Signal::KILL);
+                if let Err(e) = signal_jobs(pid, Signal::KILL) {
+                    warn!(error = %e, "could not terminate session jobs");
+                }
+            }
         }
-        let p = nix::unistd::Pid::from_raw(pid as i32);
-        // Tear down the whole session process group, not just the leader. Shell and
-        // exec helpers setsid() (privdrop::run_session_helper), so pgid == pid and
-        // killpg reaches backgrounded jobs (`sleep 293 &`) the shell spawned — which a
-        // leader-only kill would orphan. killpg(pid) can only ever target THIS
-        // session's group (a group with id == pid exists only because that process
-        // setsid()'d) or nothing (ESRCH, harmless) — never the monitor's group. The
-        // direct kill(p, …) also covers non-setsid helpers (transfer/mkdir/upload),
-        // which are not group leaders. SIGHUP first (graceful), then SIGKILL.
-        let _ = nix::sys::signal::killpg(p, nix::sys::signal::Signal::SIGHUP);
-        let _ = nix::sys::signal::kill(p, nix::sys::signal::Signal::SIGHUP);
-        let _ = nix::sys::signal::killpg(p, nix::sys::signal::Signal::SIGKILL);
-        let _ = nix::sys::signal::kill(p, nix::sys::signal::Signal::SIGKILL);
-        child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)
+        let (_, status) = retry_on_intr(|| process::waitpid(Some(pid), WaitOptions::empty()))?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(status.exit_status().unwrap_or(-1))
     })
-    .await
-    .unwrap_or(-1)
+    .await?
 }
 
-/// State the monitor keeps for the (single) worker connection.
+/// The control loop owns the session until collection or disconnect; its
+/// supervisor owns all process operations and closes PAM before publishing exit.
+struct Session {
+    conn_id: u64,
+    signals: mpsc::Sender<quish_proto::Signal>,
+    exit: oneshot::Receiver<i32>,
+}
+
 #[derive(Default)]
 struct State {
     /// conn_id → authenticated username (identity is monitor-owned).
     users: HashMap<u64, String>,
-    /// session_id → spawned child (for reaping).
-    sessions: HashMap<u64, Child>,
-    /// conn_id → its live session ids (for kill-on-close).
-    conn_sessions: SessionIndex,
-    /// conn_id → its parked multi-round challenge (bounded + TTL'd, keyed by the
-    /// server-assigned conn_id so it can never be resumed on another connection).
+    sessions: HashMap<u64, Session>,
     challenges: crate::transport::ChallengeStore,
     next_session: u64,
-    /// session_id → open PAM session guard (Q1 = option B: one handle per
-    /// session, opened at spawn, closed on drop at reap/close). Keyed the same
-    /// as `sessions` so the guard's lifetime tracks the child's. Empty in
-    /// no-PAM builds.
-    #[cfg(feature = "pam")]
-    pam_sessions: HashMap<u64, quish_auth::pam::PamSession>,
 }
 
-async fn serve_control(mut listener: UnixSeqpacketListener, registry: Arc<Registry>) -> Result<()> {
-    let sock = listener.accept().await.context("accept worker ctrl")?;
-    let mut st = State::default();
+async fn serve_control(
+    mut listener: UnixSeqpacketListener,
+    registry: Arc<Registry>,
+    worker: process::Pid,
+) -> Result<()> {
+    // A worker that dies before connecting will never produce a socket EOF.
+    let sock = tokio::select! {
+        sock = listener.accept() => sock.context("accept worker ctrl")?,
+        result = observe_exit(worker) => {
+            result?;
+            anyhow::bail!("worker exited before opening control channel");
+        }
+    };
+    control_loop(sock, registry, State::default()).await
+}
 
+async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: State) -> Result<()> {
     loop {
         let req = match ipc::ctrl_recv::<Request>(&sock).await? {
             ipc::Recv::Closed => break,
@@ -476,241 +570,57 @@ async fn serve_control(mut listener: UnixSeqpacketListener, registry: Arc<Regist
             }
 
             Request::SpawnShell { conn_id, term } => {
-                let reply = match st.users.get(&conn_id).cloned() {
-                    Some(user) => {
-                        // Open a PAM login session (Q1=B: fresh handle, no
-                        // re-auth) BEFORE spawning so pam_env/limits/loginuid
-                        // apply and the login registers (who/utmp/lastlog). This
-                        // runs only post-`Allow`, so it never shapes an auth
-                        // failure. Fail-soft: a session-stage error is surfaced
-                        // (warn) but does not lock out an already-authenticated
-                        // user — a failing `required` module is logged, not fatal
-                        // (see plan 022 maintenance notes).
-                        #[cfg(feature = "pam")]
-                        let pam = match quish_auth::pam::open_session(&user) {
-                            Ok(s) => Some(s),
-                            Err(e) => {
-                                warn!(%conn_id, %user, error = %e, "pam open_session failed; spawning without a PAM session");
-                                None
-                            }
-                        };
-                        #[cfg(feature = "pam")]
-                        let pam_env = pam.as_ref().map(|s| ipc::encode_pam_env(s.env()));
-                        #[cfg(not(feature = "pam"))]
-                        let pam_env: Option<String> = None;
-
-                        match spawn_shell(&user, &term, pam_env.as_deref()) {
-                            Ok((child, master)) => {
-                                let id = st.alloc(conn_id, child);
-                                // Hold the guard for the session's lifetime; it
-                                // closes (pam_close_session + DELETE_CRED) when
-                                // dropped at Reap/Close.
-                                #[cfg(feature = "pam")]
-                                if let Some(guard) = pam {
-                                    st.pam_sessions.insert(id, guard);
-                                }
-                                ipc::ctrl_send(
-                                    &sock,
-                                    &Response::Spawned { session_id: id },
-                                    &[master.as_fd()],
-                                )
-                                .await?;
-                                drop(master);
-                                continue;
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "spawn shell failed");
-                                Response::Failed
-                            }
-                        }
-                    }
-                    None => Response::Failed,
-                };
-                ipc::ctrl_send(&sock, &reply, &[]).await?;
+                st.spawn(&sock, conn_id, true, |user, env| {
+                    spawn_shell(user, &term, env)
+                })
+                .await?;
             }
-
             Request::SpawnExec { conn_id, command } => {
-                let reply = match st.users.get(&conn_id).cloned() {
-                    Some(user) => {
-                        // Open a PAM login session (Q1=B) BEFORE spawning, exactly
-                        // as SpawnShell does, so an exec channel also registers in
-                        // who/utmp/lastlog and gets pam_env/limits/loginuid. The
-                        // monitor-side open is method-agnostic (keyed off
-                        // `st.users`), so pubkey exec logins register too. Runs
-                        // only post-`Allow`; fail-soft (warn, spawn without a
-                        // session) so a session-stage error never locks out an
-                        // already-authenticated user.
-                        #[cfg(feature = "pam")]
-                        let pam = match quish_auth::pam::open_session(&user) {
-                            Ok(s) => Some(s),
-                            Err(e) => {
-                                warn!(%conn_id, %user, error = %e, "pam open_session failed; spawning without a PAM session");
-                                None
-                            }
-                        };
-                        #[cfg(feature = "pam")]
-                        let pam_env = pam.as_ref().map(|s| ipc::encode_pam_env(s.env()));
-                        #[cfg(not(feature = "pam"))]
-                        let pam_env: Option<String> = None;
-
-                        match spawn_exec(&user, &command, pam_env.as_deref()) {
-                            Ok((child, io)) => {
-                                let id = st.alloc(conn_id, child);
-                                // Hold the guard for the session's lifetime; it
-                                // closes (pam_close_session + DELETE_CRED) when
-                                // dropped at Reap/Close.
-                                #[cfg(feature = "pam")]
-                                if let Some(guard) = pam {
-                                    st.pam_sessions.insert(id, guard);
-                                }
-                                let [i, o, e] = &io;
-                                ipc::ctrl_send(
-                                    &sock,
-                                    &Response::Spawned { session_id: id },
-                                    &[i.as_fd(), o.as_fd(), e.as_fd()],
-                                )
-                                .await?;
-                                drop(io);
-                                continue;
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "spawn exec failed");
-                                Response::Failed
-                            }
-                        }
-                    }
-                    None => Response::Failed,
-                };
-                ipc::ctrl_send(&sock, &reply, &[]).await?;
+                st.spawn(&sock, conn_id, true, |user, env| {
+                    spawn_exec(user, &command, env)
+                })
+                .await?;
             }
-
             Request::SpawnTransfer { conn_id, path } => {
-                let reply = match st.users.get(&conn_id).cloned() {
-                    Some(user) => match spawn_transfer(&user, &path) {
-                        Ok((child, out)) => {
-                            let id = st.alloc(conn_id, child);
-                            ipc::ctrl_send(
-                                &sock,
-                                &Response::Spawned { session_id: id },
-                                &[out.as_fd()],
-                            )
-                            .await?;
-                            drop(out);
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "spawn transfer failed");
-                            Response::Failed
-                        }
-                    },
-                    None => Response::Failed,
-                };
-                ipc::ctrl_send(&sock, &reply, &[]).await?;
+                st.spawn(&sock, conn_id, false, |user, _| spawn_transfer(user, &path))
+                    .await?;
             }
-
             Request::SpawnTransferWrite {
                 conn_id,
                 path,
                 mode,
             } => {
-                let reply = match st.users.get(&conn_id).cloned() {
-                    Some(user) => match spawn_transfer_write(&user, &path, mode) {
-                        Ok((child, wr, rd)) => {
-                            let id = st.alloc(conn_id, child);
-                            ipc::ctrl_send(
-                                &sock,
-                                &Response::Spawned { session_id: id },
-                                &[wr.as_fd(), rd.as_fd()],
-                            )
-                            .await?;
-                            drop(wr);
-                            drop(rd);
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "spawn upload transfer failed");
-                            Response::Failed
-                        }
-                    },
-                    None => Response::Failed,
-                };
-                ipc::ctrl_send(&sock, &reply, &[]).await?;
+                st.spawn(&sock, conn_id, false, |user, _| {
+                    spawn_transfer_write(user, &path, mode)
+                })
+                .await?;
             }
-
             Request::SpawnMkdir {
                 conn_id,
                 path,
                 mode,
             } => {
-                let reply = match st.users.get(&conn_id).cloned() {
-                    Some(user) => match spawn_mkdir(&user, &path, mode) {
-                        Ok((child, out)) => {
-                            let id = st.alloc(conn_id, child);
-                            ipc::ctrl_send(
-                                &sock,
-                                &Response::Spawned { session_id: id },
-                                &[out.as_fd()],
-                            )
-                            .await?;
-                            drop(out);
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "spawn mkdir failed");
-                            Response::Failed
-                        }
-                    },
-                    None => Response::Failed,
-                };
-                ipc::ctrl_send(&sock, &reply, &[]).await?;
+                st.spawn(&sock, conn_id, false, |user, _| {
+                    spawn_mkdir(user, &path, mode)
+                })
+                .await?;
             }
-
-            Request::Reap { session_id } => {
-                let reply = match st.sessions.remove(&session_id) {
-                    Some(child) => {
-                        // child already taken from `sessions`; drop it from the
-                        // reverse index too so `Close` doesn't double-reap.
-                        st.forget_session(session_id);
-                        let code = reap_child(child).await;
-                        // Close the PAM session after the child has exited
-                        // (guard Drop → pam_close_session + setcred(DELETE_CRED)).
-                        // Balances the open at spawn; a missing entry is a no-op.
-                        #[cfg(feature = "pam")]
-                        drop(st.pam_sessions.remove(&session_id));
-                        Response::Exited(code)
-                    }
-                    None => Response::Failed,
-                };
-                ipc::ctrl_send(&sock, &reply, &[]).await?;
+            Request::Status { session_id } => {
+                ipc::ctrl_send(&sock, &st.status(session_id), &[]).await?;
             }
-
+            Request::Terminate { session_id } => {
+                st.sessions.remove(&session_id);
+                ipc::ctrl_send(&sock, &Response::Closed, &[]).await?;
+            }
             Request::Close { conn_id } => {
                 st.users.remove(&conn_id);
                 st.challenges.clear(conn_id);
-                for sid in st.conn_sessions.take_conn(conn_id) {
-                    if let Some(child) = st.sessions.remove(&sid) {
-                        let _ = reap_child(child).await;
-                    }
-                    // Close the PAM session too, so a client disconnect never
-                    // leaks a stale utmp/logind entry (plan 022 maintenance note).
-                    #[cfg(feature = "pam")]
-                    drop(st.pam_sessions.remove(&sid));
-                }
+                st.sessions.retain(|_, session| session.conn_id != conn_id);
                 ipc::ctrl_send(&sock, &Response::Closed, &[]).await?;
             }
-
             Request::Signal { session_id, signal } => {
-                if let Some(child) = st.sessions.get(&session_id) {
-                    let pid = child.id() as i32;
-                    let sig = match signal {
-                        quish_proto::Signal::Int => nix::sys::signal::Signal::SIGINT,
-                        quish_proto::Signal::Quit => nix::sys::signal::Signal::SIGQUIT,
-                        quish_proto::Signal::Term => nix::sys::signal::Signal::SIGTERM,
-                    };
-                    // Signal the whole session process group (negative pid). The
-                    // exec session helper setsid()s (Step 3) so pgid == pid and
-                    // the target command dies even if the login shell wrapped it.
-                    let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
+                if let Some(session) = st.sessions.get(&session_id) {
+                    let _ = session.signals.send(signal).await;
                 }
                 ipc::ctrl_send(&sock, &Response::Closed, &[]).await?;
             }
@@ -722,18 +632,87 @@ async fn serve_control(mut listener: UnixSeqpacketListener, registry: Arc<Regist
 }
 
 impl State {
-    fn alloc(&mut self, conn_id: u64, child: Child) -> u64 {
+    async fn spawn<const N: usize>(
+        &mut self,
+        sock: &UnixSeqpacket,
+        conn_id: u64,
+        _login: bool,
+        spawn: impl FnOnce(&str, Option<&str>) -> Result<(Child, [OwnedFd; N])>,
+    ) -> Result<()> {
+        let Some(user) = self.users.get(&conn_id) else {
+            return ipc::ctrl_send(sock, &Response::Failed, &[]).await;
+        };
+        // Open only after authentication, before spawning, so login modules
+        // can set limits and environment. Session failures remain fail-soft.
+        #[cfg(feature = "pam")]
+        let pam = if _login {
+            match quish_auth::pam::open_session(user) {
+                Ok(session) => Some(session),
+                Err(e) => {
+                    warn!(%conn_id, %user, error = %e, "pam open_session failed; spawning without a PAM session");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "pam")]
+        let env = pam
+            .as_ref()
+            .map(|session| ipc::encode_pam_env(session.env()));
+        #[cfg(not(feature = "pam"))]
+        let env: Option<String> = None;
+
+        let (child, fds) = match spawn(user, env.as_deref()) {
+            Ok(result) => result,
+            Err(e) => {
+                warn!(error = %e, "session spawn failed");
+                return ipc::ctrl_send(sock, &Response::Failed, &[]).await;
+            }
+        };
         self.next_session += 1;
-        let id = self.next_session;
-        self.sessions.insert(id, child);
-        self.conn_sessions.insert(conn_id, id);
-        id
+        let session_id = self.next_session;
+        let (signals, rx) = mpsc::channel(8);
+        let (done, exit) = oneshot::channel();
+        self.sessions.insert(
+            session_id,
+            Session {
+                conn_id,
+                signals,
+                exit,
+            },
+        );
+        let pid = Pid::from_raw(child.id() as i32);
+        tokio::task::spawn_local(async move {
+            let result = supervise_child(pid, rx).await;
+            #[cfg(feature = "pam")]
+            drop(pam);
+            match result {
+                Ok(code) => {
+                    let _ = done.send(code);
+                }
+                Err(e) => warn!(%session_id, error = %e, "session supervision failed"),
+            }
+        });
+        ipc::ctrl_send(
+            sock,
+            &Response::Spawned { session_id },
+            &fds.each_ref().map(AsFd::as_fd),
+        )
+        .await
     }
 
-    /// Remove a reaped session from both the child store and the reverse index.
-    fn forget_session(&mut self, session_id: u64) {
+    fn status(&mut self, session_id: u64) -> Response {
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return Response::Failed;
+        };
+        let response = match session.exit.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return Response::Pending,
+            Err(oneshot::error::TryRecvError::Closed) => Response::Failed,
+            Ok(code) => Response::Exited(code),
+        };
         self.sessions.remove(&session_id);
-        self.conn_sessions.forget(session_id);
+        response
     }
 }
 
@@ -743,7 +722,7 @@ impl State {
 /// `pam_env` (when `Some`) is the serialized PAM environment from the open
 /// session (see `ipc::encode_pam_env`); it is handed to the session helper via
 /// `ENV_SESS_PAM_ENV`. Always `None` in no-PAM builds.
-fn spawn_shell(user: &str, term: &str, pam_env: Option<&str>) -> Result<(Child, PtyMaster)> {
+fn spawn_shell(user: &str, term: &str, pam_env: Option<&str>) -> Result<(Child, [OwnedFd; 1])> {
     let u = crate::privdrop::lookup_user(user)?;
     let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY).context("posix_openpt")?;
     grantpt(&master).context("grantpt")?;
@@ -768,7 +747,7 @@ fn spawn_shell(user: &str, term: &str, pam_env: Option<&str>) -> Result<(Child, 
         cmd.env(ipc::ENV_SESS_PAM_ENV, env);
     }
     let child = cmd.spawn().context("spawn shell session")?;
-    Ok((child, master))
+    Ok((child, [master.into()]))
 }
 
 /// Spawn `command` for `user` with piped stdio. Returns the child and the three
@@ -777,11 +756,7 @@ fn spawn_shell(user: &str, term: &str, pam_env: Option<&str>) -> Result<(Child, 
 /// `pam_env` (when `Some`) is the serialized PAM environment from the open
 /// session (see `ipc::encode_pam_env`); it is handed to the session helper via
 /// `ENV_SESS_PAM_ENV`. Always `None` in no-PAM builds.
-fn spawn_exec(
-    user: &str,
-    command: &str,
-    pam_env: Option<&str>,
-) -> Result<(Child, [std::os::fd::OwnedFd; 3])> {
+fn spawn_exec(user: &str, command: &str, pam_env: Option<&str>) -> Result<(Child, [OwnedFd; 3])> {
     let u = crate::privdrop::lookup_user(user)?;
     let mut cmd = session_command(&u);
     cmd.env(ipc::ENV_SESS_COMMAND, command)
@@ -801,7 +776,7 @@ fn spawn_exec(
 /// Spawn a transfer helper for `user` that opens `path` (as the user) and copies
 /// it to its stdout. Only stdout is piped; the helper never reads stdin. Returns
 /// the child (for reaping) and the stdout read fd passed to the worker.
-fn spawn_transfer(user: &str, path: &str) -> Result<(Child, std::os::fd::OwnedFd)> {
+fn spawn_transfer(user: &str, path: &str) -> Result<(Child, [OwnedFd; 1])> {
     let u = crate::privdrop::lookup_user(user)?;
     let mut child = session_command(&u)
         .env(ipc::ENV_SESS_TRANSFER_PATH, path)
@@ -810,49 +785,34 @@ fn spawn_transfer(user: &str, path: &str) -> Result<(Child, std::os::fd::OwnedFd
         .spawn()
         .context("spawn transfer session")?;
     let o = child.stdout.take().context("no stdout")?;
-    Ok((child, o.into()))
+    Ok((child, [o.into()]))
 }
 
-/// Spawn a mkdir helper for `user` that creates `path` (as the user) with
-/// `mode`. Only stdout is piped — the helper writes nothing to it; the pipe
-/// exists solely so the worker can observe the helper's exit (EOF) before
-/// reaping, keeping the try_wait+kill reaper from SIGKILLing a live helper.
-fn spawn_mkdir(user: &str, path: &str, mode: u32) -> Result<(Child, std::os::fd::OwnedFd)> {
+/// Spawn a mkdir helper for `user` with no worker-facing pipes.
+fn spawn_mkdir(user: &str, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 0])> {
     let u = crate::privdrop::lookup_user(user)?;
-    let mut child = session_command(&u)
+    let child = session_command(&u)
         .env(ipc::ENV_SESS_MKDIR_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .spawn()
         .context("spawn mkdir session")?;
-    let o = child.stdout.take().context("no stdout")?;
-    Ok((child, o.into()))
+    Ok((child, []))
 }
 
-/// Spawn an upload helper for `user` that creates/writes `path` (as the user)
-/// with `mode`, copying its stdin into the file. Returns the child (for reaping),
-/// the stdin WRITE fd (the worker pumps client bytes into it), and the stdout
-/// READ fd. The helper writes nothing to stdout; that pipe exists solely so the
-/// worker can observe the helper's exit (EOF on stdout) before reaping, exactly
-/// as the download pump waits on stdout — the shared try_wait+kill reaper (plan
-/// 003) would otherwise SIGKILL a still-finishing helper and truncate the file.
-fn spawn_transfer_write(
-    user: &str,
-    path: &str,
-    mode: u32,
-) -> Result<(Child, std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+/// Spawn an upload helper; the worker writes the file contents to its stdin.
+fn spawn_transfer_write(user: &str, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 1])> {
     let u = crate::privdrop::lookup_user(user)?;
     let mut child = session_command(&u)
         .env(ipc::ENV_SESS_TRANSFER_WRITE_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .spawn()
         .context("spawn upload transfer session")?;
     let i = child.stdin.take().context("no stdin")?;
-    let o = child.stdout.take().context("no stdout")?;
-    Ok((child, i.into(), o.into()))
+    Ok((child, [i.into()]))
 }
 
 /// Base `--internal-run-session` command for `user` (identity envs common to
@@ -878,31 +838,170 @@ fn session_command(u: &User) -> Command {
 mod tests {
     use super::*;
 
-    #[test]
-    fn take_conn_returns_all_sessions() {
-        let mut idx = SessionIndex::default();
-        idx.insert(1, 10);
-        idx.insert(1, 11);
-        let mut got = idx.take_conn(1);
-        got.sort_unstable();
-        assert_eq!(got, vec![10, 11]);
-        // draining removes the entry
-        assert!(idx.take_conn(1).is_empty());
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+
+    async fn call(worker: &UnixSeqpacket, request: Request) -> Response {
+        ipc::ctrl_send(worker, &request, &[]).await.unwrap();
+        let ipc::Recv::Msg(reply, _) = ipc::ctrl_recv(worker).await.unwrap() else {
+            panic!("missing monitor reply");
+        };
+        reply
     }
 
-    #[test]
-    fn forget_removes_session_from_conn() {
-        let mut idx = SessionIndex::default();
-        idx.insert(1, 10);
-        idx.insert(1, 11);
-        idx.forget(10);
-        assert_eq!(idx.take_conn(1), vec![11]);
+    // Use real children and control IPC without requiring root or a login.
+    // Each child installs its handlers before acknowledging readiness, then
+    // closes stdout and blocks on a socket that stays open through shutdown.
+    async fn with_sessions<const N: usize>(
+        connections: [u64; N],
+        client: impl AsyncFnOnce(UnixSeqpacket, [u64; N]),
+    ) {
+        let local = tokio::task::LocalSet::new();
+        let (monitor, worker) = UnixSeqpacket::pair().unwrap();
+        let mut st = State::default();
+        let mut ids = [0; N];
+        let mut children = Vec::new();
+        for (conn_id, id) in connections.into_iter().zip(&mut ids) {
+            let (mut ready, io) = UnixStream::pair().unwrap();
+            let child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "trap '' HUP; trap 'exit 37' INT; printf r; exec >&- 2>&-; read -r line",
+                ])
+                .process_group(0)
+                .stdin(OwnedFd::from(io.try_clone().unwrap()))
+                .stdout(OwnedFd::from(io))
+                .spawn()
+                .unwrap();
+            ready
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            ready.read_exact(&mut [0]).unwrap();
+            children.push((process::Pid::from_child(&child), ready));
+            st.users.entry(conn_id).or_default();
+            local
+                .run_until(st.spawn(&monitor, conn_id, false, |_, _| Ok((child, []))))
+                .await
+                .unwrap();
+            let ipc::Recv::Msg(Response::Spawned { session_id }, _) =
+                ipc::ctrl_recv(&worker).await.unwrap()
+            else {
+                panic!("missing session id");
+            };
+            *id = session_id;
+        }
+
+        let registry = build_registry(false, Default::default(), None);
+        let serve = async move {
+            local
+                .run_until(control_loop(monitor, registry, st))
+                .await
+                .unwrap();
+            local.await;
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(serve, client(worker, ids));
+        })
+        .await
+        .expect("monitor stalled");
+        for (pid, _input) in children {
+            let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            assert!(
+                matches!(process::waitid(WaitId::Pid(pid), flags), Err(Errno::CHILD)),
+                "child {pid:?} not reaped"
+            );
+        }
     }
 
-    #[test]
-    fn take_conn_unknown_is_empty() {
-        let mut idx = SessionIndex::default();
-        assert!(idx.take_conn(99).is_empty());
+    #[tokio::test]
+    async fn termination_connection_close_and_worker_loss_reap_their_sessions() {
+        with_sessions([1, 1, 2], async |worker, [a, b, c]| {
+            for _ in 0..2 {
+                assert!(matches!(
+                    call(&worker, Request::Terminate { session_id: a }).await,
+                    Response::Closed
+                ));
+            }
+            assert!(matches!(
+                call(&worker, Request::Status { session_id: a }).await,
+                Response::Failed
+            ));
+            assert!(matches!(
+                call(&worker, Request::Status { session_id: b }).await,
+                Response::Pending
+            ));
+            assert!(matches!(
+                call(&worker, Request::Close { conn_id: 1 }).await,
+                Response::Closed
+            ));
+            assert!(matches!(
+                call(&worker, Request::Status { session_id: b }).await,
+                Response::Failed
+            ));
+            assert!(matches!(
+                call(&worker, Request::Status { session_id: c }).await,
+                Response::Pending
+            ));
+            // No Close for c: losing the control socket must terminate it.
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pending_session_accepts_signals_and_exit_races_with_termination() {
+        with_sessions([1, 1], async |worker, [a, b]| {
+            for session_id in [a, b] {
+                assert!(matches!(
+                    call(&worker, Request::Status { session_id }).await,
+                    Response::Pending
+                ));
+                let interrupt = Request::Signal {
+                    session_id,
+                    signal: quish_proto::Signal::Int,
+                };
+                assert!(matches!(call(&worker, interrupt).await, Response::Closed));
+            }
+            assert!(matches!(
+                call(&worker, Request::Terminate { session_id: b }).await,
+                Response::Closed
+            ));
+            loop {
+                match call(&worker, Request::Status { session_id: a }).await {
+                    Response::Pending => tokio::task::yield_now().await,
+                    Response::Exited(37) => break,
+                    other => panic!("unexpected status: {other:?}"),
+                }
+            }
+            assert!(matches!(
+                call(&worker, Request::Terminate { session_id: a }).await,
+                Response::Closed
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn normal_exit_stops_background_job_holding_output_open() {
+        let (mut output, writer) = UnixStream::pair().unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP; sleep 10 & exit 37"])
+            .process_group(0)
+            .stdout(OwnedFd::from(writer))
+            .spawn()
+            .unwrap();
+        let (_signals, rx) = mpsc::channel(1);
+        let pid = Pid::from_raw(child.id() as i32);
+        drop(child); // supervise_child owns waitpid.
+        let code = tokio::time::timeout(Duration::from_secs(3), supervise_child(pid, rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 37);
+        output
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(output.read(&mut [0]).unwrap(), 0, "job still holds stdout");
     }
 
     #[test]

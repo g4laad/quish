@@ -282,6 +282,8 @@ async fn handle_connection(
 
     let conn_fails = Arc::new(AtomicU32::new(0));
     let mut first = true;
+    // Dropping the connection cancels even quiet, half-closed channels.
+    let mut requests = tokio::task::JoinSet::new();
     loop {
         // Reap connect-and-idle: the first request must arrive promptly.
         let accepted = if first {
@@ -301,7 +303,8 @@ async fn handle_connection(
                 let limiter = limiter.clone();
                 let conn_info = conn_info.clone();
                 let conn_fails = conn_fails.clone();
-                tokio::spawn(async move {
+                while requests.try_join_next().is_some() {}
+                requests.spawn(async move {
                     if let Err(e) = handle_request(
                         resolver,
                         path,

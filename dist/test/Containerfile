@@ -21,6 +21,12 @@ RUN useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin quish && 
 
 # PAM policy for the `quish` service (matches dist/pam.d/quish).
 COPY dist/pam.d/quish /etc/pam.d/quish
+# pam_lastlog records opens but not closes here. Observe actual PAM callbacks,
+# scoped to the invoking monitor, without changing production PAM policy.
+RUN printf '%s\n' '#!/bin/sh' 'echo "$PAM_TYPE" >> "/run/quish-pam-$PPID"' \
+        > /usr/local/bin/quish-test-session && \
+    chmod 755 /usr/local/bin/quish-test-session && \
+    echo 'session optional pam_exec.so quiet /usr/local/bin/quish-test-session' >> /etc/pam.d/quish
 
 WORKDIR /src
 COPY . .
@@ -38,6 +44,6 @@ RUN cargo build --workspace --features quish-server/pam
 # --test-threads=1: each scenario spawns a real root monitor with a global
 # /run/quishd.sock.d-<pid> socket dir and drives timing-sensitive session
 # teardown; serialize so socket_dir_is_root_only sees exactly one dir and the
-# reap/disconnect guards aren't perturbed by concurrent daemons.
+# wtmp checks aren't perturbed by concurrent daemons.
 CMD ["cargo", "test", "-p", "quish-server", "--features", "pam", \
      "--test", "privsep_e2e", "--", "--ignored", "--nocapture", "--test-threads=1"]

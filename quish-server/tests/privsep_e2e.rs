@@ -422,122 +422,57 @@ fn socket_dir_is_root_only_privsep() {
     drop(server);
 }
 
-#[test]
-#[ignore]
-fn reap_does_not_wedge_the_monitor_privsep() {
-    // Guards plan 003 (part 1): an exec that closes its stdout/stderr but keeps
-    // running must not wedge the monitor's serial control loop. Pre-003 the
-    // reap would wait() on a live child forever; a concurrent second exec would
-    // then hang. Post-003 the second returns promptly.
-    let user = test_user();
-    let pw = test_password();
-    let server = PrivsepServer::start();
-    let target = format!("{user}@{}", server.addr);
+#[path = "common/lifecycle.rs"]
+mod lifecycle;
 
-    thread::scope(|s| {
-        // First exec: closes stdout/stderr, then lingers briefly.
-        let bg = s.spawn(|| {
-            run_client(
-                &server,
-                &[&target, "sh", "-c", "exec >&- 2>&-; sleep 2"],
-                Some(&pw),
-            )
-        });
-
-        // Second exec on the SAME server, immediately: must return well before
-        // the first thread's 2s sleep matters.
-        let start = Instant::now();
-        let out2 = run_client(&server, &[&target, "echo", "second-login"], Some(&pw));
-        let elapsed = start.elapsed();
-
-        assert!(
-            out2.status.success() && String::from_utf8_lossy(&out2.stdout).contains("second-login"),
-            "second exec failed (monitor may be wedged): {out2:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "second exec took {elapsed:?} (>5s): the monitor's control loop is wedged"
-        );
-
-        let _ = bg.join();
-    });
+fn lifecycle_server() -> PrivsepServer {
+    PrivsepServer::start()
 }
 
-#[test]
-#[ignore]
-fn disconnect_kills_the_session_privsep() {
-    // Guards plan 003 (part 2): when the client disconnects, the monitor's
-    // Close reap must SIGKILL the whole session process GROUP (killpg), not just
-    // the leader pid, so backgrounded jobs — even ones ignoring SIGHUP — are
-    // reaped. A shell backgrounds a uniquely-named `sleep 293`; after we kill the
-    // client, that marker must die. The distinctive duration keeps pgrep from
-    // matching anything else.
-    let user = test_user();
-    let pw = test_password();
-    let server = PrivsepServer::start();
-
-    let mut child = spawn_interactive_client(&server, &user, &pw);
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-
-    let (tx, rx) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut r = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match r.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line.contains("started") {
-                        let _ = tx.send(());
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    // Keep stdin OPEN so the shell stays live; background a marker process.
-    // `trap '' HUP` makes the shell (and the `sleep` it backgrounds, which inherits
-    // the ignore) immune to SIGHUP, so the PTY-hangup / leader-only-kill path can
-    // NOT reap the job. The marker then dies ONLY if the monitor's Close reap
-    // signals the whole process GROUP with SIGKILL (killpg). This turns a timing-
-    // dependent flake into a deterministic guard: it fails on a leader-only reap and
-    // passes on a group reap.
-    stdin
-        .write_all(b"trap '' HUP; sleep 293 & echo started\n")
-        .expect("write to client stdin");
-    stdin.flush().expect("flush client stdin");
-
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("shell never reported 'started'");
-
-    // Simulate a disconnect: kill the client outright.
-    child.kill().expect("kill client");
-    let _ = child.wait();
-    drop(stdin);
-    let _ = reader.join();
-
-    // The session's `sleep 293` must be reaped within a few seconds.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut gone = false;
-    while Instant::now() < deadline {
-        let matched = Command::new("pgrep")
-            .args(["-u", &user, "-f", "sleep 293"])
-            .status()
-            .expect("run pgrep")
-            .success();
-        if !matched {
-            gone = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
+impl PrivsepServer {
+    async fn lifecycle_client(&self) -> lifecycle::Client {
+        lifecycle::Client::connect(self.addr, &self.fingerprint, &test_user(), &test_password())
+            .await
     }
-    assert!(
-        gone,
-        "session process 'sleep 293' survived client disconnect (plan 003 teardown regressed)"
-    );
+
+    // Before any sessions are opened the monitor has exactly one child.
+    fn worker_pid(&self) -> u32 {
+        let pid = self.child.id();
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("expected the worker as the monitor's only child")
+    }
+
+    fn pam_events(&self) -> String {
+        std::fs::read_to_string(format!("/run/quish-pam-{}", self.child.id()))
+            .expect("missing test PAM session trace")
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn lifecycle_worker_loss_reaps_session_and_closes_pam() {
+    lifecycle::bounded(async {
+        let mut server = lifecycle_server();
+        let worker = server.worker_pid();
+        let mut client = server.lifecycle_client().await;
+        let (_channel, _gate, pid) = client.blocked("trap \"\" HUP TERM").await;
+        assert_eq!(server.pam_events(), "open_session\n");
+
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(worker.try_into().unwrap()),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        lifecycle::reaped(pid).await;
+        while server.child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.pam_events(), "open_session\nclose_session\n");
+    })
+    .await;
 }
 
 /// A loopback echo server (mirrors `e2e.rs::spawn_echo_server`): echoes back
@@ -1346,10 +1281,8 @@ fn pam_session_registers_a_shell_login_privsep() {
     // (`pam_open_session`) so the login registers with the host accounting, and
     // that session must be closed at logout (`pam_close_session`).
     //
-    // Accounting signal: `pam_lastlog` writes a wtmp login record on session
-    // open and a logout record on close. We assert an OPEN record appears for
-    // the user while the shell is live (registration), and that it is gone
-    // (closed) after logout+reap (un-registration). `who`/utmp is NOT used: the
+    // `pam_lastlog` writes only a login record here; the test image's
+    // pam_exec hook observes the corresponding logout. `who`/utmp is NOT used: the
     // rootless-podman image has no `/var/run/utmp` (and no logind), so `who` is
     // always empty here — wtmp via `pam_lastlog` is the portable signal. See the
     // plan's Decision record ("Verified via") for why logind/utmp are not
@@ -1400,19 +1333,7 @@ fn pam_session_registers_a_shell_login_privsep() {
          (open records {open_before} -> {open_during}); pam_open_session/pam_lastlog did not run"
     );
 
-    // Log out: the shell `exit` ends the session -> monitor Reap -> the PAM
-    // guard drops -> pam_close_session + pam_setcred(DELETE_CRED). We require the
-    // client to exit cleanly and promptly, which proves the close path ran
-    // without wedging the monitor (reap_does_not_wedge covers the same path).
-    //
-    // NOTE (un-registration signal): pam_lastlog writes only a *login* record to
-    // wtmp, not a logout one, and this image has no logind — so there is no
-    // observable accounting signal for session close here (every login leaves a
-    // permanent "gone - no logout" wtmp record; hence `open_before` may be > 0).
-    // Session close is therefore verified structurally (the guard's Drop runs
-    // pam_close_session at Reap/Close) and by clean, non-wedging teardown, not
-    // by a wtmp logout record. On a systemd host `pam_systemd` would remove the
-    // logind session, giving an observable close signal (deferred; see plan 022).
+    assert_eq!(server.pam_events(), "open_session\n");
     stdin
         .write_all(b"exit\n")
         .expect("write exit to client stdin");
@@ -1420,67 +1341,39 @@ fn pam_session_registers_a_shell_login_privsep() {
 
     let (done_tx, done_rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = child.wait();
-        let _ = done_tx.send(());
+        let _ = done_tx.send(child.wait().expect("wait for client"));
     });
-    done_rx
+    let status = done_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("client did not exit within 10s after logout (close path wedged?)");
+    assert!(status.success(), "shell logout failed: {status}");
+    assert_eq!(server.pam_events(), "open_session\nclose_session\n");
     drop(stdin);
     let _ = reader.join();
 }
 
-#[test]
+#[tokio::test]
 #[ignore]
-fn pam_session_registers_an_exec_privsep() {
-    // Plan 022 Phase 2: an EXEC channel (`quish host cmd`, not an interactive
-    // shell) must also run the PAM *session* stack (`pam_open_session`) so a
-    // non-interactive login registers with host accounting exactly like a shell
-    // login. This is the exec analogue of
-    // `pam_session_registers_a_shell_login_privsep`.
-    //
-    // Accounting signal is wtmp via `pam_lastlog` (same as the shell test): we
-    // background a long-ish exec and, while it is live, assert an OPEN login
-    // record appears for the user above baseline. `who`/utmp and logind are not
-    // usable in the rootless image (see that test / the plan's Decision record),
-    // and session *close* has no observable wtmp signal here — it is verified
-    // structurally via the guard's Drop (pam_close_session + DELETE_CRED at
-    // Reap/Close), not by a logout record.
-    let user = test_user();
-    let pw = test_password();
-    let server = PrivsepServer::start();
-    let target = format!("{user}@{}", server.addr);
+async fn lifecycle_pam_session_registers_and_logs_out_an_exec_privsep() {
+    use tokio::io::AsyncWriteExt;
 
-    let open_before = count_open_login_records(&user);
-
-    let open_during = thread::scope(|s| {
-        // Background a long-ish exec so the PAM session stays open while we poll.
-        let bg = s.spawn(|| run_client(&server, &[&target, "sleep", "3"], Some(&pw)));
-
-        // Poll for the login record to appear: auth + spawn + open_session take a
-        // moment. Give up after ~2s, comfortably inside the `sleep 3` window.
-        let mut seen = open_before;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let now = count_open_login_records(&user);
-            if now > open_before {
-                seen = now;
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-
-        let out = bg.join().expect("exec client thread panicked");
-        assert!(out.status.success(), "backgrounded exec failed: {out:?}");
-        seen
-    });
-
-    eprintln!("open_before={open_before} open_during={open_during}");
-    assert!(
-        open_during > open_before,
-        "PAM session did not register the exec login in wtmp \
-         (open records {open_before} -> {open_during}); pam_open_session/pam_lastlog did not run"
-    );
+    lifecycle::bounded(async {
+        let server = lifecycle_server();
+        let user = test_user();
+        let open_before = count_open_login_records(&user);
+        let mut client = server.lifecycle_client().await;
+        let (channel, mut gate, _) = client.blocked("exec 1>&- 2>&-").await;
+        assert!(
+            count_open_login_records(&user) > open_before,
+            "no wtmp login"
+        );
+        assert_eq!(server.pam_events(), "open_session\n");
+        gate.write_all(b"go\n").await.unwrap();
+        lifecycle::expect_exit(channel, b"", 37).await;
+        // Collection must close the PAM session, not wait for QUIC teardown.
+        assert_eq!(server.pam_events(), "open_session\nclose_session\n");
+    })
+    .await;
 }
 
 #[test]
@@ -1491,9 +1384,7 @@ fn pam_session_registers_a_pubkey_login_privsep() {
     // in host accounting just like a password login, with NO `pubkey.rs` change.
     // This proves that method-agnostic open for a pubkey exec channel.
     //
-    // Same wtmp-via-pam_lastlog signal and live-window technique as the exec
-    // test; same caveats apply (no utmp/logind in the image; session close has
-    // no observable wtmp signal here, verified structurally via the guard Drop).
+    // Observe login via pam_lastlog and logout via the test image's pam_exec hook.
     let user = test_user();
     let server = PrivsepServer::start();
     let target = format!("{user}@{}", server.addr);
@@ -1541,6 +1432,7 @@ fn pam_session_registers_a_pubkey_login_privsep() {
     let _ = std::fs::remove_file(&authorized);
 
     assert!(out.status.success(), "pubkey exec failed: {out:?}");
+    assert_eq!(server.pam_events(), "open_session\nclose_session\n");
     eprintln!("open_before={open_before} open_during={open_during}");
     assert!(
         open_during > open_before,

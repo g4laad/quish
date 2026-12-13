@@ -84,6 +84,9 @@ impl DevServer {
         cmd.args(["--listen", "127.0.0.1:0", "--dev-insecure-user", user])
             .args(extra_args)
             .env("HOME", home)
+            // Match the Podman login shell. A fresh HOME can otherwise launch
+            // an interactive first-run wizard instead of a command prompt.
+            .env("SHELL", "/bin/bash")
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = cmd.spawn().expect("spawn quishd");
@@ -128,6 +131,23 @@ impl DevServer {
             addr,
             fingerprint,
         }
+    }
+}
+
+#[path = "common/lifecycle.rs"]
+mod lifecycle;
+
+fn lifecycle_server() -> DevServer {
+    DevServer::start("testuser")
+}
+
+impl DevServer {
+    async fn lifecycle_client(&self) -> lifecycle::Client {
+        lifecycle::Client::connect(self.addr, &self.fingerprint, "testuser", "anything").await
+    }
+
+    fn worker_pid(&self) -> u32 {
+        self.child.id()
     }
 }
 

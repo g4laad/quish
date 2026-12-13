@@ -6,11 +6,15 @@
 //! process exits (final `ExitStatus` frame) or a side hangs up.
 //!
 //! Cancel-safety: H3 `recv_data` is not cancel-safe, so it is never `select!`ed
-//! directly. A dedicated task ([`spawn_frame_reader`]) owns the recv half and
+//! directly. A dedicated task ([`read_frames`]) owns the recv half and
 //! feeds decoded frames into an mpsc the main loop selects over.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,9 +24,9 @@ use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use quish_proto::{ChannelMessage, ChannelOpen};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
 
 pub(crate) type FullStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -66,15 +70,15 @@ pub async fn serve(stream: FullStream, allow_forward: bool) -> Result<()> {
         }
         ChannelOpen::ReadFile { path } => {
             info!("readfile channel");
-            transfer(send, path).await
+            with_frames(reader, |_frames| transfer(send, path)).await
         }
         ChannelOpen::WriteFile { path, mode } => {
             info!("writefile channel");
-            transfer_write(send, reader, path, mode).await
+            with_frames(reader, |frames| transfer_write(send, frames, path, mode)).await
         }
         ChannelOpen::MkDir { path, mode } => {
             info!("mkdir channel");
-            mkdir(send, path, mode).await
+            with_frames(reader, |_frames| mkdir(send, path, mode)).await
         }
     }
 }
@@ -86,8 +90,12 @@ pub async fn serve(stream: FullStream, allow_forward: bool) -> Result<()> {
 /// enforces the real per-user identity boundary.
 async fn transfer(mut send: SendHalf, path: String) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    let reader = std::thread::spawn(move || -> std::io::Result<()> {
-        let file = std::fs::File::open(&path)?;
+    let reader = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
         if !file.metadata()?.file_type().is_file() {
             return Err(std::io::Error::other("not a regular file"));
         }
@@ -95,21 +103,13 @@ async fn transfer(mut send: SendHalf, path: String) -> Result<()> {
         Ok(())
     });
 
-    let mut client_gone = false;
     while let Some(chunk) = rx.recv().await {
         if !send_msg(&mut send, &ChannelMessage::Data(chunk)).await? {
-            client_gone = true;
-            break;
+            return Ok(());
         }
     }
-
-    let code = match reader.join() {
-        Ok(Ok(())) => 0,
-        _ => 1,
-    };
-    if !client_gone {
-        send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    }
+    let code = i32::from(reader.await?.is_err());
+    send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
     send.finish().await.map_err(Into::into)
 }
 
@@ -120,14 +120,15 @@ async fn transfer(mut send: SendHalf, path: String) -> Result<()> {
 /// identity boundary.
 async fn transfer_write(
     mut send: SendHalf,
-    reader: FrameReader,
+    mut frames: mpsc::Receiver<ChannelMessage>,
     path: String,
     mode: u32,
 ) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
-    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let file = std::fs::OpenOptions::new()
+            .custom_flags(libc::O_NONBLOCK)
             .write(true)
             .create(true)
             .truncate(true)
@@ -140,7 +141,6 @@ async fn transfer_write(
         Ok(())
     });
 
-    let mut frames = spawn_frame_reader(reader);
     while let Some(msg) = frames.recv().await {
         if let ChannelMessage::Data(d) = msg
             && in_tx.send(d).await.is_err()
@@ -150,10 +150,7 @@ async fn transfer_write(
     }
     drop(in_tx);
 
-    let code = match writer.join() {
-        Ok(Ok(())) => 0,
-        _ => 1,
-    };
+    let code = i32::from(writer.await?.is_err());
     send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
     send.finish().await.map_err(Into::into)
 }
@@ -199,7 +196,8 @@ async fn shell(
 
     let mut cmd = CommandBuilder::new_default_prog();
     cmd.env("TERM", if term.is_empty() { "xterm" } else { &term });
-    let mut child = pair.slave.spawn_command(cmd).context("spawning shell")?;
+    let child = pair.slave.spawn_command(cmd).context("spawning shell")?;
+    let session = Session::local(child.process_id().context("missing PTY child pid")?);
     drop(pair.slave); // parent doesn't hold the slave side
 
     // PTY output → mpsc (blocking read thread; portable-pty is std::io).
@@ -213,123 +211,280 @@ async fn shell(
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || write_loop(pty_in, in_rx));
 
-    // Child reaper → oneshot exit code.
-    let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel::<i32>();
-    std::thread::spawn(move || {
-        let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
-        let _ = exit_tx.send(code);
-    });
-
-    let master = pair.master; // kept alive; borrowed by the resize closure below
-    let frames = spawn_frame_reader(reader);
-
-    let end = pump_shell(&mut send, frames, out_rx, in_tx, move |cols, rows| {
-        let _ = master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
-    })
-    .await?;
-
-    if let PumpEnd::Drained = end {
-        let code = match exit_rx.try_recv() {
-            Ok(c) => c,
-            Err(_) => (&mut exit_rx).await.unwrap_or(-1),
+    with_frames(reader, |mut frames| async move {
+        let mut out_rx = out_rx;
+        let input = async move {
+            while let Some(msg) = frames.recv().await {
+                match msg {
+                    ChannelMessage::Data(bytes) => {
+                        let _ = in_tx.send(bytes).await;
+                    }
+                    ChannelMessage::Resize { cols, rows } => {
+                        pair.master.resize(PtySize { rows, cols, ..size })?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
         };
-        send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    }
-    send.finish().await.map_err(Into::into)
+        let drain = async {
+            while let Some(bytes) = out_rx.recv().await {
+                send_output(&mut send, ChannelMessage::Data(bytes)).await?;
+            }
+            Ok(())
+        };
+        let code = session.complete(input, drain).await?;
+        finish_session(send, code).await
+    })
+    .await
 }
 
-/// One-shot command under the login shell. stdout→`Data`, stderr→`DataErr`,
-/// exit code as the final `ExitStatus` frame.
-async fn exec(mut send: SendHalf, reader: FrameReader, command: String) -> Result<()> {
+async fn exec(send: SendHalf, reader: FrameReader, command: String) -> Result<()> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = tokio::process::Command::new(shell)
+    let mut child = std::process::Command::new(shell)
         .arg("-c")
-        .arg(&command)
+        .arg(command)
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("spawning exec")?;
+    let session = Session::local(child.id());
+    let io = SessionIo::Exec([
+        child.stdin.take().context("piped stdin")?.into(),
+        child.stdout.take().context("piped stdout")?.into(),
+        child.stderr.take().context("piped stderr")?.into(),
+    ]);
+    session.run(send, reader, io).await
+}
 
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let mut stdin = child.stdin.take().expect("piped stdin");
+/// Dropping the last signal sender cancels the independent supervisor. Keeping
+/// it here (not in the input pump) makes a clean request FIN just stdin EOF.
+pub(crate) struct Session {
+    pub signals: mpsc::Sender<quish_proto::Signal>,
+    pub collect: Option<oneshot::Sender<()>>,
+    pub exit: tokio::task::JoinHandle<Result<i32>>,
+}
 
-    // stdout/stderr → mpsc (async read tasks); mpsc → stdin (async write task).
-    // Mirrors the blocking read_loop/write_loop the privsep worker uses over fds,
-    // but with tokio's async child pipes.
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
-    tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if out_tx.send(buf[..n].to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>(64);
-    tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if err_tx.send(buf[..n].to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
-    tokio::spawn(async move {
-        while let Some(bytes) = in_rx.recv().await {
-            if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
-                break;
-            }
-        }
-        // dropping `stdin` here closes the child's stdin (EOF) when the pump
-        // drops `in_tx` on client frame-EOF or when the loop ends.
-    });
+pub(crate) enum SessionIo {
+    Shell {
+        master: OwnedFd,
+        cols: u16,
+        rows: u16,
+    },
+    Exec([OwnedFd; 3]),
+    Read(OwnedFd),
+    Write(OwnedFd),
+    Mkdir,
+}
 
-    let frames = spawn_frame_reader(reader);
-    let (sig_tx, mut sig_rx) = mpsc::channel::<quish_proto::Signal>(8);
-    let child_id = child.id(); // Option<u32>
-    let pump = pump_exec(&mut send, frames, out_rx, err_rx, in_tx, sig_tx);
-    let drain = async {
-        while let Some(s) = sig_rx.recv().await {
-            if let Some(pid) = child_id {
-                let sig = match s {
-                    quish_proto::Signal::Int => nix::sys::signal::Signal::SIGINT,
-                    quish_proto::Signal::Quit => nix::sys::signal::Signal::SIGQUIT,
-                    quish_proto::Signal::Term => nix::sys::signal::Signal::SIGTERM,
-                };
-                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), sig);
-            }
+impl Session {
+    fn local(pid: u32) -> Self {
+        let (signals, rx) = mpsc::channel(8);
+        let pid = nix::unistd::Pid::from_raw(pid as i32);
+        let exit = tokio::spawn(async move { Ok(crate::monitor::supervise_child(pid, rx).await?) });
+        Self {
+            signals,
+            collect: None,
+            exit,
         }
-    };
-    let (end, ()) = tokio::join!(pump, drain);
-    let end = end?;
-
-    if let PumpEnd::Drained = end {
-        let code = child
-            .wait()
-            .await
-            .map(|s| s.code().unwrap_or(-1))
-            .unwrap_or(-1);
-        send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
     }
+
+    async fn complete(
+        self,
+        input: impl Future<Output = Result<()>>,
+        drain: impl Future<Output = Result<()>>,
+    ) -> Result<i32> {
+        let collect = async {
+            drain.await?;
+            if let Some(ready) = self.collect {
+                let _ = ready.send(());
+            }
+            self.exit.await?
+        };
+        tokio::pin!(collect);
+        tokio::select! {
+            result = input => { result?; collect.await }
+            result = &mut collect => result,
+        }
+    }
+
+    pub(crate) async fn run(
+        self,
+        mut send: SendHalf,
+        reader: FrameReader,
+        io: SessionIo,
+    ) -> Result<()> {
+        with_frames(reader, |mut frames| async move {
+            let code = match io {
+                SessionIo::Exec([stdin, stdout, stderr]) => {
+                    let signals = self.signals.clone();
+                    let input = pump_input(frames, descriptor(stdin)?, Some(signals));
+                    let output = drain_output(
+                        &mut send,
+                        descriptor(stdout)?,
+                        Some(descriptor(stderr)?),
+                        false,
+                    );
+                    self.complete(input, output).await?
+                }
+                SessionIo::Shell { master, cols, rows } => {
+                    let input = descriptor(master)?;
+                    resize(input.get_ref(), cols, rows);
+                    let output = descriptor(input.get_ref().try_clone()?.into())?;
+                    self.complete(
+                        pump_input(frames, input, None),
+                        drain_output(&mut send, output, None, true),
+                    )
+                    .await?
+                }
+                SessionIo::Read(stdout) => {
+                    self.complete(
+                        discard_input(frames),
+                        drain_output(&mut send, descriptor(stdout)?, None, false),
+                    )
+                    .await?
+                }
+                SessionIo::Write(stdin) => {
+                    let upload = async move {
+                        let fd = descriptor(stdin)?;
+                        while let Some(msg) = frames.recv().await {
+                            if let ChannelMessage::Data(bytes) = msg {
+                                write_bytes(&fd, &bytes).await?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    self.complete(std::future::pending(), upload).await?
+                }
+                SessionIo::Mkdir => {
+                    self.complete(discard_input(frames), std::future::ready(Ok(())))
+                        .await?
+                }
+            };
+            finish_session(send, code).await
+        })
+        .await
+    }
+}
+
+async fn discard_input(mut frames: mpsc::Receiver<ChannelMessage>) -> Result<()> {
+    while frames.recv().await.is_some() {}
+    Ok(())
+}
+
+async fn finish_session(mut send: SendHalf, code: i32) -> Result<()> {
+    send_output(&mut send, ChannelMessage::ExitStatus(code)).await?;
     send.finish().await.map_err(Into::into)
+}
+
+async fn send_output(send: &mut SendHalf, msg: ChannelMessage) -> Result<()> {
+    anyhow::ensure!(send_msg(send, &msg).await?, "session stream closed");
+    Ok(())
+}
+
+// Pipes and PTYs are epollable on Linux. Owning them in the pump future means
+// even a blocked write releases its descriptor immediately on cancellation.
+fn descriptor(fd: OwnedFd) -> Result<AsyncFd<File>> {
+    rustix::io::ioctl_fionbio(&fd, true)?;
+    Ok(AsyncFd::new(File::from(fd))?)
+}
+
+fn resize(file: &File, cols: u16, rows: u16) {
+    let size = rustix::termios::Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let _ = rustix::termios::tcsetwinsize(file, size);
+}
+
+async fn write_bytes(fd: &AsyncFd<File>, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match fd
+            .async_io(Interest::WRITABLE, |mut f| f.write(bytes))
+            .await
+        {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn pump_input(
+    mut frames: mpsc::Receiver<ChannelMessage>,
+    fd: AsyncFd<File>,
+    signals: Option<mpsc::Sender<quish_proto::Signal>>,
+) -> Result<()> {
+    let mut writable = true;
+    while let Some(msg) = frames.recv().await {
+        match msg {
+            ChannelMessage::Data(bytes) if writable => {
+                if let Err(e) = write_bytes(&fd, &bytes).await {
+                    // A command may deliberately close stdin but still accept signals.
+                    if e.kind() != std::io::ErrorKind::BrokenPipe
+                        && e.raw_os_error() != Some(libc::EIO)
+                    {
+                        return Err(e.into());
+                    }
+                    writable = false;
+                }
+            }
+            ChannelMessage::Resize { cols, rows } if signals.is_none() => {
+                resize(fd.get_ref(), cols, rows)
+            }
+            ChannelMessage::Signal(s) => {
+                if let Some(tx) = &signals {
+                    let _ = tx.send(s).await;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn read_output(fd: Option<&AsyncFd<File>>, buf: &mut [u8]) -> std::io::Result<usize> {
+    let Some(fd) = fd else {
+        return std::future::pending().await;
+    };
+    loop {
+        match fd.async_io(Interest::READABLE, |mut f| f.read(buf)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+async fn drain_output(
+    send: &mut SendHalf,
+    stdout: AsyncFd<File>,
+    mut stderr: Option<AsyncFd<File>>,
+    pty: bool,
+) -> Result<()> {
+    let mut stdout = Some(stdout);
+    let mut out = [0; 8192];
+    let mut err = [0; 8192];
+    while stdout.is_some() || stderr.is_some() {
+        tokio::select! {
+            n = read_output(stdout.as_ref(), &mut out) => match n {
+                Ok(0) => stdout = None,
+                Err(e) if pty && e.raw_os_error() == Some(libc::EIO) => stdout = None,
+                Err(e) => return Err(e.into()),
+                Ok(n) => send_output(send, ChannelMessage::Data(out[..n].to_vec())).await?,
+            },
+            n = read_output(stderr.as_ref(), &mut err) => match n? {
+                0 => stderr = None,
+                n => send_output(send, ChannelMessage::DataErr(err[..n].to_vec())).await?,
+            },
+        }
+    }
+    Ok(())
 }
 
 /// Encode + send one frame (any serializable frame type — [`ChannelMessage`] on
@@ -341,103 +496,6 @@ pub(crate) async fn send_msg<T: serde::Serialize>(send: &mut SendHalf, msg: &T) 
         Ok(()) => Ok(true),
         Err(e) if e.is_h3_no_error() => Ok(false),
         Err(e) => Err(anyhow::anyhow!("sending frame: {e}")),
-    }
-}
-
-/// Why a channel pump loop ended.
-pub(crate) enum PumpEnd {
-    /// Local process output fully drained (child exited). The caller should
-    /// obtain the exit code and send a final `ExitStatus` frame.
-    Drained,
-    /// The client hung up mid-send (H3_NO_ERROR). The send half is done; the
-    /// caller should NOT send `ExitStatus`, only `finish()`.
-    ClientGone,
-}
-
-/// Shared PTY-shell pump. Selects client frames against merged PTY output until
-/// the PTY drains (child exited) or the client hangs up. On client frame-EOF it
-/// EOFs the shell's stdin (drops `in_tx`) and keeps draining output — a client
-/// that stops sending input can still read the rest of the shell's output. The
-/// caller supplies the resize action (portable-pty vs. rustix on an fd differ)
-/// and, after this returns `Drained`, the exit code.
-pub(crate) async fn pump_shell(
-    send: &mut SendHalf,
-    mut frames: mpsc::Receiver<ChannelMessage>,
-    mut out_rx: mpsc::Receiver<Vec<u8>>,
-    in_tx: mpsc::Sender<Vec<u8>>,
-    mut resize: impl FnMut(u16, u16),
-) -> Result<PumpEnd> {
-    let mut in_tx = Some(in_tx);
-    let mut frames_done = false;
-    loop {
-        tokio::select! {
-            msg = frames.recv(), if !frames_done => match msg {
-                Some(ChannelMessage::Data(d)) => {
-                    if let Some(tx) = in_tx.as_ref() { let _ = tx.send(d).await; }
-                }
-                Some(ChannelMessage::Resize { cols, rows }) => resize(cols, rows),
-                Some(_) => {} // DataErr/ExitStatus from client: ignore
-                None => { frames_done = true; in_tx = None; } // EOF the shell's stdin
-            },
-            out = out_rx.recv() => match out {
-                Some(bytes) => {
-                    if !send_msg(send, &ChannelMessage::Data(bytes)).await? {
-                        return Ok(PumpEnd::ClientGone);
-                    }
-                }
-                None => return Ok(PumpEnd::Drained), // PTY drained: shell exited
-            },
-        }
-    }
-}
-
-/// Shared one-shot-exec pump. Selects stdout / stderr / client frames until both
-/// output streams drain, or the client hangs up. Client frame-EOF EOFs the
-/// child's stdin (drops `in_tx`) and keeps draining. After this returns
-/// `Drained`, the caller obtains the exit code (`child.wait()` in dev, a monitor
-/// reap RPC in privsep).
-pub(crate) async fn pump_exec(
-    send: &mut SendHalf,
-    mut frames: mpsc::Receiver<ChannelMessage>,
-    mut out_rx: mpsc::Receiver<Vec<u8>>,
-    mut err_rx: mpsc::Receiver<Vec<u8>>,
-    in_tx: mpsc::Sender<Vec<u8>>,
-    sig_tx: mpsc::Sender<quish_proto::Signal>,
-) -> Result<PumpEnd> {
-    let mut in_tx = Some(in_tx);
-    let (mut out_done, mut err_done, mut frames_done) = (false, false, false);
-    loop {
-        tokio::select! {
-            out = out_rx.recv(), if !out_done => match out {
-                Some(bytes) => {
-                    if !send_msg(send, &ChannelMessage::Data(bytes)).await? {
-                        return Ok(PumpEnd::ClientGone);
-                    }
-                }
-                None => out_done = true,
-            },
-            err = err_rx.recv(), if !err_done => match err {
-                Some(bytes) => {
-                    if !send_msg(send, &ChannelMessage::DataErr(bytes)).await? {
-                        return Ok(PumpEnd::ClientGone);
-                    }
-                }
-                None => err_done = true,
-            },
-            msg = frames.recv(), if !frames_done => match msg {
-                Some(ChannelMessage::Data(d)) => {
-                    if let Some(tx) = in_tx.as_ref() { let _ = tx.send(d).await; }
-                }
-                Some(ChannelMessage::Signal(s)) => {
-                    let _ = sig_tx.send(s).await;
-                }
-                Some(_) => {}
-                None => { frames_done = true; in_tx = None; } // EOF child stdin
-            },
-        }
-        if out_done && err_done {
-            return Ok(PumpEnd::Drained);
-        }
     }
 }
 
@@ -565,46 +623,56 @@ impl FrameReader {
             match self.recv.recv_data().await {
                 Ok(Some(chunk)) => self.buf.put(chunk),
                 Ok(None) => return Ok(None),
-                Err(e) if e.is_h3_no_error() => return Ok(None),
                 Err(e) => return Err(anyhow::anyhow!("recv frame: {e}")),
             }
         }
     }
 }
 
-/// Dedicated reader task: decode frames off the recv half into an mpsc so the
-/// session loop never `select!`s a non-cancel-safe `recv_data` directly.
-pub(crate) fn spawn_frame_reader(mut reader: FrameReader) -> mpsc::Receiver<ChannelMessage> {
+/// A reader error cancels even a pump blocked sending output. Clean FIN only
+/// closes the input queue. Dropping the scope aborts any outstanding read.
+async fn with_frames<T>(
+    reader: FrameReader,
+    run: impl FnOnce(mpsc::Receiver<ChannelMessage>) -> T,
+) -> Result<()>
+where
+    T: Future<Output = Result<()>>,
+{
     let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        loop {
-            match reader.next_frame().await {
-                Ok(Some(body)) => match quish_proto::decode::<ChannelMessage>(&body) {
-                    Ok(msg) => {
-                        if tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "dropping malformed channel frame");
-                        break;
-                    }
-                },
-                Ok(None) => break,
-                Err(e) => {
-                    warn!(error = %e, "channel frame reader stopped");
-                    break;
-                }
-            }
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(read_frames(reader, tx));
+    let operation = run(rx);
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        result = tasks.join_next() => {
+            let joined = result.context("missing channel reader")?;
+            joined??;
+            operation.await
         }
-    });
+        result = &mut operation => result,
+    }
+}
+
+async fn read_frames(mut reader: FrameReader, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
+    while let Some(body) = reader.next_frame().await? {
+        let msg = quish_proto::decode::<ChannelMessage>(&body)?;
+        if tx.send(msg).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_frame_reader(reader: FrameReader) -> mpsc::Receiver<ChannelMessage> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(read_frames(reader, tx));
     rx
 }
 
 /// Blocking reader → mpsc: forwards 8 KiB chunks until EOF/error, stopping early
 /// if the receiver is dropped. Runs on a dedicated `std::thread` (blocking I/O).
-/// Shared by dev-mode PTY output and the privsep worker's session fds.
-pub(crate) fn read_loop<R: std::io::Read>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
+fn read_loop<R: std::io::Read>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
@@ -620,7 +688,7 @@ pub(crate) fn read_loop<R: std::io::Read>(mut reader: R, tx: mpsc::Sender<Vec<u8
 
 /// Blocking mpsc → writer: drains the channel until the sender is dropped (EOF)
 /// or a write fails. Runs on a dedicated `std::thread`.
-pub(crate) fn write_loop<W: std::io::Write>(mut writer: W, mut rx: mpsc::Receiver<Vec<u8>>) {
+fn write_loop<W: std::io::Write>(mut writer: W, mut rx: mpsc::Receiver<Vec<u8>>) {
     while let Some(bytes) = rx.blocking_recv() {
         if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
             break;

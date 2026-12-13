@@ -3,7 +3,6 @@
 //! and never spawns sessions itself — it RPCs the monitor and pumps the returned
 //! fds. Auth verdicts are the monitor's; the worker only sees allow/deny.
 
-use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -13,20 +12,19 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use quish_auth::ConnInfo;
-use quish_proto::{ChannelMessage, ChannelOpen};
+use quish_proto::ChannelOpen;
 use rustls::SignatureScheme;
 use rustls::pki_types::CertificateDer;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_seqpacket::UnixSeqpacket;
 use tracing::{info, warn};
 
 use crate::ipc::{self, Request, Response};
 use crate::session::{
-    FrameReader, FullStream, PumpEnd, SendHalf, allow_remote_forward, pump_exec, pump_shell,
-    read_loop, send_msg, serve_forward, serve_remote_forward_data, serve_remote_forward_listen,
-    set_allow_remote_forward, spawn_frame_reader, write_loop,
+    FrameReader, FullStream, Session, SessionIo, allow_remote_forward, serve_forward,
+    serve_remote_forward_data, serve_remote_forward_listen, set_allow_remote_forward,
 };
 use crate::signproxy::ProxySigningKey;
 
@@ -62,8 +60,7 @@ pub fn run() -> Result<()> {
             .context("decode cert")?,
     );
 
-    // Single-threaded runtime: privilege drop then affects the whole process, and
-    // session I/O uses dedicated blocking threads (spawned post-drop) anyway.
+    // Single-threaded runtime: privilege drop affects the whole process.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -130,24 +127,27 @@ impl ResolvesServerCert for SingleCert {
 
 /// The worker's serialized RPC client to the monitor.
 pub struct MonitorClient {
-    // ponytail: one lock serializes all RPCs (auth/spawn/reap). Fine at v1 scale;
-    // per-connection monitors would be the throughput upgrade.
-    sock: Mutex<UnixSeqpacket>,
+    // A caller must always consume its reply before releasing this lock.
+    sock: Arc<Mutex<UnixSeqpacket>>,
     pub fail_delay: Duration,
 }
 
 impl MonitorClient {
     fn new(sock: UnixSeqpacket) -> Self {
         Self {
-            sock: Mutex::new(sock),
+            sock: Arc::new(Mutex::new(sock)),
             fail_delay: crate::FAIL_DELAY,
         }
     }
 
     async fn call(&self, req: &Request) -> Result<(Response, Vec<OwnedFd>)> {
         let sock = self.sock.lock().await;
-        ipc::ctrl_send(&sock, req, &[]).await?;
-        match ipc::ctrl_recv::<Response>(&sock).await? {
+        Self::exchange(&sock, req).await
+    }
+
+    async fn exchange(sock: &UnixSeqpacket, req: &Request) -> Result<(Response, Vec<OwnedFd>)> {
+        ipc::ctrl_send(sock, req, &[]).await?;
+        match ipc::ctrl_recv::<Response>(sock).await? {
             ipc::Recv::Msg(resp, fds) => Ok((resp, fds)),
             ipc::Recv::Bad | ipc::Recv::Closed => bail!("monitor closed control channel"),
         }
@@ -168,7 +168,11 @@ impl MonitorClient {
             channel_binding: conn.channel_binding,
             challenge_answer: answer.cloned(),
         };
-        match self.call(&req).await?.0 {
+        // Request tasks can be aborted at connection close. Once sent, the
+        // reply belongs to this RPC, not to the next socket lock holder.
+        let sock = self.sock.clone().lock_owned().await;
+        let reply = tokio::spawn(async move { Self::exchange(&sock, &req).await }).await??;
+        match reply.0 {
             Response::Verdict(true) => Ok(AuthOutcome::Allow),
             Response::Verdict(false) => Ok(AuthOutcome::Deny),
             Response::Challenge { challenge } => Ok(AuthOutcome::Challenge(challenge)),
@@ -176,97 +180,69 @@ impl MonitorClient {
         }
     }
 
-    async fn spawn_shell(&self, conn_id: u64, term: &str) -> Result<(u64, OwnedFd)> {
-        let (resp, mut fds) = self
-            .call(&Request::SpawnShell {
-                conn_id,
-                term: term.to_string(),
-            })
-            .await?;
-        match resp {
-            Response::Spawned { session_id } if fds.len() == 1 => Ok((session_id, fds.remove(0))),
-            _ => bail!("monitor refused shell"),
-        }
+    async fn spawn<const N: usize>(
+        self: &Arc<Self>,
+        request: Request,
+    ) -> Result<(Session, [OwnedFd; N])> {
+        let client = self.clone();
+        let sock = self.sock.clone().lock_owned().await;
+        // Install the guard *inside* the independent RPC task. If the caller
+        // vanishes during spawn, dropping the undelivered result cancels it.
+        tokio::spawn(async move {
+            let (response, fds) = Self::exchange(&sock, &request).await?;
+            let Response::Spawned { session_id } = response else {
+                bail!("monitor refused session");
+            };
+            let (signals, rx) = mpsc::channel(8);
+            let (collect, ready) = oneshot::channel();
+            let exit = tokio::spawn(client.supervise(session_id, rx, ready));
+            let session = Session {
+                signals,
+                collect: Some(collect),
+                exit,
+            };
+            let fds = fds
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("wrong session fd count"))?;
+            Ok((session, fds))
+        })
+        .await?
     }
 
-    async fn spawn_exec(&self, conn_id: u64, command: &str) -> Result<(u64, [OwnedFd; 3])> {
-        let (resp, fds) = self
-            .call(&Request::SpawnExec {
-                conn_id,
-                command: command.to_string(),
-            })
-            .await?;
-        match resp {
-            Response::Spawned { session_id } if fds.len() == 3 => {
-                let mut it = fds.into_iter();
-                Ok((
-                    session_id,
-                    [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()],
-                ))
+    async fn supervise(
+        self: Arc<Self>,
+        session_id: u64,
+        mut signals: mpsc::Receiver<quish_proto::Signal>,
+        mut ready: oneshot::Receiver<()>,
+    ) -> Result<i32> {
+        let mut polling = false;
+        let mut next = tokio::time::Instant::now();
+        let result = loop {
+            tokio::select! {
+                signal = signals.recv() => {
+                    let Some(signal) = signal else { break Ok(-1) };
+                    if let Err(e) = self.call(&Request::Signal {session_id, signal}).await {
+                        break Err(e);
+                    }
+                }
+                start = &mut ready, if !polling => {
+                    if start.is_err() { break Ok(-1); }
+                    polling = true;
+                }
+                _ = tokio::time::sleep_until(next), if polling => {
+                    match self.call(&Request::Status {session_id}).await {
+                        Ok((Response::Exited(code), _)) => return Ok(code),
+                        Ok((Response::Pending, _)) => {
+                            next = tokio::time::Instant::now() + Duration::from_millis(25);
+                        }
+                        Ok(_) => break Err(anyhow::anyhow!("session status unavailable")),
+                        Err(e) => break Err(e),
+                    }
+                }
             }
-            _ => bail!("monitor refused exec"),
-        }
-    }
-
-    async fn spawn_transfer(&self, conn_id: u64, path: &str) -> Result<(u64, OwnedFd)> {
-        let (resp, mut fds) = self
-            .call(&Request::SpawnTransfer {
-                conn_id,
-                path: path.to_string(),
-            })
-            .await?;
-        match resp {
-            Response::Spawned { session_id } if fds.len() == 1 => Ok((session_id, fds.remove(0))),
-            _ => bail!("monitor refused transfer"),
-        }
-    }
-
-    async fn spawn_transfer_write(
-        &self,
-        conn_id: u64,
-        path: &str,
-        mode: u32,
-    ) -> Result<(u64, OwnedFd, OwnedFd)> {
-        let (resp, mut fds) = self
-            .call(&Request::SpawnTransferWrite {
-                conn_id,
-                path: path.to_string(),
-                mode,
-            })
-            .await?;
-        match resp {
-            Response::Spawned { session_id } if fds.len() == 2 => {
-                let wr = fds.remove(0);
-                let rd = fds.remove(0);
-                Ok((session_id, wr, rd))
-            }
-            _ => bail!("monitor refused upload transfer"),
-        }
-    }
-
-    async fn spawn_mkdir(&self, conn_id: u64, path: &str, mode: u32) -> Result<(u64, OwnedFd)> {
-        let (resp, mut fds) = self
-            .call(&Request::SpawnMkdir {
-                conn_id,
-                path: path.to_string(),
-                mode,
-            })
-            .await?;
-        match resp {
-            Response::Spawned { session_id } if fds.len() == 1 => Ok((session_id, fds.remove(0))),
-            _ => bail!("monitor refused mkdir"),
-        }
-    }
-
-    async fn reap(&self, session_id: u64) -> i32 {
-        match self.call(&Request::Reap { session_id }).await {
-            Ok((Response::Exited(code), _)) => code,
-            _ => -1,
-        }
-    }
-
-    async fn signal(&self, session_id: u64, signal: quish_proto::Signal) {
-        let _ = self.call(&Request::Signal { session_id, signal }).await;
+        };
+        let _ = self.call(&Request::Terminate { session_id }).await;
+        result
     }
 
     pub async fn close(&self, conn_id: u64) {
@@ -276,7 +252,7 @@ impl MonitorClient {
 
 /// Serve one channel: read `ChannelOpen`, ask the monitor to spawn, pump fds.
 pub async fn serve_channel(
-    client: &MonitorClient,
+    client: &Arc<MonitorClient>,
     conn_id: u64,
     stream: FullStream,
     allow_forward: bool,
@@ -293,8 +269,10 @@ pub async fn serve_channel(
                 return Ok(());
             }
             info!(%conn_id, %cols, %rows, "shell channel");
-            let (session_id, master) = client.spawn_shell(conn_id, &term).await?;
-            run_shell(client, session_id, master, cols, rows, send, reader).await
+            let (session, [master]) = client.spawn(Request::SpawnShell { conn_id, term }).await?;
+            session
+                .run(send, reader, SessionIo::Shell { master, cols, rows })
+                .await
         }
         ChannelOpen::Exec { command } => {
             if !spawn_arg_ok(command.len()) {
@@ -303,8 +281,10 @@ pub async fn serve_channel(
             }
             // do not log the command body — it may contain secrets
             info!(%conn_id, "exec channel");
-            let (session_id, io) = client.spawn_exec(conn_id, &command).await?;
-            run_exec(client, session_id, io, send, reader).await
+            let (session, io) = client
+                .spawn(Request::SpawnExec { conn_id, command })
+                .await?;
+            session.run(send, reader, SessionIo::Exec(io)).await
         }
         ChannelOpen::Forward { host, port } => {
             if !spawn_arg_ok(host.len()) {
@@ -341,8 +321,10 @@ pub async fn serve_channel(
             // monitor, which hands it to the setuid'd helper that opens it as the
             // user. Only the length is bounded here (as term/command are).
             info!(%conn_id, "readfile channel");
-            let (session_id, out) = client.spawn_transfer(conn_id, &path).await?;
-            run_transfer(client, session_id, out, send).await
+            let (session, [out]) = client
+                .spawn(Request::SpawnTransfer { conn_id, path })
+                .await?;
+            session.run(send, reader, SessionIo::Read(out)).await
         }
         ChannelOpen::WriteFile { path, mode } => {
             if !spawn_arg_ok(path.len()) {
@@ -350,8 +332,14 @@ pub async fn serve_channel(
                 return Ok(());
             }
             info!(%conn_id, "writefile channel");
-            let (session_id, wr, rd) = client.spawn_transfer_write(conn_id, &path, mode).await?;
-            run_transfer_write(client, session_id, wr, rd, send, reader).await
+            let (session, [input]) = client
+                .spawn(Request::SpawnTransferWrite {
+                    conn_id,
+                    path,
+                    mode,
+                })
+                .await?;
+            session.run(send, reader, SessionIo::Write(input)).await
         }
         ChannelOpen::MkDir { path, mode } => {
             if !spawn_arg_ok(path.len()) {
@@ -360,162 +348,75 @@ pub async fn serve_channel(
             }
             // As with Read/WriteFile: never log or resolve the path here.
             info!(%conn_id, "mkdir channel");
-            let (session_id, out) = client.spawn_mkdir(conn_id, &path, mode).await?;
-            run_transfer(client, session_id, out, send).await
+            let (session, []) = client
+                .spawn(Request::SpawnMkdir {
+                    conn_id,
+                    path,
+                    mode,
+                })
+                .await?;
+            session.run(send, reader, SessionIo::Mkdir).await
         }
     }
-}
-
-fn set_winsize(file: &File, cols: u16, rows: u16) {
-    let ws = rustix::termios::Winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let _ = rustix::termios::tcsetwinsize(file, ws);
-}
-
-async fn run_shell(
-    client: &MonitorClient,
-    session_id: u64,
-    master: OwnedFd,
-    cols: u16,
-    rows: u16,
-    mut send: SendHalf,
-    reader: FrameReader,
-) -> Result<()> {
-    let master = File::from(master);
-    set_winsize(&master, cols, rows);
-
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
-    let out_file = master.try_clone()?;
-    std::thread::spawn(move || read_loop(out_file, out_tx));
-
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
-    let in_file = master.try_clone()?;
-    std::thread::spawn(move || write_loop(in_file, in_rx));
-
-    let frames = spawn_frame_reader(reader);
-    let end = pump_shell(&mut send, frames, out_rx, in_tx, |cols, rows| {
-        set_winsize(&master, cols, rows)
-    })
-    .await?;
-
-    drop(master); // release the winsize handle; reap kills/collects the child
-    let code = client.reap(session_id).await; // ALWAYS reap — no session leak
-    if let PumpEnd::Drained = end {
-        send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    }
-    send.finish().await.map_err(Into::into)
-}
-
-async fn run_exec(
-    client: &MonitorClient,
-    session_id: u64,
-    [stdin, stdout, stderr]: [OwnedFd; 3],
-    mut send: SendHalf,
-    reader: FrameReader,
-) -> Result<()> {
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
-    std::thread::spawn(move || read_loop(File::from(stdout), out_tx));
-    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>(64);
-    std::thread::spawn(move || read_loop(File::from(stderr), err_tx));
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
-    std::thread::spawn(move || write_loop(File::from(stdin), in_rx));
-
-    let frames = spawn_frame_reader(reader);
-    let (sig_tx, mut sig_rx) = mpsc::channel::<quish_proto::Signal>(8);
-    let pump = pump_exec(&mut send, frames, out_rx, err_rx, in_tx, sig_tx);
-    let drain = async {
-        while let Some(s) = sig_rx.recv().await {
-            client.signal(session_id, s).await;
-        }
-    };
-    let (end, ()) = tokio::join!(pump, drain);
-    let end = end?;
-
-    let code = client.reap(session_id).await; // ALWAYS reap — no session leak
-    if let PumpEnd::Drained = end {
-        send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    }
-    send.finish().await.map_err(Into::into)
-}
-
-/// Pump a transfer helper's stdout (the file bytes, read AS the user) to the
-/// client as `Data` frames, then reap the helper and send its exit code as the
-/// terminal `ExitStatus` (nonzero if open/fstat/copy failed). The client sends
-/// nothing after `ReadFile`, so there is no input pump.
-async fn run_transfer(
-    client: &MonitorClient,
-    session_id: u64,
-    stdout: OwnedFd,
-    mut send: SendHalf,
-) -> Result<()> {
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
-    std::thread::spawn(move || read_loop(File::from(stdout), out_tx));
-
-    let mut client_gone = false;
-    while let Some(chunk) = out_rx.recv().await {
-        if !send_msg(&mut send, &ChannelMessage::Data(chunk)).await? {
-            client_gone = true; // client hung up (H3_NO_ERROR); stop, don't error
-            break;
-        }
-    }
-
-    let code = client.reap(session_id).await; // ALWAYS reap — no session leak
-    if !client_gone {
-        send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    }
-    send.finish().await.map_err(Into::into)
-}
-
-/// Pump client `Data` frames into an upload helper's stdin (the file bytes,
-/// written AS the user). On client EOF, drop the write end so the helper sees
-/// EOF, finishes its copy, and exits; then reap and send its exit code as the
-/// terminal `ExitStatus` (nonzero if open/fstat/write failed). The server sends
-/// no `Data` on this channel — only the terminal status.
-async fn run_transfer_write(
-    client: &MonitorClient,
-    session_id: u64,
-    stdin: OwnedFd,
-    stdout: OwnedFd,
-    mut send: SendHalf,
-    reader: FrameReader,
-) -> Result<()> {
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
-    std::thread::spawn(move || write_loop(File::from(stdin), in_rx));
-    // The helper writes nothing to stdout; we drain it only to observe the
-    // helper's exit (EOF on stdout ⇔ it closed the fd ⇔ it exited), exactly as
-    // the download pump waits on stdout EOF. Reaping only after this keeps the
-    // shared try_wait+kill reaper (plan 003) from SIGKILLing a still-finishing
-    // helper and truncating the file.
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
-    std::thread::spawn(move || read_loop(File::from(stdout), out_tx));
-
-    let mut frames = spawn_frame_reader(reader);
-    while let Some(msg) = frames.recv().await {
-        // ignore any other frame kinds; the client sends only Data + finish
-        if let ChannelMessage::Data(d) = msg
-            && in_tx.send(d).await.is_err()
-        {
-            break; // helper stdin closed early (write failed) — stop pumping
-        }
-    }
-    drop(in_tx); // close helper stdin → EOF → io::copy finishes, helper exits
-
-    // Wait for the helper to actually exit (stdout EOF) before reaping, so the
-    // reaper sees an exited child instead of SIGKILLing a live one.
-    while out_rx.recv().await.is_some() {}
-
-    let code = client.reap(session_id).await; // ALWAYS reap — no session leak
-    send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    send.finish().await.map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_spawn_collects_late_reply_before_sibling_rpc() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = Arc::new(MonitorClient::new(worker));
+            let spawning = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .spawn::<0>(Request::SpawnMkdir {
+                            conn_id: 1,
+                            path: "dir".into(),
+                            mode: 0o700,
+                        })
+                        .await
+                }
+            });
+            assert!(matches!(
+                ipc::ctrl_recv::<Request>(&monitor).await.unwrap(),
+                ipc::Recv::Msg(Request::SpawnMkdir { .. }, _)
+            ));
+            spawning.abort();
+            assert!(matches!(spawning.await, Err(e) if e.is_cancelled()));
+            let sibling =
+                tokio::spawn(async move { client.call(&Request::Status { session_id: 2 }).await });
+            ipc::ctrl_send(&monitor, &Response::Spawned { session_id: 1 }, &[])
+                .await
+                .unwrap();
+            let mut terminated = false;
+            let mut collected = false;
+            for _ in 0..2 {
+                let response = match ipc::ctrl_recv::<Request>(&monitor).await.unwrap() {
+                    ipc::Recv::Msg(Request::Terminate { session_id: 1 }, _) => {
+                        terminated = true;
+                        Response::Closed
+                    }
+                    ipc::Recv::Msg(Request::Status { session_id: 2 }, _) => {
+                        collected = true;
+                        Response::Exited(37)
+                    }
+                    _ => panic!("unexpected session request"),
+                };
+                ipc::ctrl_send(&monitor, &response, &[]).await.unwrap();
+            }
+            assert!(terminated && collected);
+            assert!(matches!(
+                sibling.await.unwrap().unwrap().0,
+                Response::Exited(37)
+            ));
+        })
+        .await
+        .expect("abandoned spawn wedged the control channel");
+    }
 
     #[test]
     fn spawn_arg_boundary() {

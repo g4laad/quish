@@ -169,8 +169,11 @@ pub enum Request {
     SpawnShell { conn_id: u64, term: String },
     /// Run a command for `conn_id`'s authed user (response passes stdin/out/err fds).
     SpawnExec { conn_id: u64, command: String },
-    /// Wait for a spawned session and return its exit code.
-    Reap { session_id: u64 },
+    /// Collect a finished session's exit code, or return `Pending` without
+    /// interrupting a live session.
+    Status { session_id: u64 },
+    /// Relinquish a session and request asynchronous teardown if still live.
+    Terminate { session_id: u64 },
     /// Connection gone: drop its identity + bookkeeping.
     Close { conn_id: u64 },
     /// Deliver a signal to a spawned session's process group.
@@ -190,10 +193,8 @@ pub enum Request {
         path: String,
         mode: u32,
     },
-    /// Create a directory for `conn_id`'s authed user: the session helper drops
-    /// to the user, then mkdir()s the path (response passes the helper's stdout
-    /// read fd, used only to observe exit before reaping). The worker never
-    /// resolves the path.
+    /// Create a directory after dropping to `conn_id`'s user. No fds are
+    /// returned; the worker collects the result via `Status`.
     SpawnMkdir {
         conn_id: u64,
         path: String,
@@ -209,13 +210,15 @@ pub enum Response {
     /// A further factor is required: the worker relays this to the client as a
     /// `401` + challenge header. The monitor keeps the matching state parked.
     Challenge { challenge: quish_proto::Challenge },
-    /// Session spawned; fds ride alongside via `SCM_RIGHTS`.
+    /// Session spawned; any fds ride alongside via `SCM_RIGHTS`.
     Spawned { session_id: u64 },
-    /// Reaped exit code.
+    /// The session hasn't finished yet; retry `Status` later.
+    Pending,
+    /// Collected exit code.
     Exited(i32),
     /// Request could not be served.
     Failed,
-    /// Ack for `Close`.
+    /// Ack for `Close`, `Terminate` or `Signal`.
     Closed,
 }
 
