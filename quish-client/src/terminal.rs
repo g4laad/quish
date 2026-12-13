@@ -56,14 +56,14 @@ impl Drop for RawMode {
 }
 
 /// Send the opening frame, then pump the channel through `ExitStatus` and
-/// clean FIN. Returns the remote process exit code. `interactive` enables raw
-/// mode + SIGWINCH resize.
+/// clean FIN. Only shell channels enable raw mode and SIGWINCH resize.
 pub async fn run_channel(
     send: SendHalf,
     recv: RecvHalf,
     open: ChannelOpen,
-    interactive: bool,
+    caps: quish_proto::Capabilities,
 ) -> Result<i32> {
+    let interactive = matches!(open, ChannelOpen::Shell { .. });
     let _raw = interactive.then(RawMode::enable);
 
     let mut writer = ChannelWriter::new(send);
@@ -74,6 +74,7 @@ pub async fn run_channel(
     let (tx, mut frames) = mpsc::channel(64);
     readers.spawn(read_output(recv, tx));
     let mut stdin_rx = spawn_stdin(std::io::stdin());
+    let mut stdin_open = true;
     let mut winch = if interactive {
         Some(signal(SignalKind::window_change()).context("SIGWINCH handler")?)
     } else {
@@ -97,11 +98,17 @@ pub async fn run_channel(
                 ChannelMessage::ExitStatus(code) => return Ok(code),
                 _ => bail!("unexpected terminal message"),
             },
-            chunk = stdin_rx.recv(), if !writer.finished => match chunk
+            chunk = stdin_rx.recv(), if stdin_open => match chunk
                 .context("stdin reader stopped before EOF")?.context("reading stdin")? {
                 Some(bytes) => writer.send(&ChannelMessage::Data(bytes)).await?,
-                // FIN closes remote stdin; continue draining remote output.
-                None => writer.finish().await?,
+                None => {
+                    stdin_open = false;
+                    if caps.exec_stdin_eof {
+                        writer.send(&ChannelMessage::StdinEof).await?;
+                    } else {
+                        writer.finish().await?;
+                    }
+                }
             },
             _ = recv_sig(&mut winch), if !writer.finished => {
                 let (cols, rows) = winsize();

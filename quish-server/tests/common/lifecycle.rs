@@ -122,13 +122,14 @@ impl Client {
             .request
             .headers()
             .get(quish_proto::HEADER_CAPABILITIES)
-            .is_some_and(|v| v.to_str().is_ok_and(quish_proto::has_upload_end));
+            .map(|v| v.to_str().unwrap());
+        let expected = quish_proto::Capabilities::parse(requested.into_iter()).header();
         assert_eq!(
             response
                 .headers()
                 .get(quish_proto::HEADER_CAPABILITIES)
                 .map(|v| v.to_str().unwrap()),
-            requested.then_some(quish_proto::CAP_UPLOAD_END)
+            expected
         );
         stream
             .send_data(encode(&open).unwrap().into())
@@ -283,6 +284,65 @@ async fn signal_reaches_command_after_output_eof() {
     .await;
 }
 
+#[tokio::test]
+#[ignore]
+async fn exec_stdin_eof_is_stream_local_and_idempotent() {
+    bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        for (value, negotiated) in [
+            (None, false),
+            (Some("unknown, exec-stdin-eof"), true),
+            (Some("not-exec-stdin-eof"), false),
+            (Some("exec-stdin-eof, unknown, upload-end"), true),
+        ] {
+            if let Some(value) = value {
+                client
+                    .request
+                    .headers_mut()
+                    .insert(quish_proto::HEADER_CAPABILITIES, value.parse().unwrap());
+            }
+            let open = || ChannelOpen::Exec {
+                command: "cat; exit 37".into(),
+            };
+            let mut channel = client.open(open()).await;
+            channel
+                .send_data(
+                    encode(&ChannelMessage::Data(b"input".to_vec()))
+                        .unwrap()
+                        .into(),
+                )
+                .await
+                .unwrap();
+            let eof = Bytes::from(encode(&ChannelMessage::StdinEof).unwrap());
+            if negotiated {
+                channel
+                    .send_data([&eof[..], &eof[..]].concat().into())
+                    .await
+                    .unwrap();
+            } else {
+                channel.finish().await.unwrap();
+            }
+            expect_exit(channel, b"input", 37).await;
+
+            // Without agreement EOF itself is invalid; with agreement Data after it is invalid.
+            let mut channel = client
+                .open(ChannelOpen::Exec {
+                    command: "cat; exit 0".into(),
+                })
+                .await;
+            let mut invalid = eof.to_vec();
+            if negotiated {
+                invalid.extend(encode(&ChannelMessage::Data(vec![1])).unwrap());
+            }
+            channel.send_data(invalid.into()).await.unwrap();
+            let _ = channel.finish().await;
+            reject_channel(channel).await;
+        }
+    })
+    .await;
+}
+
 pub(super) fn assert_source_error(
     dest: &std::path::Path,
     body: &[u8],
@@ -302,7 +362,7 @@ pub(super) fn assert_source_error(
     assert_eq!(mode(), before);
 }
 
-async fn reject_upload(mut stream: Channel) {
+async fn reject_channel(mut stream: Channel) {
     let mut response = quish_proto::FrameDecoder::default();
     while let Ok(Some(chunk)) = stream.recv_data().await {
         response.feed(chunk);
@@ -392,7 +452,7 @@ async fn transactional_upload() {
                     stream.finish().await.unwrap();
                 }
             }
-            reject_upload(stream).await;
+            reject_channel(stream).await;
             assert_eq!(fs::read(&path).unwrap(), b"old", "{case}");
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -411,7 +471,7 @@ async fn transactional_upload() {
             .await;
         stream.send_data(end(0)).await.unwrap();
         stream.finish().await.unwrap();
-        reject_upload(stream).await;
+        reject_channel(stream).await;
         assert!(link.is_symlink());
         assert_eq!(fs::read(&path).unwrap(), b"old");
 

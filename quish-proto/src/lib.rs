@@ -29,9 +29,36 @@ pub const HEADER_VERSION: &str = "quish-version";
 /// Comma-separated tokens requested on CONNECT and echoed only on success.
 pub const HEADER_CAPABILITIES: &str = "quish-capabilities";
 pub const CAP_UPLOAD_END: &str = "upload-end";
+pub const CAP_EXEC_STDIN_EOF: &str = "exec-stdin-eof";
 
-pub fn has_upload_end(value: &str) -> bool {
-    value.split(',').any(|token| token.trim() == CAP_UPLOAD_END)
+/// Known tokens on a single CONNECT, across all header field lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub upload_end: bool,
+    pub exec_stdin_eof: bool,
+}
+
+impl Capabilities {
+    pub fn parse<'a>(values: impl Iterator<Item = &'a str>) -> Self {
+        let mut caps = Self::default();
+        for token in values.flat_map(|v| v.split(',')) {
+            match token.trim() {
+                CAP_UPLOAD_END => caps.upload_end = true,
+                CAP_EXEC_STDIN_EOF => caps.exec_stdin_eof = true,
+                _ => {}
+            }
+        }
+        caps
+    }
+
+    pub fn header(self) -> Option<&'static str> {
+        match (self.upload_end, self.exec_stdin_eof) {
+            (true, true) => Some("upload-end, exec-stdin-eof"),
+            (true, false) => Some(CAP_UPLOAD_END),
+            (false, true) => Some(CAP_EXEC_STDIN_EOF),
+            (false, false) => None,
+        }
+    }
 }
 
 /// Whether a `quish-version` header value names a protocol version this build
@@ -160,6 +187,8 @@ pub enum ChannelMessage {
     Signal(Signal),
     /// Final upload byte count. Only valid with negotiated `upload-end`.
     UploadEnd { bytes: u64 },
+    /// Negotiated exec only: close stdin, leaving the stream open for signals.
+    StdinEof,
 }
 
 /// Standalone control-plane frame the server sends on a
@@ -447,6 +476,36 @@ mod tests {
         let msg = AcceptedSignal { conn_ref: 7 };
         let got: AcceptedSignal = decode(&encode(&msg).unwrap()[LEN_PREFIX..]).unwrap();
         assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn capabilities_echo_only_known_requested_tokens_once() {
+        let caps = Capabilities::parse(
+            ["unknown, exec-stdin-eof", "upload-end, exec-stdin-eof"].into_iter(),
+        );
+        assert_eq!(caps.header(), Some("upload-end, exec-stdin-eof"));
+        assert_eq!(
+            Capabilities::parse(["not-exec-stdin-eof"].into_iter()).header(),
+            None
+        );
+    }
+
+    #[test]
+    fn exec_eof_preserves_v2_discriminants() {
+        for (tag, msg) in [
+            ChannelMessage::Data(vec![]),
+            ChannelMessage::DataErr(vec![]),
+            ChannelMessage::Resize { cols: 1, rows: 1 },
+            ChannelMessage::ExitStatus(0),
+            ChannelMessage::Signal(Signal::Int),
+            ChannelMessage::UploadEnd { bytes: 0 },
+            ChannelMessage::StdinEof,
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(encode(msg).unwrap()[LEN_PREFIX], tag as u8);
+        }
     }
 
     #[test]

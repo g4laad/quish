@@ -340,7 +340,7 @@ async fn download_one(
     let open = ChannelOpen::ReadFile {
         path: remote.to_string(),
     };
-    let (send, recv) = crate::open_channel(send_request, target, authorization, &open).await?;
+    let (send, recv, _) = crate::open_channel(send_request, target, authorization, &open).await?;
     let mut writer = crate::ChannelWriter::new(send);
     writer.send(&open).await.context("sending ReadFile open")?;
     writer.finish().await?;
@@ -397,7 +397,7 @@ async fn upload_one(
         path: remote.to_string(),
         mode,
     };
-    let (send, recv) = crate::open_channel(send_request, target, authorization, &open).await?;
+    let (send, recv, _) = crate::open_channel(send_request, target, authorization, &open).await?;
     let mut writer = crate::ChannelWriter::new(send);
     writer.send(&open).await.context("sending WriteFile open")?;
 
@@ -439,7 +439,7 @@ async fn mkdir_one(
         path: remote.to_string(),
         mode,
     };
-    let (send, recv) = crate::open_channel(send_request, target, authorization, &open).await?;
+    let (send, recv, _) = crate::open_channel(send_request, target, authorization, &open).await?;
     let mut writer = crate::ChannelWriter::new(send);
     writer.send(&open).await.context("sending MkDir open")?;
     writer.finish().await.context("finishing mkdir send")?;

@@ -35,7 +35,11 @@ pub(crate) type RecvHalf = h3::server::RequestStream<h3_quinn::RecvStream, Bytes
 
 /// Read the opening frame and dispatch to the requested channel type (dev mode:
 /// spawns the process locally via portable-pty).
-pub async fn serve(stream: FullStream, allow_forward: bool, upload_end: bool) -> Result<()> {
+pub async fn serve(
+    stream: FullStream,
+    allow_forward: bool,
+    caps: quish_proto::Capabilities,
+) -> Result<()> {
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
 
@@ -51,7 +55,7 @@ pub async fn serve(stream: FullStream, allow_forward: bool, upload_end: bool) ->
         ChannelOpen::Exec { command } => {
             // do not log the command body — it may contain secrets
             info!("exec channel");
-            exec(send, reader, command).await
+            exec(send, reader, command, caps.exec_stdin_eof).await
         }
         ChannelOpen::Forward { host, port } => {
             info!(%port, "forward channel");
@@ -73,7 +77,7 @@ pub async fn serve(stream: FullStream, allow_forward: bool, upload_end: bool) ->
             with_frames(reader, |frames| transfer(send, frames, path)).await
         }
         ChannelOpen::WriteFile { path, mode } => {
-            if !upload_end {
+            if !caps.upload_end {
                 return finish_session(send, 1).await;
             }
             info!("writefile channel");
@@ -230,7 +234,7 @@ async fn shell(
     .await
 }
 
-async fn exec(send: SendHalf, reader: FrameReader, command: String) -> Result<()> {
+async fn exec(send: SendHalf, reader: FrameReader, command: String, stdin_eof: bool) -> Result<()> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let mut child = std::process::Command::new(shell)
         .arg("-c")
@@ -242,12 +246,14 @@ async fn exec(send: SendHalf, reader: FrameReader, command: String) -> Result<()
         .spawn()
         .context("spawning exec")?;
     let session = Session::local(child.id());
-    let io = SessionIo::Exec([
+    let pipes = [
         child.stdin.take().context("piped stdin")?.into(),
         child.stdout.take().context("piped stdout")?.into(),
         child.stderr.take().context("piped stderr")?.into(),
-    ]);
-    session.run(send, reader, io).await
+    ];
+    session
+        .run(send, reader, SessionIo::Exec { pipes, stdin_eof })
+        .await
 }
 
 /// Dropping the last signal sender cancels the independent supervisor. Keeping
@@ -264,7 +270,10 @@ pub(crate) enum SessionIo {
         cols: u16,
         rows: u16,
     },
-    Exec([OwnedFd; 3]),
+    Exec {
+        pipes: [OwnedFd; 3],
+        stdin_eof: bool,
+    },
     Read(OwnedFd),
     Write(OwnedFd),
     Mkdir,
@@ -316,9 +325,12 @@ impl Session {
     ) -> Result<()> {
         with_frames(reader, |mut frames| async move {
             let code = match io {
-                SessionIo::Exec([stdin, stdout, stderr]) => {
+                SessionIo::Exec {
+                    pipes: [stdin, stdout, stderr],
+                    stdin_eof,
+                } => {
                     let signals = self.signals.clone();
-                    let input = pump_input(frames, descriptor(stdin)?, Some(signals));
+                    let input = pump_input(frames, descriptor(stdin)?, Some(signals), stdin_eof);
                     let output = drain_output(
                         &mut send,
                         descriptor(stdout)?,
@@ -332,7 +344,7 @@ impl Session {
                     resize(input.get_ref(), cols, rows)?;
                     let output = descriptor(input.get_ref().try_clone()?.into())?;
                     self.complete(
-                        pump_input(frames, input, None),
+                        pump_input(frames, input, None, false),
                         drain_output(&mut send, output, None, true),
                     )
                     .await?
@@ -421,12 +433,22 @@ async fn pump_input(
     mut frames: Frames,
     fd: AsyncFd<File>,
     signals: Option<mpsc::Sender<quish_proto::Signal>>,
+    stdin_eof: bool,
 ) -> Result<()> {
+    let mut fd = Some(fd);
     let mut writable = true;
     while let Some(msg) = frames.recv().await? {
         match msg {
-            ChannelMessage::Data(bytes) if writable => {
-                if let Err(e) = write_bytes(&fd, &bytes).await {
+            ChannelMessage::StdinEof => {
+                anyhow::ensure!(stdin_eof, "unnegotiated stdin EOF");
+                fd = None;
+            }
+            ChannelMessage::Data(bytes) => {
+                let fd = fd.as_ref().context("data after stdin EOF")?;
+                if !writable {
+                    continue;
+                }
+                if let Err(e) = write_bytes(fd, &bytes).await {
                     // An exec may close stdin but still accept signals. Only a
                     // PTY reports slave closure as EIO.
                     if !(signals.is_some() && e.kind() == io::ErrorKind::BrokenPipe
@@ -438,7 +460,9 @@ async fn pump_input(
                 }
             }
             ChannelMessage::Resize { cols, rows } if signals.is_none() && writable => {
-                resize(fd.get_ref(), cols, rows)?;
+                if let Some(fd) = &fd {
+                    resize(fd.get_ref(), cols, rows)?;
+                }
             }
             ChannelMessage::Signal(s) => {
                 if let Some(tx) = &signals {

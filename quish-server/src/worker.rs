@@ -258,7 +258,7 @@ pub async fn serve_channel(
     conn_id: u64,
     stream: FullStream,
     allow_forward: bool,
-    upload_end: bool,
+    caps: quish_proto::Capabilities,
 ) -> Result<()> {
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
@@ -287,7 +287,16 @@ pub async fn serve_channel(
             let (session, io) = client
                 .spawn(Request::SpawnExec { conn_id, command })
                 .await?;
-            session.run(send, reader, SessionIo::Exec(io)).await
+            session
+                .run(
+                    send,
+                    reader,
+                    SessionIo::Exec {
+                        pipes: io,
+                        stdin_eof: caps.exec_stdin_eof,
+                    },
+                )
+                .await
         }
         ChannelOpen::Forward { host, port } => {
             if !spawn_arg_ok(host.len()) {
@@ -330,7 +339,7 @@ pub async fn serve_channel(
             session.run(send, reader, SessionIo::Read(out)).await
         }
         ChannelOpen::WriteFile { path, mode } => {
-            if !upload_end {
+            if !caps.upload_end {
                 return crate::session::finish_session(send, 1).await;
             }
             if !spawn_arg_ok(path.len()) {

@@ -389,7 +389,7 @@ fn exec_propagates_nonzero_exit_code() {
 }
 
 /// Like [`run_client`] but returns the live [`Child`] so the test can signal it
-/// mid-run. stdin is `/dev/null`, stdout/stderr are captured; the caller waits.
+/// mid-run. All three standard streams are piped; the caller waits.
 fn run_client_child(server: &DevServer, args: &[&str], password: Option<&str>) -> Child {
     let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
     let quish = quishd.with_file_name("quish");
@@ -411,8 +411,6 @@ fn run_client_child(server: &DevServer, args: &[&str], password: Option<&str>) -
     let mut cmd = Command::new(&quish);
     cmd.args(args)
         .env("HOME", &home)
-        // Pipe stdin so the caller can hold it open (a real TTY never EOFs); an
-        // EOF would make the client half-close its send stream mid-run.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -422,40 +420,55 @@ fn run_client_child(server: &DevServer, args: &[&str], password: Option<&str>) -
     cmd.spawn().expect("spawn quish client")
 }
 
-/// Ctrl-C on an exec channel must reach the *remote* process, not just kill the
-/// local client. The client traps SIGINT and forwards a `Signal` frame; the
-/// server delivers it to the remote command's process, whose own INT trap runs
-/// and exits 42. The client then reports that remote status — proving the signal
-/// made the full round trip rather than the client dying on the signal.
-#[test]
+#[tokio::test]
 #[ignore]
-fn exec_signal_interrupts_remote() {
+async fn exec_signals_after_stdin_and_output_eof() {
+    use nix::sys::signal::{Signal, kill};
+    use tokio::io::AsyncReadExt;
+
     let server = DevServer::start("testuser");
     let target = format!("testuser@{}", server.addr);
-
-    // Remote command reacts to SIGINT within one 100ms tick (the pending trap
-    // runs once the in-flight `sleep` returns) and exits 42.
-    let mut child = run_client_child(
-        &server,
-        &[&target, "trap 'exit 42' INT; while :; do sleep 0.1; done"],
-        Some("anything"),
-    );
-    // Keep the client's stdin open (as a real TTY is): on stdin EOF the client
-    // half-closes its send stream and could no longer forward the signal frame.
-    let _stdin = child.stdin.take();
-
-    // Let the client connect and open the channel, then simulate Ctrl-C by
-    // sending the client process SIGINT. The client forwards it and does not die.
-    thread::sleep(Duration::from_millis(1500));
-    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).expect("send SIGINT to client");
-
-    let status = child.wait().expect("wait for client");
-    assert_eq!(
-        status.code(),
-        Some(42),
-        "remote INT trap did not run; client status: {status:?}"
-    );
+    for input in ["", "payload"] {
+        for (signal, code) in [(Signal::SIGINT, 42), (Signal::SIGQUIT, 43)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // The side channel becomes ready only after cat saw EOF, both output
+            // pipes closed and the remote signal handlers were installed.
+            let command = format!(
+                r#"trap 'exit 42' INT; trap 'exit 43' QUIT
+                data=$(cat); exec 1>&- 2>&-
+                exec 3<>/dev/tcp/127.0.0.1/{port}
+                echo "$data" >&3
+                read -r <&3"#
+            );
+            let mut child = run_client_child(&server, &[&target, &command], Some("anything"));
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut received = vec![0; input.len() + 1];
+                socket.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, format!("{input}\n").as_bytes());
+                kill(nix::unistd::Pid::from_raw(child.id() as i32), signal).unwrap();
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        return status.code();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            if result.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            assert_eq!(result.unwrap(), Some(code), "{signal} after {input:?}");
+        }
+    }
 }
 
 #[test]

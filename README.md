@@ -18,6 +18,10 @@ a signed, channel-bound public-key token. Each shell/exec channel is its own
 Extended CONNECT on the authenticated connection; channel frames tunnel over H3
 DATA (length-prefixed postcard, 64 KiB cap).
 
+For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
+piped input ends when both peers support `exec-stdin-eof`. With an older peer,
+stdin EOF closes the request stream, so no further signals can be sent.
+
 ### Privilege separation
 
 `quishd` starts as root and **re-execs** an unprivileged worker (`std::process`

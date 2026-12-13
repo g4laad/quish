@@ -165,12 +165,12 @@ impl Backend {
         conn_id: u64,
         stream: crate::session::FullStream,
         allow_forward: bool,
-        upload_end: bool,
+        caps: quish_proto::Capabilities,
     ) -> Result<()> {
         match self {
-            Backend::Dev { .. } => crate::session::serve(stream, allow_forward, upload_end).await,
+            Backend::Dev { .. } => crate::session::serve(stream, allow_forward, caps).await,
             Backend::Privsep { client } => {
-                serve_channel(client, conn_id, stream, allow_forward, upload_end).await
+                serve_channel(client, conn_id, stream, allow_forward, caps).await
             }
         }
     }
@@ -419,25 +419,21 @@ async fn handle_request(
         AuthOutcome::Allow => {
             limiter.record_success(ip);
             info!(%conn_id, "quish session authenticated");
-            let upload_end = req
-                .headers()
-                .get_all(quish_proto::HEADER_CAPABILITIES)
-                .iter()
-                .any(|v| v.to_str().is_ok_and(quish_proto::has_upload_end));
+            let caps = quish_proto::Capabilities::parse(
+                req.headers()
+                    .get_all(quish_proto::HEADER_CAPABILITIES)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+            );
             let mut response = Response::builder().status(StatusCode::OK);
-            if upload_end {
-                response = response.header(
-                    quish_proto::HEADER_CAPABILITIES,
-                    quish_proto::CAP_UPLOAD_END,
-                );
+            if let Some(value) = caps.header() {
+                response = response.header(quish_proto::HEADER_CAPABILITIES, value);
             }
             stream
                 .send_response(response.body(())?)
                 .await
                 .context("send response")?;
-            backend
-                .serve(conn_id, stream, allow_forward, upload_end)
-                .await
+            backend.serve(conn_id, stream, allow_forward, caps).await
         }
     }
 }

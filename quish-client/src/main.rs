@@ -628,8 +628,9 @@ async fn run(
             command: command.join(" "),
         }
     };
-    let (send, recv) = open_channel(&mut send_request, &target, &authorization, &open).await?;
-    let result = terminal::run_channel(send, recv, open, interactive).await;
+    let (send, recv, caps) =
+        open_channel(&mut send_request, &target, &authorization, &open).await?;
+    let result = terminal::run_channel(send, recv, open, caps).await;
     finish_session(send_request, drive, result).await
 }
 
@@ -695,15 +696,18 @@ pub(crate) async fn open_channel(
     target: &Target,
     authorization: &str,
     open: &ChannelOpen,
-) -> Result<(SendHalf, RecvHalf)> {
-    let upload = matches!(open, ChannelOpen::WriteFile { .. });
+) -> Result<(SendHalf, RecvHalf, quish_proto::Capabilities)> {
+    let requested = quish_proto::Capabilities {
+        upload_end: matches!(open, ChannelOpen::WriteFile { .. }),
+        exec_stdin_eof: matches!(open, ChannelOpen::Exec { .. }),
+    };
     // One first attempt (no answer) plus up to MAX_CHALLENGE_ROUNDS follow-up
     // rounds. Each CONNECT carries the same channel-bound `authorization`; a
     // challenge round additionally echoes the server's opaque token + our
     // responses. The per-connection challenge state lives server-side.
     let mut answer: Option<String> = None;
     for round in 0..=MAX_CHALLENGE_ROUNDS {
-        let req = build_connect_request_with(target, authorization, answer.as_deref(), upload);
+        let req = build_connect_request_with(target, authorization, answer.as_deref(), requested);
         let mut stream = send_request
             .send_request(req)
             .await
@@ -711,11 +715,10 @@ pub(crate) async fn open_channel(
         let resp = stream.recv_response().await.context("awaiting response")?;
         match resp.status() {
             http::StatusCode::OK => {
-                if upload {
-                    require_upload_end(resp.headers())?;
-                }
+                let caps = negotiate(requested, resp.headers())?;
                 info!(user = %target.user, "session authenticated");
-                return Ok(stream.split());
+                let (send, recv) = stream.split();
+                return Ok((send, recv, caps));
             }
             http::StatusCode::UNAUTHORIZED => {
                 // A challenge header means "answer a further factor", not a
@@ -748,16 +751,23 @@ pub(crate) async fn open_channel(
 
 /// An older peer may truncate the destination as soon as it sees `WriteFile`.
 /// Require agreement on this stream before the caller can send the open.
-fn require_upload_end(headers: &http::HeaderMap) -> Result<()> {
-    if !headers
-        .get_all(quish_proto::HEADER_CAPABILITIES)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(quish_proto::has_upload_end)
-    {
+fn negotiate(
+    requested: quish_proto::Capabilities,
+    headers: &http::HeaderMap,
+) -> Result<quish_proto::Capabilities> {
+    let echoed = quish_proto::Capabilities::parse(
+        headers
+            .get_all(quish_proto::HEADER_CAPABILITIES)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+    );
+    if requested.upload_end && !echoed.upload_end {
         bail!("server does not support transactional uploads (missing upload-end capability)");
     }
-    Ok(())
+    Ok(quish_proto::Capabilities {
+        exec_stdin_eof: requested.exec_stdin_eof && echoed.exec_stdin_eof,
+        ..requested
+    })
 }
 
 /// Cap on challenge follow-up rounds, so a misbehaving/hostile server can never
@@ -811,15 +821,15 @@ fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
 /// `authorization` is reused on every channel (it is bound to the connection, not
 /// the stream).
 fn build_connect_request(target: &Target, authorization: &str) -> http::Request<()> {
-    build_connect_request_with(target, authorization, None, false)
+    build_connect_request_with(target, authorization, None, Default::default())
 }
 
-/// Repeat the upload capability on every CONNECT, including challenge answers.
+/// Repeat requested capabilities on every CONNECT, including challenge answers.
 fn build_connect_request_with(
     target: &Target,
     authorization: &str,
     answer: Option<&str>,
-    upload: bool,
+    requested: quish_proto::Capabilities,
 ) -> http::Request<()> {
     let mut builder = http::Request::builder()
         .method(http::Method::CONNECT)
@@ -837,11 +847,8 @@ fn build_connect_request_with(
     if let Some(a) = answer {
         builder = builder.header(quish_proto::HEADER_CHALLENGE_RESPONSE, a);
     }
-    if upload {
-        builder = builder.header(
-            quish_proto::HEADER_CAPABILITIES,
-            quish_proto::CAP_UPLOAD_END,
-        );
+    if let Some(value) = requested.header() {
+        builder = builder.header(quish_proto::HEADER_CAPABILITIES, value);
     }
     builder.body(()).expect("valid request")
 }
@@ -1230,24 +1237,49 @@ mod tests {
     #[test]
     fn upload_refuses_a_successful_connect_without_server_agreement() {
         let response = http::Response::new(());
-        let err = require_upload_end(response.headers()).unwrap_err();
+        let upload = quish_proto::Capabilities {
+            upload_end: true,
+            ..Default::default()
+        };
+        let err = negotiate(upload, response.headers()).unwrap_err();
         assert!(err.to_string().contains("upload-end"));
     }
 
     #[test]
-    fn only_uploads_request_upload_end_even_on_challenge_retry() {
+    fn capabilities_require_agreement_even_on_challenge_retry() {
         let target = resolve_target(
             parse_target("box").unwrap(),
             &config::ClientConfig::default(),
         )
         .target;
+        let exec = quish_proto::Capabilities {
+            exec_stdin_eof: true,
+            ..Default::default()
+        };
+        let upload = quish_proto::Capabilities {
+            upload_end: true,
+            ..Default::default()
+        };
+        let legacy = quish_proto::Capabilities::default();
         for answer in [None, Some("answer")] {
-            let req = build_connect_request_with(&target, "Basic x", answer, true);
-            require_upload_end(req.headers()).unwrap();
-
-            let req = build_connect_request_with(&target, "Basic x", answer, false);
-            assert!(!req.headers().contains_key(quish_proto::HEADER_CAPABILITIES));
+            for caps in [upload, exec, legacy] {
+                let req = build_connect_request_with(&target, "Basic x", answer, caps);
+                assert_eq!(negotiate(caps, req.headers()).unwrap(), caps);
+                assert_eq!(negotiate(legacy, req.headers()).unwrap(), legacy);
+            }
         }
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(negotiate(exec, &headers).unwrap(), legacy);
+        headers.insert(
+            quish_proto::HEADER_CAPABILITIES,
+            "not-exec-stdin-eof, upload-end".parse().unwrap(),
+        );
+        assert_eq!(negotiate(exec, &headers).unwrap(), legacy);
+        headers.append(
+            quish_proto::HEADER_CAPABILITIES,
+            "other, exec-stdin-eof".parse().unwrap(),
+        );
+        assert_eq!(negotiate(exec, &headers).unwrap(), exec);
     }
 
     #[test]
