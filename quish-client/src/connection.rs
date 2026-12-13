@@ -36,7 +36,7 @@ pub(crate) async fn run(
         .connect(addr, &target.host)
         .context("starting connection")?
         .await
-        .context("connecting")?;
+        .with_context(|| format!("transport connection to {addr} failed"))?;
     info!(%addr, "connected");
 
     let mut binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
@@ -101,8 +101,11 @@ impl Connection {
             let mut stream = requests
                 .send_request(req)
                 .await
-                .context("sending CONNECT")?;
-            let resp = stream.recv_response().await.context("awaiting response")?;
+                .context("transport interrupted while sending CONNECT")?;
+            let resp = stream
+                .recv_response()
+                .await
+                .context("transport interrupted awaiting CONNECT response")?;
             match resp.status() {
                 StatusCode::OK => {
                     let caps = negotiate(requested, resp.headers())?;
@@ -218,7 +221,9 @@ fn negotiate(requested: Capabilities, headers: &http::HeaderMap) -> Result<Capab
             .filter_map(|value| value.to_str().ok()),
     );
     if requested.upload_end && !echoed.upload_end {
-        bail!("server does not support transactional uploads (missing upload-end capability)");
+        bail!(
+            "protocol mismatch: server does not support transactional uploads (missing upload-end capability)"
+        );
     }
     Ok(Capabilities {
         exec_stdin_eof: requested.exec_stdin_eof && echoed.exec_stdin_eof,

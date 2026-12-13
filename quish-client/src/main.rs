@@ -73,6 +73,12 @@ enum Command {
     /// Copy a file or folder to/from a server (scp-like). Exactly one of
     /// SRC/DST is remote (`[user@]host:path`); a local folder SRC uploads
     /// recursively (symlinks are skipped, never followed).
+    ///
+    /// Progress and totals appear only on terminal stderr. Uploads require
+    /// upload-end on both peers; older peers can still download. Each file
+    /// replaces its destination by rename, requiring directory write access.
+    /// Existing hard links keep the old contents. Check the destination before
+    /// retrying an upload whose outcome is unknown.
     Cp(cp::CpArgs),
     /// Generate an OpenSSH ed25519 identity for pubkey auth and print the
     /// authorized_keys line to install server-side.
@@ -453,7 +459,14 @@ fn run_totp(action: TotpAction) -> Result<()> {
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(error) = cli() {
+        eprintln!("quish: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn cli() -> Result<()> {
     // Logs go to stderr and stay quiet by default: stdout is the remote channel's
     // stdout (piping `quish host cmd > file` must yield clean output).
     tracing_subscriber::fmt()
@@ -527,6 +540,9 @@ fn main() -> Result<()> {
             local_forward,
             remote_forward,
         ))?;
+    if code != 0 {
+        eprintln!("quish: remote session exited with status {code}");
+    }
     std::process::exit(code);
 }
 
@@ -740,11 +756,14 @@ impl ChannelWriter {
         self.send
             .send_data(frame)
             .await
-            .context("sending channel frame")
+            .context("transport interrupted while sending channel frame")
     }
 
     async fn finish(&mut self) -> Result<()> {
-        self.send.finish().await.context("finishing channel send")?;
+        self.send
+            .finish()
+            .await
+            .context("transport interrupted while finishing channel send")?;
         self.finished = true;
         Ok(())
     }
@@ -810,7 +829,10 @@ impl ChannelFrameReader {
     /// Next decoded [`ChannelMessage`], or `None` at clean end of stream.
     async fn next(&mut self) -> Result<Option<ChannelMessage>> {
         match self.next_frame().await? {
-            Some(body) => Ok(Some(quish_proto::decode::<ChannelMessage>(&body)?)),
+            Some(body) => Ok(Some(
+                quish_proto::decode::<ChannelMessage>(&body)
+                    .context("protocol error: invalid channel message")?,
+            )),
             None => Ok(None),
         }
     }
@@ -820,23 +842,29 @@ impl ChannelFrameReader {
     /// a remote-forward control channel: [`quish_proto::AcceptedSignal`]).
     async fn next_frame(&mut self) -> Result<Option<Bytes>> {
         loop {
-            if let Some(body) = self.decoder.next_frame()? {
+            if let Some(body) = self
+                .decoder
+                .next_frame()
+                .context("protocol error: invalid frame")?
+            {
                 return Ok(Some(body));
             }
             match self
                 .recv
                 .recv_data()
                 .await
-                .context("receiving channel data")?
+                .context("transport interrupted while receiving channel data")?
             {
                 Some(chunk) => self.decoder.feed(chunk),
                 None => {
-                    self.decoder.finish()?;
+                    self.decoder
+                        .finish()
+                        .context("protocol error: truncated frame")?;
                     // DATA may also end at trailers; wait for the actual stream FIN.
                     self.recv
                         .recv_trailers()
                         .await
-                        .context("finishing channel receive")?;
+                        .context("transport interrupted while finishing channel receive")?;
                     return Ok(None);
                 }
             }

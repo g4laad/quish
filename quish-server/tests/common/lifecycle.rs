@@ -410,7 +410,7 @@ pub(super) fn assert_source_error(
     let out = upload("/proc/self/mem");
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("reading /proc/self/mem"),
+        String::from_utf8_lossy(&out.stderr).contains("reading local file \"/proc/self/mem\""),
         "{out:?}"
     );
     assert_eq!(std::fs::read(dest).unwrap(), body);

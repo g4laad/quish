@@ -388,6 +388,7 @@ fn cp_uploads_directory_recursively() {
         Some("anything"),
     );
     assert!(out.status.success(), "tree upload failed: {out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
     let root = dst.join("src");
     assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"alpha");
     assert_eq!(std::fs::read(root.join("sub/b.txt")).unwrap(), b"bravo");
@@ -453,9 +454,17 @@ fn exec_propagates_nonzero_exit_code() {
     let server = DevServer::start("testuser");
     let target = format!("testuser@{}", server.addr);
 
-    let output = run_client(&server, &[&target, "exit", "7"], Some("anything"));
+    let output = run_client(
+        &server,
+        &[&target, "printf result; exit 7"],
+        Some("anything"),
+    );
 
     assert_eq!(output.status.code(), Some(7), "output: {output:?}");
+    assert_eq!(output.stdout, b"result");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("remote session exited with status 7"));
+    assert!(!diagnostic.contains("anything"));
 }
 
 /// Like [`run_client`] but returns the live [`Child`] so the test can signal it

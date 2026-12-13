@@ -20,8 +20,14 @@ use quish_proto::{ChannelMessage, ChannelOpen};
 
 use crate::connection::{self, Connection};
 
+mod progress;
+use progress::Progress;
+
 #[derive(clap::Args, Debug)]
 pub(crate) struct CpArgs {
+    /// Hide terminal progress and totals. Errors still go to stderr.
+    #[arg(short, long)]
+    quiet: bool,
     /// Source: a local path, or `[user@]host:path` (remote).
     pub(crate) src: OsString,
     /// Destination: a local path, or `[user@]host:path` (remote).
@@ -189,6 +195,24 @@ fn resolve_cp_target(
 /// Returns the process exit code (0, the first nonzero remote status, or 1 for
 /// local/transport failures via `Err`).
 pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
+    let mut progress = Progress::new(args.quiet);
+    let result = tokio::select! {
+        biased;
+        result = copy(args, &mut progress) => result,
+        signal = tokio::signal::ctrl_c() => {
+            progress.cancelled();
+            signal.context("waiting for SIGINT")?;
+            return Ok(130);
+        }
+    };
+    progress.clear();
+    if matches!(result, Ok(0)) {
+        progress.done();
+    }
+    result
+}
+
+async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
     let src = parse_cp_spec(&args.src)?;
     let dst = parse_cp_spec(&args.dst)?;
     let cfg = spawn_blocking(crate::config::load).await??;
@@ -214,7 +238,7 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
             .await?;
             let final_path = resolve_local_dst(local, is_dir, &remote)?;
             connection::run(&target, identity.as_deref(), async |conn| {
-                download_one(conn, &remote, &final_path).await
+                download_one(conn, &remote, &final_path, progress).await
             })
             .await
         }
@@ -247,9 +271,10 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
             connection::run(&target, identity.as_deref(), async |conn| {
                 if meta.is_dir() {
                     let root_mode = meta.permissions().mode() & 0o777;
-                    upload_tree(conn, local, &remote, root_mode).await
+                    progress.start_tree();
+                    upload_tree(conn, local, &remote, root_mode, progress).await
                 } else {
-                    upload_one(conn, local, &remote).await
+                    upload_one(conn, local, &remote, progress).await
                 }
             })
             .await
@@ -284,7 +309,7 @@ impl Walk {
         let mut pending = std::mem::take(&mut self.pending);
         self.pending = spawn_blocking(move || -> Result<_> {
             let start = pending.len();
-            let context = || format!("reading directory {dir:?}");
+            let context = || format!("reading local directory {dir:?}");
             for entry in std::fs::read_dir(&dir).with_context(context)? {
                 let entry = entry.with_context(context)?;
                 let ty = entry
@@ -324,21 +349,43 @@ async fn download_one(
     conn: &Connection,
     remote: &str,
     final_path: &std::path::Path,
+    progress: &mut Progress,
 ) -> Result<i32> {
     let open = ChannelOpen::ReadFile {
         path: remote.to_string(),
     };
-    let (mut writer, recv, _) = conn.open_channel(&open).await?;
-    writer.finish().await?;
+    let (mut writer, recv, _) = conn
+        .open_channel(&open)
+        .await
+        .with_context(|| format!("opening remote download {remote:?}"))?;
+    writer
+        .finish()
+        .await
+        .with_context(|| format!("requesting download {remote:?}"))?;
 
     let mut reader = crate::ChannelFrameReader::new(recv);
-    let code = receive_download(async || reader.next().await, final_path)
-        .await
-        .with_context(|| format!("download of {remote} to {}", final_path.display()))?;
+    progress.start("download", remote, None);
+    let code = receive_download(
+        async || {
+            let message = reader.next().await?;
+            if let Some(ChannelMessage::Data(data)) = &message {
+                progress.advance(data.len());
+            }
+            Ok(message)
+        },
+        final_path,
+    )
+    .await
+    .with_context(|| format!("download of {remote:?} to local file {final_path:?}"))?;
+    progress.clear();
+    Ok(remote_status("download", remote, code))
+}
+
+fn remote_status(operation: &str, remote: &str, code: i32) -> i32 {
     if code != 0 {
-        eprintln!("quish: download of {remote} failed (status {code})");
+        eprintln!("quish: remote {operation} {remote:?} exited with status {code}");
     }
-    Ok(code)
+    code
 }
 
 // A closed queue aborts the transaction. Only validated status 0 + FIN
@@ -397,60 +444,77 @@ fn write_download(file: &mut impl Write, mut rx: mpsc::Receiver<Download>) -> Re
 
 /// Upload the regular file `local` to `remote`, sending its mode (`& 0o777`) in
 /// the `WriteFile` open and streaming its bytes as 32 KiB `Data` frames.
-async fn upload_one(conn: &Connection, local: PathBuf, remote: &str) -> Result<i32> {
-    let (mut file, mode, local) = spawn_blocking(move || -> Result<_> {
+async fn upload_one(
+    conn: &Connection,
+    local: PathBuf,
+    remote: &str,
+    progress: &mut Progress,
+) -> Result<i32> {
+    let (mut file, mode, size, local) = spawn_blocking(move || -> Result<_> {
         use std::os::unix::fs::OpenOptionsExt;
         let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
         let file = std::fs::File::options()
             .read(true)
             .custom_flags(flags.bits() as i32)
             .open(&local)
-            .with_context(|| format!("opening {local:?}"))?;
-        let meta = file.metadata()?;
+            .with_context(|| format!("opening local source {local:?}"))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("reading local metadata for {local:?}"))?;
         anyhow::ensure!(meta.is_file(), "{local:?} is not a regular file");
-        Ok((file, meta.permissions().mode() & 0o777, local))
+        Ok((file, meta.permissions().mode() & 0o777, meta.len(), local))
     })
     .await??;
     let open = ChannelOpen::WriteFile {
         path: remote.to_string(),
         mode,
     };
-    let (mut writer, recv, _) = conn.open_channel(&open).await?;
+    let (mut writer, recv, _) = conn
+        .open_channel(&open)
+        .await
+        .with_context(|| format!("opening remote upload {remote:?}"))?;
 
     let (tx, mut rx) = mpsc::channel(2);
+    progress.start("upload", remote, Some(size));
     let source = spawn_blocking(move || -> Result<u64> {
         let mut buf = [0; 32 * 1024];
         let mut bytes = 0;
         while let Some(data) = crate::read_chunk(&mut file, &mut buf)
-            .with_context(|| format!("reading {}", local.display()))?
+            .with_context(|| format!("reading local file {local:?}"))?
         {
             let frame = quish_proto::DataFrame::Data(data).encode()?;
-            if tx.blocking_send(frame).is_err() {
+            if tx.blocking_send((frame, data.len())).is_err() {
                 break;
             }
             bytes += data.len() as u64;
         }
         Ok(bytes)
     });
-    while let Some(frame) = rx.recv().await {
+    while let Some((frame, len)) = rx.recv().await {
         writer
             .send_frame(frame)
             .await
-            .context("sending upload data")?;
+            .with_context(|| format!("sending upload data for {remote:?}"))?;
+        progress.advance(len);
     }
     let bytes = source.await??;
     writer
         .send(&ChannelMessage::UploadEnd { bytes })
         .await
-        .context("sending upload-end")?;
+        .with_context(|| format!("sending upload-end for {remote:?}"))?;
 
     // Once FIN is attempted the server may publish even if its reply is lost.
-    let unknown = || format!("upload outcome unknown for {remote}");
+    let unknown =
+        || format!("upload outcome unknown for {remote:?}; check the destination before retrying");
+    progress.awaiting_publication = true;
     writer.finish().await.with_context(unknown)?;
     let mut reader = crate::ChannelFrameReader::new(recv);
-    receive_transfer(async || reader.next().await, None)
+    let code = receive_transfer(async || reader.next().await, None)
         .await
-        .with_context(unknown)
+        .with_context(unknown)?;
+    progress.awaiting_publication = false;
+    progress.clear();
+    Ok(remote_status("upload", remote, code))
 }
 
 /// Create the single remote directory `remote` (mode `& 0o777`); the client
@@ -460,13 +524,15 @@ async fn mkdir_one(conn: &Connection, remote: &str, mode: u32) -> Result<i32> {
         path: remote.to_string(),
         mode,
     };
-    let (mut writer, recv, _) = conn.open_channel(&open).await?;
-    writer.finish().await.context("finishing mkdir send")?;
+    let context = || format!("remote mkdir {remote:?}");
+    let (mut writer, recv, _) = conn.open_channel(&open).await.with_context(context)?;
+    writer.finish().await.with_context(context)?;
 
     let mut reader = crate::ChannelFrameReader::new(recv);
     receive_transfer(async || reader.next().await, None)
         .await
-        .with_context(|| format!("mkdir of {remote}"))
+        .with_context(context)
+        .map(|code| remote_status("mkdir", remote, code))
 }
 
 /// A later traversal failure does not roll back earlier files.
@@ -475,10 +541,10 @@ async fn upload_tree(
     local_root: PathBuf,
     remote_root: &str,
     root_mode: u32,
+    progress: &mut Progress,
 ) -> Result<i32> {
     let code = mkdir_one(conn, remote_root, root_mode).await?;
     if code != 0 {
-        eprintln!("quish: mkdir of {remote_root} failed (status {code})");
         return Ok(code);
     }
     let mut walk = Walk::new(local_root).await?;
@@ -486,18 +552,19 @@ async fn upload_tree(
         let rel = wire_path(&entry.path)?;
         let remote = format!("{remote_root}/{rel}");
         let code = if let Some(mode) = entry.dir_mode {
-            eprintln!("{rel}/");
             let code = mkdir_one(conn, &remote, mode).await?;
             if code == 0 {
                 walk.descend(entry.path).await?;
             }
             code
         } else {
-            eprintln!("{rel}");
-            upload_one(conn, walk.root.join(entry.path), &remote).await?
+            let code = upload_one(conn, walk.root.join(entry.path), &remote, progress).await?;
+            if code == 0 {
+                progress.file_done();
+            }
+            code
         };
         if code != 0 {
-            eprintln!("quish: upload of {remote} failed (status {code})");
             return Ok(code);
         }
     }
@@ -919,6 +986,7 @@ mod tests {
     /// unused by `resolve_cp_target` (it takes user/host separately).
     fn cp_args(port: Option<u16>, connect_path: Option<String>) -> CpArgs {
         CpArgs {
+            quiet: false,
             src: "x".into(),
             dst: "y".into(),
             identity: None,
