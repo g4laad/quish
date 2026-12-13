@@ -141,6 +141,10 @@ fn lifecycle_server() -> DevServer {
     DevServer::start("testuser")
 }
 
+fn forwarding_server() -> DevServer {
+    DevServer::start_with_args("testuser", &["--allow-remote-forward"])
+}
+
 impl DevServer {
     async fn lifecycle_client(&self) -> lifecycle::Client {
         lifecycle::Client::connect(self.addr, &self.fingerprint, "testuser", "anything").await

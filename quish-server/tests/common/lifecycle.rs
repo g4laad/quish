@@ -204,6 +204,61 @@ pub(super) async fn bounded(test: impl Future<Output = ()>) {
         .expect("session lifecycle stalled");
 }
 
+#[tokio::test]
+#[ignore]
+async fn remote_forward_is_connection_scoped_and_releases_unpaired_sockets() {
+    let server = super::forwarding_server();
+    bounded(async {
+        let mut owner = server.lifecycle_client().await;
+        let mut stranger = server.lifecycle_client().await;
+        for disconnect in [false, true] {
+            let port = super::free_local_port();
+            let mut listener = owner
+                .open(ChannelOpen::RemoteForwardListen {
+                    bind: "127.0.0.1".into(),
+                    port,
+                })
+                .await;
+            let mut inbound = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(tcp) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(e) => panic!("connecting to remote listener: {e}"),
+                }
+            };
+            let mut buf = BytesMut::new();
+            let signal = loop {
+                buf.put(
+                    listener
+                        .recv_data()
+                        .await
+                        .unwrap()
+                        .expect("listener closed"),
+                );
+                if let Some(frame) = take_frame(&mut buf).unwrap() {
+                    break decode::<quish_proto::AcceptedSignal>(&frame).unwrap();
+                }
+            };
+            let mut refused = stranger
+                .open(ChannelOpen::RemoteForwardData {
+                    conn_ref: signal.conn_ref,
+                })
+                .await;
+            assert!(refused.recv_data().await.unwrap().is_none());
+            if disconnect {
+                owner.close();
+            } else {
+                listener.finish().await.unwrap();
+                assert!(listener.recv_data().await.unwrap().is_none());
+            }
+            assert_eq!(inbound.read(&mut [0]).await.unwrap(), 0);
+        }
+    })
+    .await;
+}
+
 pub(super) async fn drain_half_closes(spawn: impl FnOnce(&str) -> std::process::Child) {
     let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = service.local_addr().unwrap().port();

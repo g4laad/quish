@@ -7,16 +7,16 @@
 
 mod config;
 mod connect;
+mod connection;
 mod cp;
 mod terminal;
 
-use std::future;
 use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::Parser;
-use h3::ext::Protocol;
+use futures_util::{FutureExt, TryStreamExt, stream};
 use quish_proto::{ChannelMessage, ChannelOpen};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,8 +25,6 @@ use tracing::{info, warn};
 /// Halves of an open H3 channel stream (client side).
 pub(crate) type SendHalf = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub(crate) type RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
-/// The multiplexing handle used to open new channels on the authed connection.
-pub(crate) type SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 /// quish client (HTTP/3 remote shell).
 #[derive(Parser, Debug)]
@@ -348,52 +346,8 @@ fn split_forward_tokens(s: &str) -> Result<Vec<String>> {
     }
 }
 
-/// `host:port` for the resolver, the TOFU pin key, and the CONNECT URI
-/// authority, bracketing IPv6 literals so `tokio::net::lookup_host` and
-/// `http::Uri` accept them (`[::1]:4433`). All three uses must stay identical.
-fn socket_target(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 pub(crate) fn whoami() -> String {
     std::env::var("USER").unwrap_or_else(|_| "root".into())
-}
-
-/// Build the `Authorization` header value. With `--identity`, mint a channel-bound
-/// pubkey token (Bearer); otherwise use a password (Basic), read from
-/// `QUISH_PASSWORD` for scripted runs or prompted interactively.
-fn build_authorization(
-    user: &str,
-    identity: Option<&std::path::Path>,
-    binding: &[u8; 32],
-) -> Result<String> {
-    // An OIDC bearer token supplied by the environment takes precedence over
-    // `-i` (pubkey) and password auth.
-    if let Ok(token) = std::env::var("QUISH_OIDC_TOKEN")
-        && !token.is_empty()
-    {
-        return Ok(quish_auth::bearer_header(&token));
-    }
-    match identity {
-        Some(path) => {
-            let key = std::fs::read(path)
-                .with_context(|| format!("reading identity {}", path.display()))?;
-            let token = quish_auth::pubkey::build_token(&key, user, binding)?;
-            Ok(quish_auth::bearer_header(&token))
-        }
-        None => {
-            let password = match std::env::var("QUISH_PASSWORD") {
-                Ok(p) => p,
-                Err(_) => rpassword::prompt_password(format!("{user}'s password: "))
-                    .context("reading password")?,
-            };
-            Ok(quish_auth::basic_header(user, &password))
-        }
-    }
 }
 
 /// `quish keygen`: generate an OpenSSH ed25519 identity, write the private key
@@ -593,277 +547,35 @@ async fn run(
         .map(|s| parse_remote_forward(s))
         .collect::<Result<Vec<_>>>()?;
 
-    let (mut send_request, drive, authorization) = establish(&target, identity.as_deref()).await?;
-
-    // Forward mode: bind the local ports and tunnel each accepted connection over
-    // its own Extended CONNECT channel. Runs until the listeners stop (Ctrl-C).
-    if !forwards.is_empty() || !remote_forwards.is_empty() {
-        let forwarding = run_forwarding(
-            send_request,
-            forwards,
-            remote_forwards,
-            target,
-            authorization,
-        );
-        tokio::select! {
-            result = forwarding => return result.map(|()| 0),
-            closed = drive => {
-                closed.context("connection driver failed")?;
-                bail!("connection closed while forwarding");
-            }
+    connection::run(&target, identity.as_deref(), async |conn| {
+        if !forwards.is_empty() || !remote_forwards.is_empty() {
+            return run_forwarding(conn, forwards, remote_forwards).await;
         }
-    }
-
-    // Open the shell/exec channel on the authed connection.
-    let interactive = command.is_empty();
-    let (cols, rows) = terminal::winsize();
-    let open = if interactive {
-        ChannelOpen::Shell {
-            term: std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
-            cols,
-            rows,
-        }
-    } else {
-        ChannelOpen::Exec {
-            command: command.join(" "),
-        }
-    };
-    let (send, recv, caps) =
-        open_channel(&mut send_request, &target, &authorization, &open).await?;
-    let result = terminal::run_channel(send, recv, open, caps).await;
-    finish_session(send_request, drive, result).await
-}
-
-async fn finish_session(
-    send_request: SendRequest,
-    drive: tokio::task::JoinHandle<()>,
-    result: Result<i32>,
-) -> Result<i32> {
-    drop(send_request);
-    let joined = drive.await;
-    let code = result?;
-    joined.context("connection driver failed")?;
-    Ok(code)
-}
-
-/// Resolve, connect, and authenticate the QUIC/H3 connection, then spawn its
-/// driver task. Returns the multiplexing handle, the driver `JoinHandle`, and
-/// the channel-bound `Authorization` reused on every channel opened on this
-/// connection (it is bound to the connection, not the stream).
-pub(crate) async fn establish(
-    target: &Target,
-    identity: Option<&std::path::Path>,
-) -> Result<(SendRequest, tokio::task::JoinHandle<()>, String)> {
-    let host_key = socket_target(&target.host, target.port);
-    let addr = tokio::net::lookup_host(&host_key)
-        .await
-        .context("resolving host")?
-        .next()
-        .with_context(|| format!("no address for {host_key}"))?;
-
-    let endpoint = connect::endpoint(host_key.clone())?;
-    let conn = endpoint
-        .connect(addr, &target.host)
-        .context("starting connection")?
-        .await
-        .context("connecting")?;
-    info!(%addr, "connected");
-
-    // Channel binding for pubkey tokens: export before `conn` moves into h3. Must
-    // match the server's label byte-for-byte.
-    let mut binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
-    conn.export_keying_material(&mut binding, quish_proto::CHANNEL_BINDING_LABEL, &[])
-        .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
-    let authorization = build_authorization(&target.user, identity, &binding)?;
-
-    let (mut driver, send_request) = h3::client::builder()
-        .enable_extended_connect(true)
-        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn))
-        .await
-        .context("h3 handshake")?;
-    let drive = tokio::spawn(async move {
-        let _ = future::poll_fn(|cx| driver.poll_close(cx)).await;
-    });
-    Ok((send_request, drive, authorization))
-}
-
-/// Open one Extended CONNECT channel on the authed connection and split it into
-/// send/recv halves. :protocol must be a value h3 accepts (its Protocol enum is
-/// closed), so we use WEB_TRANSPORT and let the secret path + version header mark
-/// this as quish. The status match maps auth/version failures to errors.
-pub(crate) async fn open_channel(
-    send_request: &mut SendRequest,
-    target: &Target,
-    authorization: &str,
-    open: &ChannelOpen,
-) -> Result<(SendHalf, RecvHalf, quish_proto::Capabilities)> {
-    let requested = quish_proto::Capabilities {
-        upload_end: matches!(open, ChannelOpen::WriteFile { .. }),
-        exec_stdin_eof: matches!(open, ChannelOpen::Exec { .. }),
-    };
-    // One first attempt (no answer) plus up to MAX_CHALLENGE_ROUNDS follow-up
-    // rounds. Each CONNECT carries the same channel-bound `authorization`; a
-    // challenge round additionally echoes the server's opaque token + our
-    // responses. The per-connection challenge state lives server-side.
-    let mut answer: Option<String> = None;
-    for round in 0..=MAX_CHALLENGE_ROUNDS {
-        let req = build_connect_request_with(target, authorization, answer.as_deref(), requested);
-        let mut stream = send_request
-            .send_request(req)
-            .await
-            .context("sending CONNECT")?;
-        let resp = stream.recv_response().await.context("awaiting response")?;
-        match resp.status() {
-            http::StatusCode::OK => {
-                let caps = negotiate(requested, resp.headers())?;
-                info!(user = %target.user, "session authenticated");
-                let (send, recv) = stream.split();
-                return Ok((send, recv, caps));
+        let open = if command.is_empty() {
+            let (cols, rows) = terminal::winsize();
+            ChannelOpen::Shell {
+                term: std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
+                cols,
+                rows,
             }
-            http::StatusCode::UNAUTHORIZED => {
-                // A challenge header means "answer a further factor", not a
-                // terminal failure. Without it (or once rounds run out), the 401
-                // is final and indistinguishable from any other auth rejection.
-                let challenge = resp
-                    .headers()
-                    .get(quish_proto::HEADER_CHALLENGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(quish_proto::decode_challenge);
-                match challenge {
-                    Some(challenge) if round < MAX_CHALLENGE_ROUNDS => {
-                        let a = build_challenge_answer(&challenge, read_prompt)?;
-                        answer = Some(quish_proto::encode_challenge_answer(&a));
-                    }
-                    _ => bail!("authentication failed"),
-                }
+        } else {
+            ChannelOpen::Exec {
+                command: command.join(" "),
             }
-            http::StatusCode::UPGRADE_REQUIRED => {
-                bail!(
-                    "server rejected our protocol version (quish-version {}); client/server mismatch",
-                    quish_proto::PROTOCOL_VERSION
-                )
-            }
-            s => bail!("server rejected session: HTTP {s}"),
-        }
-    }
-    bail!("authentication failed")
-}
-
-/// An older peer may truncate the destination as soon as it sees `WriteFile`.
-/// Require agreement on this stream before the caller can send the open.
-fn negotiate(
-    requested: quish_proto::Capabilities,
-    headers: &http::HeaderMap,
-) -> Result<quish_proto::Capabilities> {
-    let echoed = quish_proto::Capabilities::parse(
-        headers
-            .get_all(quish_proto::HEADER_CAPABILITIES)
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-    );
-    if requested.upload_end && !echoed.upload_end {
-        bail!("server does not support transactional uploads (missing upload-end capability)");
-    }
-    Ok(quish_proto::Capabilities {
-        exec_stdin_eof: requested.exec_stdin_eof && echoed.exec_stdin_eof,
-        ..requested
+        };
+        terminal::run_channel(conn, open).await
     })
+    .await
 }
 
-/// Cap on challenge follow-up rounds, so a misbehaving/hostile server can never
-/// loop the client forever prompting for codes.
-const MAX_CHALLENGE_ROUNDS: usize = 3;
-
-/// Assemble a [`ChallengeAnswer`] for `challenge`: echo its token and collect one
-/// response per prompt (in order) via `read`. Pure over `read` so it is unit-
-/// testable without a live terminal.
-fn build_challenge_answer(
-    challenge: &quish_proto::Challenge,
-    read: impl FnMut(&quish_proto::Prompt) -> Result<String>,
-) -> Result<quish_proto::ChallengeAnswer> {
-    let responses = challenge
-        .prompts
-        .iter()
-        .map(read)
-        .collect::<Result<Vec<_>>>()?;
-    Ok(quish_proto::ChallengeAnswer {
-        token: challenge.token.clone(),
-        responses,
-    })
-}
-
-/// Read one prompt's response. Scripted runs set `QUISH_TOTP` (used for every
-/// prompt, matching how `QUISH_PASSWORD` drives the first factor). Interactively,
-/// echo-off prompts read with `rpassword`; visible prompts read a plain line.
-fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
-    if let Ok(v) = std::env::var("QUISH_TOTP") {
-        return Ok(v);
-    }
-    if prompt.echo {
-        use std::io::Write;
-        eprint!("{}", prompt.message);
-        std::io::stderr()
-            .flush()
-            .context("flushing challenge prompt")?;
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("reading challenge response")?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
-    } else {
-        rpassword::prompt_password(&prompt.message).context("reading challenge response")
-    }
-}
-
-/// Build the Extended CONNECT request every channel opens with. `:protocol` must
-/// be a value h3 accepts (its `Protocol` enum is closed), so we use WEB_TRANSPORT
-/// and let the secret path + version header mark this as quish. The channel-bound
-/// `authorization` is reused on every channel (it is bound to the connection, not
-/// the stream).
-fn build_connect_request(target: &Target, authorization: &str) -> http::Request<()> {
-    build_connect_request_with(target, authorization, None, Default::default())
-}
-
-/// Repeat requested capabilities on every CONNECT, including challenge answers.
-fn build_connect_request_with(
-    target: &Target,
-    authorization: &str,
-    answer: Option<&str>,
-    requested: quish_proto::Capabilities,
-) -> http::Request<()> {
-    let mut builder = http::Request::builder()
-        .method(http::Method::CONNECT)
-        .uri(format!(
-            "https://{}{}",
-            socket_target(&target.host, target.port),
-            target.path
-        ))
-        .header(
-            quish_proto::HEADER_VERSION,
-            quish_proto::PROTOCOL_VERSION.to_string(),
-        )
-        .header(quish_proto::HEADER_AUTHORIZATION, authorization)
-        .extension(Protocol::WEB_TRANSPORT);
-    if let Some(a) = answer {
-        builder = builder.header(quish_proto::HEADER_CHALLENGE_RESPONSE, a);
-    }
-    if let Some(value) = requested.header() {
-        builder = builder.header(quish_proto::HEADER_CAPABILITIES, value);
-    }
-    builder.body(()).expect("valid request")
-}
-
-/// Bind every `-L` listener and open every `-R` control channel, then serve
-/// until a forward task ends (a listener/accept error, or the connection drops).
-/// Each `-L` listener and each `-R` control channel runs on its own task.
+/// All listeners and bridges borrow the connection. Returning, including on a
+/// later bind failure or cancellation, drops them before the driver is joined.
 async fn run_forwarding(
-    send_request: SendRequest,
+    conn: &connection::Connection,
     forwards: Vec<ForwardSpec>,
     remote_forwards: Vec<RemoteForwardSpec>,
-    target: Target,
-    authorization: String,
-) -> Result<()> {
-    let mut tasks = tokio::task::JoinSet::new();
+) -> Result<i32> {
+    let listeners = stream::FuturesUnordered::new();
     for spec in forwards {
         let listener = TcpListener::bind((spec.bind, spec.lport))
             .await
@@ -872,196 +584,102 @@ async fn run_forwarding(
             bind = %spec.bind, lport = spec.lport, rhost = %spec.rhost, rport = spec.rport,
             "local forward listening"
         );
-        tasks.spawn(accept_loop(
-            listener,
-            send_request.clone(),
-            spec,
-            target.clone(),
-            authorization.clone(),
-        ));
+        listeners.push(accept_loop(conn, listener, spec).left_future());
     }
     for spec in remote_forwards {
-        tasks.spawn(remote_forward_listen(
-            send_request.clone(),
-            spec,
-            target.clone(),
-            authorization.clone(),
-        ));
+        listeners.push(remote_forward_listen(conn, spec).right_future());
     }
-    // A long-lived listener must not mask a later listener's failure.
-    while let Some(result) = tasks.join_next().await {
-        result.context("forward listener task failed")??;
+    tokio::select! {
+        result = listeners.try_collect::<()>() => result.map(|()| 0),
+        _ = conn.closed() => bail!("connection closed while forwarding"),
+        signal = tokio::signal::ctrl_c() => {
+            signal.context("waiting for SIGINT")?;
+            Ok(130)
+        }
     }
-    Ok(())
 }
 
-/// Open one `-R` control channel: request the server bind `bind:rport`, then for
-/// every `Accepted { conn_ref }` signal open a data channel and dial the local
-/// `lhost:lport`. The control channel (and thus the server-side listener) stays
-/// up until the connection drops or the server closes it.
+/// Keep the control stream open and its single reader alive across data
+/// channel completions. A failed bridge does not take down the listener.
 async fn remote_forward_listen(
-    mut send_request: SendRequest,
+    conn: &connection::Connection,
     spec: RemoteForwardSpec,
-    target: Target,
-    authorization: String,
 ) -> Result<()> {
-    let req = build_connect_request(&target, &authorization);
-    let mut stream = send_request
-        .send_request(req)
-        .await
-        .context("opening remote-forward control channel")?;
-    let resp = stream
-        .recv_response()
-        .await
-        .context("awaiting remote-forward control response")?;
-    if resp.status() != http::StatusCode::OK {
-        bail!(
-            "server rejected remote-forward control channel: HTTP {}",
-            resp.status()
-        );
-    }
-    let (mut send, recv) = stream.split();
-    // The send half is held (never finished) for the listener's lifetime so the
-    // server sees the control channel stay open.
-    send.send_data(Bytes::from(quish_proto::encode(
-        &ChannelOpen::RemoteForwardListen {
-            bind: spec.bind.to_string(),
-            port: spec.rport,
-        },
-    )?))
-    .await
-    .context("sending RemoteForwardListen open")?;
+    let open = ChannelOpen::RemoteForwardListen {
+        bind: spec.bind.to_string(),
+        port: spec.rport,
+    };
+    let (_control, recv, _) = conn.open_channel(&open).await?;
     info!(
         bind = %spec.bind, rport = spec.rport, lhost = %spec.lhost, lport = spec.lport,
         "remote forward requested"
     );
 
-    let mut reader = ChannelFrameReader::new(recv);
-    // The control channel carries only `AcceptedSignal` frames (server→client).
-    while let Some(body) = reader.next_frame().await? {
+    let lhost = spec.lhost.as_str();
+    stream::try_unfold(ChannelFrameReader::new(recv), |mut reader| async move {
+        let body = reader
+            .next_frame()
+            .await?
+            .context("remote-forward control channel closed")?;
         let quish_proto::AcceptedSignal { conn_ref } =
             quish_proto::decode::<quish_proto::AcceptedSignal>(&body)
                 .context("decoding remote-forward accept signal")?;
-        let send_request = send_request.clone();
-        let target = target.clone();
-        let authorization = authorization.clone();
-        let lhost = spec.lhost.clone();
-        let lport = spec.lport;
-        tokio::spawn(async move {
-            if let Err(e) =
-                remote_forward_data(send_request, target, authorization, conn_ref, lhost, lport)
-                    .await
-            {
-                warn!(error = %e, "remote-forward connection ended");
-            }
-        });
-    }
-    bail!("remote-forward control channel closed")
+        Ok(Some((conn_ref, reader)))
+    })
+    .try_for_each_concurrent(None, |conn_ref| async move {
+        if let Err(e) = remote_forward_data(conn, lhost, spec.lport, conn_ref).await {
+            warn!(error = %e, "remote-forward connection ended");
+        }
+        Ok(())
+    })
+    .await
 }
 
-/// Handle one inbound connection the server accepted for a `-R` forward: dial the
-/// local `lhost:lport`, open a `RemoteForwardData` channel for `conn_ref`, and
-/// bridge the two. If the local dial fails the inbound is dropped (the server's
-/// parked socket then times out).
+/// A failed local dial leaves the server's parked socket to time out.
 async fn remote_forward_data(
-    mut send_request: SendRequest,
-    target: Target,
-    authorization: String,
-    conn_ref: u64,
-    lhost: String,
+    conn: &connection::Connection,
+    lhost: &str,
     lport: u16,
+    conn_ref: u64,
 ) -> Result<()> {
-    let tcp = match TcpStream::connect((lhost.as_str(), lport)).await {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(%lhost, %lport, error = %e, "remote-forward: local dial failed; dropping inbound");
-            return Ok(());
-        }
-    };
-    let req = build_connect_request(&target, &authorization);
-    let mut stream = send_request
-        .send_request(req)
+    let tcp = TcpStream::connect((lhost, lport))
         .await
-        .context("opening remote-forward data channel")?;
-    let resp = stream
-        .recv_response()
-        .await
-        .context("awaiting remote-forward data response")?;
-    if resp.status() != http::StatusCode::OK {
-        bail!(
-            "server rejected remote-forward data channel: HTTP {}",
-            resp.status()
-        );
-    }
-    let (mut send, recv) = stream.split();
-    send.send_data(Bytes::from(quish_proto::encode(
-        &ChannelOpen::RemoteForwardData { conn_ref },
-    )?))
-    .await
-    .context("sending RemoteForwardData open")?;
-    bridge(tcp, send, recv).await
+        .with_context(|| format!("remote-forward: local dial to {lhost}:{lport} failed"))?;
+    bridge(conn, tcp, &ChannelOpen::RemoteForwardData { conn_ref }).await
 }
 
 /// Accept connections on one local listener; tunnel each over its own channel.
 async fn accept_loop(
+    conn: &connection::Connection,
     listener: TcpListener,
-    send_request: SendRequest,
     spec: ForwardSpec,
-    target: Target,
-    authorization: String,
 ) -> Result<()> {
-    loop {
+    let open = ChannelOpen::Forward {
+        host: spec.rhost,
+        port: spec.rport,
+    };
+    stream::try_unfold(listener, |listener| async move {
         let (tcp, peer) = listener.accept().await.context("accepting local forward")?;
-        info!(%peer, rhost = %spec.rhost, rport = spec.rport, "forward connection accepted");
-        let send_request = send_request.clone();
-        let target = target.clone();
-        let authorization = authorization.clone();
-        let rhost = spec.rhost.clone();
-        let rport = spec.rport;
-        tokio::spawn(async move {
-            if let Err(e) =
-                forward_one(send_request, tcp, target, authorization, rhost, rport).await
-            {
-                warn!(error = %e, "forward connection ended");
-            }
-        });
-    }
-}
-
-/// Open one forward channel and bridge it to the accepted local `TcpStream`.
-async fn forward_one(
-    mut send_request: SendRequest,
-    tcp: TcpStream,
-    target: Target,
-    authorization: String,
-    rhost: String,
-    rport: u16,
-) -> Result<()> {
-    let req = build_connect_request(&target, &authorization);
-    let mut stream = send_request
-        .send_request(req)
-        .await
-        .context("opening forward channel")?;
-    let resp = stream
-        .recv_response()
-        .await
-        .context("awaiting forward channel response")?;
-    if resp.status() != http::StatusCode::OK {
-        bail!("server rejected forward channel: HTTP {}", resp.status());
-    }
-    let (mut send, recv) = stream.split();
-    send.send_data(Bytes::from(quish_proto::encode(&ChannelOpen::Forward {
-        host: rhost,
-        port: rport,
-    })?))
+        info!(%peer, "forward connection accepted");
+        Ok(Some((tcp, listener)))
+    })
+    .try_for_each_concurrent(None, |tcp| async {
+        if let Err(e) = bridge(conn, tcp, &open).await {
+            warn!(error = %e, "forward connection ended");
+        }
+        Ok(())
+    })
     .await
-    .context("sending Forward open")?;
-    bridge(tcp, send, recv).await
 }
 
 /// Each EOF half-closes only its destination. The dedicated receive loop stays
 /// pinned until both directions finish or an error aborts the whole bridge.
-async fn bridge(mut tcp: TcpStream, send: SendHalf, recv: RecvHalf) -> Result<()> {
+async fn bridge(
+    conn: &connection::Connection,
+    mut tcp: TcpStream,
+    open: &ChannelOpen,
+) -> Result<()> {
+    let (mut writer, recv, _) = conn.open_channel(open).await?;
     let (mut tcp_read, mut tcp_write) = tcp.split();
     let down = async move {
         let mut reader = ChannelFrameReader::new(recv);
@@ -1078,7 +696,6 @@ async fn bridge(mut tcp: TcpStream, send: SendHalf, recv: RecvHalf) -> Result<()
             .await
             .context("closing forwarded TCP output")
     };
-    let mut writer = ChannelWriter::new(send);
     let up = async move {
         let mut buf = vec![0u8; 8192];
         loop {
@@ -1235,98 +852,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_refuses_a_successful_connect_without_server_agreement() {
-        let response = http::Response::new(());
-        let upload = quish_proto::Capabilities {
-            upload_end: true,
-            ..Default::default()
-        };
-        let err = negotiate(upload, response.headers()).unwrap_err();
-        assert!(err.to_string().contains("upload-end"));
-    }
-
-    #[test]
-    fn capabilities_require_agreement_even_on_challenge_retry() {
-        let target = resolve_target(
-            parse_target("box").unwrap(),
-            &config::ClientConfig::default(),
-        )
-        .target;
-        let exec = quish_proto::Capabilities {
-            exec_stdin_eof: true,
-            ..Default::default()
-        };
-        let upload = quish_proto::Capabilities {
-            upload_end: true,
-            ..Default::default()
-        };
-        let legacy = quish_proto::Capabilities::default();
-        for answer in [None, Some("answer")] {
-            for caps in [upload, exec, legacy] {
-                let req = build_connect_request_with(&target, "Basic x", answer, caps);
-                assert_eq!(negotiate(caps, req.headers()).unwrap(), caps);
-                assert_eq!(negotiate(legacy, req.headers()).unwrap(), legacy);
-            }
-        }
-        let mut headers = http::HeaderMap::new();
-        assert_eq!(negotiate(exec, &headers).unwrap(), legacy);
-        headers.insert(
-            quish_proto::HEADER_CAPABILITIES,
-            "not-exec-stdin-eof, upload-end".parse().unwrap(),
-        );
-        assert_eq!(negotiate(exec, &headers).unwrap(), legacy);
-        headers.append(
-            quish_proto::HEADER_CAPABILITIES,
-            "other, exec-stdin-eof".parse().unwrap(),
-        );
-        assert_eq!(negotiate(exec, &headers).unwrap(), exec);
-    }
-
-    #[test]
-    fn challenge_answer_echoes_token_and_orders_responses() {
-        let challenge = quish_proto::Challenge {
-            token: "srv-token-xyz".into(),
-            prompts: vec![
-                quish_proto::Prompt {
-                    message: "TOTP code: ".into(),
-                    echo: false,
-                },
-                quish_proto::Prompt {
-                    message: "PIN: ".into(),
-                    echo: true,
-                },
-            ],
-        };
-        // Stub reader: response is derived from the prompt so we can assert order.
-        let answer = build_challenge_answer(&challenge, |p| {
-            Ok(if p.echo {
-                "pin-2".into()
-            } else {
-                "code-1".into()
-            })
-        })
-        .unwrap();
-        assert_eq!(answer.token, "srv-token-xyz");
-        assert_eq!(answer.responses, vec!["code-1".to_string(), "pin-2".into()]);
-        // Round-trips through the header codec the server decodes.
-        let encoded = quish_proto::encode_challenge_answer(&answer);
-        assert_eq!(quish_proto::decode_challenge_answer(&encoded), Some(answer));
-    }
-
-    #[test]
-    fn challenge_answer_propagates_a_read_error() {
-        let challenge = quish_proto::Challenge {
-            token: "t".into(),
-            prompts: vec![quish_proto::Prompt {
-                message: "x".into(),
-                echo: false,
-            }],
-        };
-        let err = build_challenge_answer(&challenge, |_p| bail!("no tty")).is_err();
-        assert!(err, "a failing prompt read must abort answer assembly");
-    }
-
-    #[test]
     fn otpauth_uri_formats_exactly() {
         // The URI must carry the server's fixed TOTP parameters verbatim
         // (SHA1/6/30) and label the entry `quish:<user>@<host>`.
@@ -1393,23 +918,6 @@ mod tests {
         let t = resolved_target("::1");
         assert_eq!(t.host, "::1");
         assert_eq!(t.port, 4433);
-    }
-
-    #[test]
-    fn socket_target_brackets_ipv6_only() {
-        assert_eq!(socket_target("::1", 4433), "[::1]:4433");
-        assert_eq!(socket_target("example.com", 22), "example.com:22");
-        assert_eq!(socket_target("10.0.0.1", 22), "10.0.0.1:22");
-    }
-
-    #[test]
-    fn connect_uri_authority_is_bracketed_for_ipv6() {
-        let uri: http::Uri = format!("https://{}{}", socket_target("::1", 4433), "/quish")
-            .parse()
-            .unwrap();
-        assert_eq!(uri.host(), Some("[::1]"));
-        assert_eq!(uri.port_u16(), Some(4433));
-        assert_eq!(uri.path(), "/quish");
     }
 
     #[test]

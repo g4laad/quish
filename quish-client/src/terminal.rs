@@ -14,7 +14,7 @@ use tokio::io::{stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::{ChannelFrameReader, ChannelWriter, RecvHalf, SendHalf};
+use crate::{ChannelFrameReader, RecvHalf, connection::Connection};
 
 /// Current terminal size, or `(80, 24)` if stdin isn't a tty.
 pub fn winsize() -> (u16, u16) {
@@ -57,17 +57,10 @@ impl Drop for RawMode {
 
 /// Send the opening frame, then pump the channel through `ExitStatus` and
 /// clean FIN. Only shell channels enable raw mode and SIGWINCH resize.
-pub async fn run_channel(
-    send: SendHalf,
-    recv: RecvHalf,
-    open: ChannelOpen,
-    caps: quish_proto::Capabilities,
-) -> Result<i32> {
+pub async fn run_channel(conn: &Connection, open: ChannelOpen) -> Result<i32> {
+    let (mut writer, recv, caps) = conn.open_channel(&open).await?;
     let interactive = matches!(open, ChannelOpen::Shell { .. });
     let _raw = interactive.then(RawMode::enable);
-
-    let mut writer = ChannelWriter::new(send);
-    writer.send(&open).await.context("sending ChannelOpen")?;
 
     // Dropping the set aborts the receive task on local errors or cancellation.
     let mut readers = tokio::task::JoinSet::new();

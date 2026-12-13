@@ -429,6 +429,10 @@ fn lifecycle_server() -> PrivsepServer {
     PrivsepServer::start()
 }
 
+fn forwarding_server() -> PrivsepServer {
+    PrivsepServer::start_with_args(&["--allow-remote-forward"])
+}
+
 impl PrivsepServer {
     async fn lifecycle_client(&self) -> lifecycle::Client {
         lifecycle::Client::connect(self.addr, &self.fingerprint, &test_user(), &test_password())

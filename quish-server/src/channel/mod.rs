@@ -1,0 +1,438 @@
+//! Channel sessions: shared dispatch, frame supervision and descriptor pumps.
+//!
+//! After the authed Extended CONNECT gets its 200, the client sends one
+//! [`ChannelOpen`] frame; this module reads it and runs the requested channel,
+//! tunnelling [`ChannelMessage`] frames over H3 DATA both directions until the
+//! process exits (final `ExitStatus` frame) or a side hangs up.
+//!
+//! Cancel-safety: H3 `recv_data` is not cancel-safe, so it is never `select!`ed
+//! directly. A dedicated task ([`read_frames`]) owns the recv half and
+//! feeds decoded frames into an mpsc the main loop selects over.
+
+mod exec;
+mod forward;
+mod shell;
+mod transfer;
+
+use crate::worker::MonitorClient;
+use anyhow::{Context, Result};
+use bytes::Bytes;
+pub(crate) use forward::ForwardManager;
+use quish_proto::{ChannelMessage, ChannelOpen, FrameDecoder};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use tokio::io::{Interest, unix::AsyncFd};
+use tokio::sync::{mpsc, oneshot};
+use tracing::warn;
+pub(crate) type FullStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type RecvHalf = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
+
+/// Max byte length of a client-supplied command/term forwarded to the monitor.
+/// Kept well below ipc::IPC_CAP so the wrapped Request (enum tag + conn_id +
+/// length varints) can never overflow the monitor's recv buffer — an overflow
+/// would truncate the SEQPACKET message and fail decode.
+const MAX_SPAWN_ARG_LEN: usize = 60 * 1024;
+
+/// Whether a client-supplied spawn arg (command/term) length is within cap.
+fn spawn_arg_ok(len: usize) -> bool {
+    len <= MAX_SPAWN_ARG_LEN
+}
+
+/// The dev server provides local resources. Workers only request descriptors;
+/// the monitor resolves the authenticated identity from the connection ID.
+enum Resources<'a> {
+    Local,
+    Monitor {
+        client: &'a Arc<MonitorClient>,
+        conn_id: u64,
+    },
+}
+
+pub(crate) async fn serve(
+    stream: FullStream,
+    backend: &crate::transport::Backend,
+    conn_id: u64,
+    forwards: &ForwardManager,
+    caps: quish_proto::Capabilities,
+) -> Result<()> {
+    use crate::transport::Backend;
+    let resources = match backend {
+        Backend::Dev { .. } => Resources::Local,
+        Backend::Privsep { client } => Resources::Monitor { client, conn_id },
+    };
+    let (send, recv) = stream.split();
+    let mut reader = FrameReader::new(recv);
+
+    let Some(body) = reader.next_frame().await? else {
+        // Client opened the channel then said nothing; nothing to do.
+        return Ok(());
+    };
+    let open = quish_proto::decode::<ChannelOpen>(&body).context("decoding ChannelOpen")?;
+    let arg = match &open {
+        ChannelOpen::Shell { term, .. } => term,
+        ChannelOpen::Exec { command } => command,
+        ChannelOpen::Forward { host, .. } => host,
+        ChannelOpen::RemoteForwardListen { bind, .. } => bind,
+        ChannelOpen::RemoteForwardData { .. } => "",
+        ChannelOpen::ReadFile { path }
+        | ChannelOpen::WriteFile { path, .. }
+        | ChannelOpen::MkDir { path, .. } => path,
+    };
+    if !spawn_arg_ok(arg.len()) {
+        warn!(%conn_id, len = arg.len(), "rejecting over-length channel argument");
+        return Ok(());
+    }
+    let mut send = send;
+    let code = match open {
+        ChannelOpen::Shell { term, cols, rows } => {
+            shell::run(resources, &mut send, reader, term, cols, rows).await?
+        }
+        ChannelOpen::Exec { command } => {
+            exec::run(resources, &mut send, reader, command, caps.exec_stdin_eof).await?
+        }
+        ChannelOpen::Forward { host, port } => {
+            return forwards.connect(send, reader, host, port).await;
+        }
+        ChannelOpen::RemoteForwardListen { bind, port } => {
+            return forwards.listen(send, reader, conn_id, bind, port).await;
+        }
+        ChannelOpen::RemoteForwardData { conn_ref } => {
+            return forwards.pair(send, reader, conn_id, conn_ref).await;
+        }
+        ChannelOpen::ReadFile { path } => {
+            transfer::download(resources, &mut send, reader, path).await?
+        }
+        ChannelOpen::WriteFile { .. } if !caps.upload_end => 1,
+        ChannelOpen::WriteFile { path, mode } => {
+            transfer::upload(resources, reader, path, mode).await?
+        }
+        ChannelOpen::MkDir { path, mode } => transfer::mkdir(resources, reader, path, mode).await?,
+    };
+    send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
+    send.finish().await.map_err(Into::into)
+}
+
+/// Dropping the last signal sender cancels the independent supervisor. Keeping
+/// it here (not in the input pump) makes a clean request FIN just stdin EOF.
+pub(crate) struct Session {
+    pub signals: mpsc::Sender<quish_proto::Signal>,
+    pub collect: Option<oneshot::Sender<()>>,
+    pub exit: tokio::task::JoinHandle<Result<i32>>,
+}
+
+impl Session {
+    fn local(pid: u32) -> Self {
+        let (signals, rx) = mpsc::channel(8);
+        let pid = nix::unistd::Pid::from_raw(pid as i32);
+        let exit = tokio::spawn(async move { Ok(crate::monitor::supervise_child(pid, rx).await?) });
+        Self {
+            signals,
+            collect: None,
+            exit,
+        }
+    }
+
+    async fn complete(
+        self,
+        input: impl Future<Output = Result<()>>,
+        drain: impl Future<Output = Result<()>>,
+    ) -> Result<i32> {
+        let collect = async {
+            let drained = async {
+                drain.await?;
+                if let Some(ready) = self.collect {
+                    ready
+                        .send(())
+                        .map_err(|_| anyhow::anyhow!("session supervisor stopped"))?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let ((), code) = tokio::try_join!(drained, async { self.exit.await? })?;
+            Ok(code)
+        };
+        tokio::pin!(collect);
+        tokio::select! {
+            biased;
+            result = input => { result?; collect.await }
+            result = &mut collect => result,
+        }
+    }
+}
+// Pipes and PTYs are epollable on Linux. Owning them in the pump future means
+// even a blocked write releases its descriptor immediately on cancellation.
+fn descriptor(fd: OwnedFd) -> Result<AsyncFd<File>> {
+    rustix::io::ioctl_fionbio(&fd, true)?;
+    Ok(AsyncFd::new(File::from(fd))?)
+}
+
+async fn write_bytes(fd: &AsyncFd<File>, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match fd
+            .async_io(Interest::WRITABLE, |mut f| f.write(bytes))
+            .await
+        {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn read_output(fd: Option<&AsyncFd<File>>, buf: &mut [u8]) -> std::io::Result<usize> {
+    let Some(fd) = fd else {
+        return std::future::pending().await;
+    };
+    loop {
+        match fd.async_io(Interest::READABLE, |mut f| f.read(buf)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+async fn drain_output(
+    send: &mut SendHalf,
+    stdout: AsyncFd<File>,
+    mut stderr: Option<AsyncFd<File>>,
+    pty: bool,
+) -> Result<()> {
+    let mut stdout = Some(stdout);
+    // Keep the buffers out of the nested session/select futures; moving
+    // those futures can exhaust a runtime worker's stack in debug builds.
+    let mut out = vec![0; 8192];
+    let mut err = if stderr.is_some() {
+        vec![0; 8192]
+    } else {
+        Vec::new()
+    };
+    while stdout.is_some() || stderr.is_some() {
+        tokio::select! {
+            n = read_output(stdout.as_ref(), &mut out) => match n {
+                Ok(0) => stdout = None,
+                Err(e) if pty && shell::pty_closed(&e) => stdout = None,
+                Err(e) => return Err(e.into()),
+                Ok(n) => send_msg(send, &ChannelMessage::Data(out[..n].to_vec())).await?,
+            },
+            n = read_output(stderr.as_ref(), &mut err) => match n? {
+                0 => stderr = None,
+                n => send_msg(send, &ChannelMessage::DataErr(err[..n].to_vec())).await?,
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Encode + send one frame (any serializable frame type — [`ChannelMessage`] on
+/// data channels, [`quish_proto::AcceptedSignal`] on a remote-forward control
+/// channel). Even H3_NO_ERROR is cancellation, not successful delivery.
+async fn send_msg<T: serde::Serialize>(send: &mut SendHalf, msg: &T) -> Result<()> {
+    send.send_data(Bytes::from(quish_proto::encode(msg)?))
+        .await
+        .context("sending frame")
+}
+
+/// Owns the recv half, spooling H3 DATA into complete frame bodies.
+struct FrameReader {
+    recv: RecvHalf,
+    decoder: FrameDecoder,
+}
+
+impl FrameReader {
+    fn new(recv: RecvHalf) -> Self {
+        Self {
+            recv,
+            decoder: FrameDecoder::default(),
+        }
+    }
+
+    /// Next complete frame body, or `None` at clean end of stream.
+    async fn next_frame(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            if let Some(body) = self.decoder.next_frame()? {
+                return Ok(Some(body));
+            }
+            match self.recv.recv_data().await.context("receiving frame")? {
+                Some(chunk) => self.decoder.feed(chunk),
+                None => {
+                    // H3 also ends DATA on receiving trailers, before QUIC FIN.
+                    self.recv
+                        .recv_trailers()
+                        .await
+                        .context("finishing channel input")?;
+                    self.decoder.finish()?;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Only the supervisor can send `None` (validated FIN). Losing the sender
+/// without it means cancellation, including for a blocking upload writer.
+struct Frames(mpsc::Receiver<Option<ChannelMessage>>);
+
+impl Frames {
+    async fn recv(&mut self) -> Result<Option<ChannelMessage>> {
+        self.0
+            .recv()
+            .await
+            .context("channel reader stopped before FIN")
+    }
+
+    async fn data(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.recv().await?.map(data_bytes).transpose()?)
+    }
+}
+
+fn data_bytes(msg: ChannelMessage) -> io::Result<Vec<u8>> {
+    match msg {
+        ChannelMessage::Data(bytes) => Ok(bytes),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected Data frame",
+        )),
+    }
+}
+
+async fn with_frames<T, O>(reader: FrameReader, run: impl FnOnce(Frames) -> T) -> Result<O>
+where
+    T: Future<Output = Result<O>>,
+{
+    supervise_frames(|tx| read_frames(reader, tx), run).await
+}
+
+/// A reader error cancels even a pump blocked sending output. Only a successful
+/// join can authorize an upload to finish. Dropping the scope aborts the task.
+async fn supervise_frames<R, T, O>(
+    start: impl FnOnce(mpsc::Sender<Option<ChannelMessage>>) -> R,
+    run: impl FnOnce(Frames) -> T,
+) -> Result<O>
+where
+    R: Future<Output = Result<()>> + Send + 'static,
+    T: Future<Output = Result<O>>,
+{
+    let (tx, rx) = mpsc::channel(64);
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(start(tx.clone()));
+    let reader = async {
+        let joined = tasks.join_next().await.context("missing channel reader")?;
+        joined??;
+        // A shell may have already exited without consuming all its input.
+        let _ = tx.send(None).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let operation = run(Frames(rx));
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        result = reader => {
+            result?;
+            operation.await
+        }
+        result = &mut operation => result,
+    }
+}
+
+async fn read_frames(
+    mut reader: FrameReader,
+    tx: mpsc::Sender<Option<ChannelMessage>>,
+) -> Result<()> {
+    while let Some(body) = reader.next_frame().await? {
+        let msg = quish_proto::decode::<ChannelMessage>(&body)?;
+        if tx.send(Some(msg)).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_loop(mut reader: impl Read, tx: mpsc::Sender<Vec<u8>>) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => tx
+                .blocking_send(buf[..n].to_vec())
+                .map_err(|_| io::ErrorKind::BrokenPipe)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn drain_chunks(send: &mut SendHalf, mut chunks: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+    while let Some(bytes) = chunks.recv().await {
+        send_msg(send, &ChannelMessage::Data(bytes)).await?;
+    }
+    Ok(())
+}
+
+/// Like `write_all`, retry interruption without swallowing other failures.
+pub(crate) fn flush_writer(writer: &mut impl Write) -> io::Result<()> {
+    loop {
+        match writer.flush() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    #[tokio::test]
+    async fn reader_panic_after_delivery_cannot_finish_upload() {
+        let (received, delivered) = oneshot::channel();
+        let result = supervise_frames(
+            |tx| async move {
+                tx.send(Some(ChannelMessage::Data(b"abc".to_vec()))).await?;
+                delivered.await?;
+                panic!("injected channel reader failure");
+            },
+            |mut frames| async move {
+                assert_eq!(frames.data().await?.unwrap(), b"abc");
+                received.send(()).unwrap();
+                assert!(frames.data().await?.is_none());
+                Ok(())
+            },
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .downcast::<tokio::task::JoinError>()
+                .unwrap()
+                .is_panic()
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_failure_interrupts_blocked_drain() {
+        let (signals, _signals_rx) = mpsc::channel(1);
+        let session = Session {
+            signals,
+            collect: None,
+            exit: tokio::spawn(async { anyhow::bail!("lost session") }),
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.complete(std::future::pending(), std::future::pending()),
+        )
+        .await
+        .expect("session stalled after supervisor failure")
+        .unwrap_err();
+        assert_eq!(err.to_string(), "lost session");
+    }
+
+    #[test]
+    fn spawn_arg_boundary() {
+        assert!(spawn_arg_ok(MAX_SPAWN_ARG_LEN));
+        assert!(!spawn_arg_ok(MAX_SPAWN_ARG_LEN + 1));
+        const { assert!(MAX_SPAWN_ARG_LEN < crate::ipc::IPC_CAP) };
+    }
+}

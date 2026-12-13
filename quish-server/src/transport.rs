@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,8 +18,9 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::time::{Instant, timeout};
 use tracing::{info, warn};
 
+use crate::channel::{self, ForwardManager, FullStream as ReqStream};
 use crate::ratelimit::RateLimiter;
-use crate::worker::{MonitorClient, serve_channel};
+use crate::worker::MonitorClient;
 
 /// Outcome of one authentication attempt as the transport presents it.
 pub(crate) enum AuthOutcome {
@@ -160,21 +161,6 @@ impl Backend {
         }
     }
 
-    async fn serve(
-        &self,
-        conn_id: u64,
-        stream: crate::session::FullStream,
-        allow_forward: bool,
-        caps: quish_proto::Capabilities,
-    ) -> Result<()> {
-        match self {
-            Backend::Dev { .. } => crate::session::serve(stream, allow_forward, caps).await,
-            Backend::Privsep { client } => {
-                serve_channel(client, conn_id, stream, allow_forward, caps).await
-            }
-        }
-    }
-
     async fn close(&self, conn_id: u64) {
         match self {
             Backend::Dev { challenges, .. } => challenges.clear(conn_id),
@@ -212,12 +198,13 @@ pub async fn run(
     path: String,
     backend: Arc<Backend>,
     max_auth_fails: u32,
-    allow_forward: bool,
+    forwards: ForwardManager,
 ) -> Result<()> {
     info!(addr = ?endpoint.local_addr().ok(), %path, "quishd listening");
 
     let limiter = Arc::new(RateLimiter::default());
-    static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+    let forwards = Arc::new(forwards);
+    let mut next_conn = 0u64;
     while let Some(incoming) = endpoint.accept().await {
         // Per-IP connection cap: reject before the handshake if over the limit.
         let Some(guard) = limiter.admit(incoming.remote_address().ip()) else {
@@ -227,7 +214,9 @@ pub async fn run(
         let path = path.clone();
         let backend = backend.clone();
         let limiter = limiter.clone();
-        let conn_id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+        next_conn += 1;
+        let conn_id = next_conn;
+        let forwards = forwards.clone();
         tokio::spawn(async move {
             let _guard = guard; // released when the connection ends
             if let Err(e) = handle_connection(
@@ -237,7 +226,7 @@ pub async fn run(
                 limiter,
                 conn_id,
                 max_auth_fails,
-                allow_forward,
+                forwards,
             )
             .await
             {
@@ -256,7 +245,7 @@ async fn handle_connection(
     limiter: Arc<RateLimiter>,
     conn_id: u64,
     max_auth_fails: u32,
-    allow_forward: bool,
+    forwards: Arc<ForwardManager>,
 ) -> Result<()> {
     let conn = incoming.await.context("QUIC handshake")?;
     let peer_addr = conn.remote_address();
@@ -304,6 +293,7 @@ async fn handle_connection(
                 let limiter = limiter.clone();
                 let conn_info = conn_info.clone();
                 let conn_fails = conn_fails.clone();
+                let forwards = forwards.clone();
                 while requests.try_join_next().is_some() {}
                 requests.spawn(async move {
                     if let Err(e) = handle_request(
@@ -315,7 +305,7 @@ async fn handle_connection(
                         conn_id,
                         conn_fails,
                         max_auth_fails,
-                        allow_forward,
+                        forwards,
                     )
                     .await
                     {
@@ -330,8 +320,6 @@ async fn handle_connection(
     }
 }
 
-type ReqStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
@@ -342,7 +330,7 @@ async fn handle_request(
     conn_id: u64,
     conn_fails: Arc<AtomicU32>,
     max_auth_fails: u32,
-    allow_forward: bool,
+    forwards: Arc<ForwardManager>,
 ) -> Result<()> {
     let (req, mut stream) = resolver
         .resolve_request()
@@ -433,7 +421,7 @@ async fn handle_request(
                 .send_response(response.body(())?)
                 .await
                 .context("send response")?;
-            backend.serve(conn_id, stream, allow_forward, caps).await
+            channel::serve(stream, &backend, conn_id, &forwards, caps).await
         }
     }
 }

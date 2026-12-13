@@ -345,7 +345,7 @@ fn run_transfer_helper(path: String) -> Result<()> {
 
     let mut stdout = std::io::stdout().lock();
     std::io::copy(&mut file, &mut stdout).context("copy file to stdout")?;
-    crate::session::flush_writer(&mut stdout).context("flush stdout")?;
+    crate::channel::flush_writer(&mut stdout).context("flush stdout")?;
     Ok(())
 }
 

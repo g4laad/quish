@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen};
 
+use crate::connection::{self, Connection};
+
 #[derive(clap::Args, Debug)]
 pub(crate) struct CpArgs {
     /// Source: a local path, or `[user@]host:path` (remote).
@@ -198,17 +200,10 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
             let final_path = resolve_local_dst(&local, dst_is_dir, &remote)?;
-            let (mut send_request, drive, authorization) =
-                crate::establish(&target, identity.as_deref()).await?;
-            let res = download_one(
-                &mut send_request,
-                &target,
-                &authorization,
-                &remote,
-                &final_path,
-            )
-            .await;
-            crate::finish_session(send_request, drive, res).await
+            connection::run(&target, identity.as_deref(), async |conn| {
+                download_one(conn, &remote, &final_path).await
+            })
+            .await
         }
         (
             CpSpec::Local(local),
@@ -222,40 +217,19 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
             let meta = std::fs::metadata(&local)
                 .with_context(|| format!("cannot access local source {local}"))?;
             let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
-            if meta.is_dir() {
-                let root_mode = meta.permissions().mode() & 0o777;
-                let src_name = local_basename(&local);
-                let remote_root = resolve_remote_dst(&remote, &src_name);
-                // Collect the whole walk before any network op.
-                let walk = collect_walk(std::path::Path::new(&local))?;
-                let (mut send_request, drive, authorization) =
-                    crate::establish(&target, identity.as_deref()).await?;
-                let res = upload_tree(
-                    &mut send_request,
-                    &target,
-                    &authorization,
-                    std::path::Path::new(&local),
-                    &remote_root,
-                    root_mode,
-                    &walk,
-                )
-                .await;
-                crate::finish_session(send_request, drive, res).await
-            } else {
-                let src_name = local_basename(&local);
-                let remote_final = resolve_remote_dst(&remote, &src_name);
-                let (mut send_request, drive, authorization) =
-                    crate::establish(&target, identity.as_deref()).await?;
-                let res = upload_one(
-                    &mut send_request,
-                    &target,
-                    &authorization,
-                    std::path::Path::new(&local),
-                    &remote_final,
-                )
-                .await;
-                crate::finish_session(send_request, drive, res).await
-            }
+            let remote = resolve_remote_dst(&remote, &local_basename(&local));
+            let local = std::path::Path::new(&local);
+            // Collect the whole walk before any network op.
+            let walk = meta.is_dir().then(|| collect_walk(local)).transpose()?;
+            connection::run(&target, identity.as_deref(), async |conn| {
+                if let Some(walk) = walk {
+                    let root_mode = meta.permissions().mode() & 0o777;
+                    upload_tree(conn, local, &remote, root_mode, &walk).await
+                } else {
+                    upload_one(conn, local, &remote).await
+                }
+            })
+            .await
         }
     }
 }
@@ -331,18 +305,14 @@ fn collect_dir(dir: &std::path::Path, rel: String, walk: &mut Walk) -> Result<()
 
 /// Download `remote` to `final_path` without exposing partial contents.
 async fn download_one(
-    send_request: &mut crate::SendRequest,
-    target: &crate::Target,
-    authorization: &str,
+    conn: &Connection,
     remote: &str,
     final_path: &std::path::Path,
 ) -> Result<i32> {
     let open = ChannelOpen::ReadFile {
         path: remote.to_string(),
     };
-    let (send, recv, _) = crate::open_channel(send_request, target, authorization, &open).await?;
-    let mut writer = crate::ChannelWriter::new(send);
-    writer.send(&open).await.context("sending ReadFile open")?;
+    let (mut writer, recv, _) = conn.open_channel(&open).await?;
     writer.finish().await?;
 
     let mut reader = crate::ChannelFrameReader::new(recv);
@@ -377,13 +347,7 @@ async fn receive_download(
 
 /// Upload the regular file `local` to `remote`, sending its mode (`& 0o777`) in
 /// the `WriteFile` open and streaming its bytes as 32 KiB `Data` frames.
-async fn upload_one(
-    send_request: &mut crate::SendRequest,
-    target: &crate::Target,
-    authorization: &str,
-    local: &std::path::Path,
-    remote: &str,
-) -> Result<i32> {
+async fn upload_one(conn: &Connection, local: &std::path::Path, remote: &str) -> Result<i32> {
     let meta =
         std::fs::metadata(local).with_context(|| format!("cannot access {}", local.display()))?;
     if !meta.is_file() {
@@ -397,9 +361,7 @@ async fn upload_one(
         path: remote.to_string(),
         mode,
     };
-    let (send, recv, _) = crate::open_channel(send_request, target, authorization, &open).await?;
-    let mut writer = crate::ChannelWriter::new(send);
-    writer.send(&open).await.context("sending WriteFile open")?;
+    let (mut writer, recv, _) = conn.open_channel(&open).await?;
 
     let mut bytes = 0u64;
     let mut buf = vec![0u8; 32 * 1024];
@@ -428,20 +390,12 @@ async fn upload_one(
 
 /// Create the single remote directory `remote` (mode `& 0o777`); the client
 /// creates parents first, so this never needs `mkdir -p`.
-async fn mkdir_one(
-    send_request: &mut crate::SendRequest,
-    target: &crate::Target,
-    authorization: &str,
-    remote: &str,
-    mode: u32,
-) -> Result<i32> {
+async fn mkdir_one(conn: &Connection, remote: &str, mode: u32) -> Result<i32> {
     let open = ChannelOpen::MkDir {
         path: remote.to_string(),
         mode,
     };
-    let (send, recv, _) = crate::open_channel(send_request, target, authorization, &open).await?;
-    let mut writer = crate::ChannelWriter::new(send);
-    writer.send(&open).await.context("sending MkDir open")?;
+    let (mut writer, recv, _) = conn.open_channel(&open).await?;
     writer.finish().await.context("finishing mkdir send")?;
 
     let mut reader = crate::ChannelFrameReader::new(recv);
@@ -454,15 +408,13 @@ async fn mkdir_one(
 /// then each regular file (printing its relative path to stderr). The first
 /// nonzero status aborts and becomes the returned exit code.
 async fn upload_tree(
-    send_request: &mut crate::SendRequest,
-    target: &crate::Target,
-    authorization: &str,
+    conn: &Connection,
     local_root: &std::path::Path,
     remote_root: &str,
     root_mode: u32,
     walk: &Walk,
 ) -> Result<i32> {
-    let code = mkdir_one(send_request, target, authorization, remote_root, root_mode).await?;
+    let code = mkdir_one(conn, remote_root, root_mode).await?;
     if code != 0 {
         eprintln!("quish: mkdir of {remote_root} failed (status {code})");
         return Ok(code);
@@ -470,7 +422,7 @@ async fn upload_tree(
     for d in &walk.dirs {
         let remote = format!("{remote_root}/{}", d.rel);
         eprintln!("{}/", d.rel);
-        let code = mkdir_one(send_request, target, authorization, &remote, d.mode).await?;
+        let code = mkdir_one(conn, &remote, d.mode).await?;
         if code != 0 {
             eprintln!("quish: mkdir of {remote} failed (status {code})");
             return Ok(code);
@@ -480,7 +432,7 @@ async fn upload_tree(
         let local = local_root.join(&f.rel);
         let remote = format!("{remote_root}/{}", f.rel);
         eprintln!("{}", f.rel);
-        let code = upload_one(send_request, target, authorization, &local, &remote).await?;
+        let code = upload_one(conn, &local, &remote).await?;
         if code != 0 {
             eprintln!("quish: upload of {remote} failed (status {code})");
             return Ok(code);

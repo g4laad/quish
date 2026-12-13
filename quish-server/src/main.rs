@@ -2,7 +2,7 @@
 //!
 //! Runs in one of four process modes:
 //!   * **monitor** (default): root parent; owns the host key + auth registry,
-//!     re-execs and serves the worker (see `monitor.rs`).
+//!     re-execs and serves the worker (see `monitor`).
 //!   * **worker** (`--internal-worker`): unprivileged chrooted child running all
 //!     QUIC/H3/TLS (see `worker.rs`).
 //!   * **session helper** (`--internal-run-session`): setuids to the target user
@@ -10,13 +10,13 @@
 //!   * **dev** (`--dev-insecure-user`): single process, in-process auth, no
 //!     privilege drop — for root-free local e2e.
 
+mod channel;
 mod config;
 mod ipc;
 mod monitor;
 mod privdrop;
 mod publication;
 mod ratelimit;
-mod session;
 mod signproxy;
 mod transport;
 mod upload;
@@ -257,14 +257,14 @@ fn run_dev(
         registry,
         challenges: transport::ChallengeStore::default(),
     });
-    session::set_allow_remote_forward(allow_remote_forward);
+    let forwards = channel::ForwardManager::new(allow_forward, allow_remote_forward);
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async move {
             let endpoint = transport::dev_endpoint(listen)?;
-            transport::run(endpoint, path, backend, max_auth_fails, allow_forward).await
+            transport::run(endpoint, path, backend, max_auth_fails, forwards).await
         })
 }
 

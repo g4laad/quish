@@ -50,7 +50,7 @@ pub(crate) fn replace(
         sys::fchmod(&file, Mode::empty())?;
     }
     write(&mut file)?;
-    crate::session::flush_writer(&mut file)?;
+    crate::channel::flush_writer(&mut file)?;
 
     if let Some(old) = old {
         preserve_access(&file, &staged, &dest, &old)?;

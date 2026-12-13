@@ -12,32 +12,17 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use quish_auth::ConnInfo;
-use quish_proto::ChannelOpen;
 use rustls::SignatureScheme;
 use rustls::pki_types::CertificateDer;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_seqpacket::UnixSeqpacket;
-use tracing::{info, warn};
+use tracing::info;
 
+use crate::channel::{ForwardManager, Session};
 use crate::ipc::{self, Request, Response};
-use crate::session::{
-    FrameReader, FullStream, Session, SessionIo, allow_remote_forward, serve_forward,
-    serve_remote_forward_data, serve_remote_forward_listen, set_allow_remote_forward,
-};
 use crate::signproxy::ProxySigningKey;
-
-/// Max byte length of a client-supplied command/term forwarded to the monitor.
-/// Kept well below ipc::IPC_CAP so the wrapped Request (enum tag + conn_id +
-/// length varints) can never overflow the monitor's recv buffer — an overflow
-/// would truncate the SEQPACKET message and fail decode.
-const MAX_SPAWN_ARG_LEN: usize = 60 * 1024;
-
-/// Whether a client-supplied spawn arg (command/term) length is within cap.
-fn spawn_arg_ok(len: usize) -> bool {
-    len <= MAX_SPAWN_ARG_LEN
-}
 
 /// `--internal-worker` entry. Connects to the monitor, drops privileges, then
 /// serves QUIC/H3.
@@ -52,8 +37,10 @@ pub fn run() -> Result<()> {
     let max_auth_fails = ipc::env(ipc::ENV_MAX_AUTH_FAILS)?
         .parse::<u32>()
         .context("max_auth_fails")?;
-    let allow_forward = ipc::env_bool(ipc::ENV_ALLOW_FORWARD);
-    set_allow_remote_forward(ipc::env_bool(ipc::ENV_ALLOW_REMOTE_FORWARD));
+    let forwards = ForwardManager::new(
+        ipc::env_bool(ipc::ENV_ALLOW_FORWARD),
+        ipc::env_bool(ipc::ENV_ALLOW_REMOTE_FORWARD),
+    );
     let cert_der = CertificateDer::from(
         BASE64_STANDARD
             .decode(ipc::env(ipc::ENV_CERT)?)
@@ -111,7 +98,7 @@ pub fn run() -> Result<()> {
 
         let client = Arc::new(MonitorClient::new(ctrl));
         let backend = Arc::new(crate::transport::Backend::Privsep { client });
-        crate::transport::run(endpoint, path, backend, max_auth_fails, allow_forward).await
+        crate::transport::run(endpoint, path, backend, max_auth_fails, forwards).await
     })
 }
 
@@ -180,7 +167,7 @@ impl MonitorClient {
         }
     }
 
-    async fn spawn<const N: usize>(
+    pub(crate) async fn spawn<const N: usize>(
         self: &Arc<Self>,
         request: Request,
     ) -> Result<(Session, [OwnedFd; N])> {
@@ -249,129 +236,6 @@ impl MonitorClient {
 
     pub async fn close(&self, conn_id: u64) {
         let _ = self.call(&Request::Close { conn_id }).await;
-    }
-}
-
-/// Serve one channel: read `ChannelOpen`, ask the monitor to spawn, pump fds.
-pub async fn serve_channel(
-    client: &Arc<MonitorClient>,
-    conn_id: u64,
-    stream: FullStream,
-    allow_forward: bool,
-    caps: quish_proto::Capabilities,
-) -> Result<()> {
-    let (send, recv) = stream.split();
-    let mut reader = FrameReader::new(recv);
-    let Some(body) = reader.next_frame().await? else {
-        return Ok(());
-    };
-    match quish_proto::decode::<ChannelOpen>(&body).context("decoding ChannelOpen")? {
-        ChannelOpen::Shell { term, cols, rows } => {
-            if !spawn_arg_ok(term.len()) {
-                warn!(%conn_id, len = term.len(), "rejecting over-length term");
-                return Ok(());
-            }
-            info!(%conn_id, %cols, %rows, "shell channel");
-            let (session, [master]) = client.spawn(Request::SpawnShell { conn_id, term }).await?;
-            session
-                .run(send, reader, SessionIo::Shell { master, cols, rows })
-                .await
-        }
-        ChannelOpen::Exec { command } => {
-            if !spawn_arg_ok(command.len()) {
-                warn!(%conn_id, len = command.len(), "rejecting over-length command");
-                return Ok(());
-            }
-            // do not log the command body — it may contain secrets
-            info!(%conn_id, "exec channel");
-            let (session, io) = client
-                .spawn(Request::SpawnExec { conn_id, command })
-                .await?;
-            session
-                .run(
-                    send,
-                    reader,
-                    SessionIo::Exec {
-                        pipes: io,
-                        stdin_eof: caps.exec_stdin_eof,
-                    },
-                )
-                .await
-        }
-        ChannelOpen::Forward { host, port } => {
-            if !spawn_arg_ok(host.len()) {
-                warn!(%conn_id, len = host.len(), "rejecting over-length forward host");
-                return Ok(());
-            }
-            info!(%conn_id, %port, "forward channel");
-            // Loopback-only egress policy + Data pump live in the shared helper;
-            // no monitor RPC (the worker opens the socket unprivileged).
-            serve_forward(send, reader, host, port, allow_forward).await
-        }
-        ChannelOpen::RemoteForwardListen { bind, port } => {
-            if !spawn_arg_ok(bind.len()) {
-                warn!(%conn_id, len = bind.len(), "rejecting over-length remote-forward bind");
-                return Ok(());
-            }
-            info!(%conn_id, %port, "remote-forward listen channel");
-            // No monitor RPC: the worker binds the loopback listener unprivileged
-            // (the gate + bind policy live in the shared helper).
-            serve_remote_forward_listen(send, reader, conn_id, bind, port, allow_remote_forward())
-                .await
-        }
-        ChannelOpen::RemoteForwardData { conn_ref } => {
-            info!(%conn_id, %conn_ref, "remote-forward data channel");
-            serve_remote_forward_data(send, reader, conn_id, conn_ref).await
-        }
-        ChannelOpen::ReadFile { path } => {
-            if !spawn_arg_ok(path.len()) {
-                warn!(%conn_id, len = path.len(), "rejecting over-length path");
-                return Ok(());
-            }
-            // do not log the path body — it may reveal the user's file layout.
-            // The worker never resolves or opens the path: it forwards it to the
-            // monitor, which hands it to the setuid'd helper that opens it as the
-            // user. Only the length is bounded here (as term/command are).
-            info!(%conn_id, "readfile channel");
-            let (session, [out]) = client
-                .spawn(Request::SpawnTransfer { conn_id, path })
-                .await?;
-            session.run(send, reader, SessionIo::Read(out)).await
-        }
-        ChannelOpen::WriteFile { path, mode } => {
-            if !caps.upload_end {
-                return crate::session::finish_session(send, 1).await;
-            }
-            if !spawn_arg_ok(path.len()) {
-                warn!(%conn_id, len = path.len(), "rejecting over-length upload path");
-                return Ok(());
-            }
-            info!(%conn_id, "writefile channel");
-            let (session, [input]) = client
-                .spawn(Request::SpawnTransferWrite {
-                    conn_id,
-                    path,
-                    mode,
-                })
-                .await?;
-            session.run(send, reader, SessionIo::Write(input)).await
-        }
-        ChannelOpen::MkDir { path, mode } => {
-            if !spawn_arg_ok(path.len()) {
-                warn!(%conn_id, len = path.len(), "rejecting over-length mkdir path");
-                return Ok(());
-            }
-            // As with Read/WriteFile: never log or resolve the path here.
-            info!(%conn_id, "mkdir channel");
-            let (session, []) = client
-                .spawn(Request::SpawnMkdir {
-                    conn_id,
-                    path,
-                    mode,
-                })
-                .await?;
-            session.run(send, reader, SessionIo::Mkdir).await
-        }
     }
 }
 
@@ -454,12 +318,5 @@ mod tests {
         .await
         .expect("cancelled session did not terminate");
         drop(signals);
-    }
-
-    #[test]
-    fn spawn_arg_boundary() {
-        assert!(spawn_arg_ok(MAX_SPAWN_ARG_LEN));
-        assert!(!spawn_arg_ok(MAX_SPAWN_ARG_LEN + 1));
-        const { assert!(MAX_SPAWN_ARG_LEN < super::ipc::IPC_CAP) };
     }
 }

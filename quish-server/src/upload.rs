@@ -60,7 +60,7 @@ pub(crate) fn receive(mut pipe: impl Read, mut file: impl Write) -> io::Result<(
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            return crate::session::flush_writer(&mut file);
+            return crate::channel::flush_writer(&mut file);
         }
         let chunk = buf.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
         pipe.read_exact(chunk)?;
