@@ -577,6 +577,16 @@ fn local_forward_roundtrips_privsep() {
     let _ = client.wait();
 }
 
+#[tokio::test]
+#[ignore]
+async fn local_forward_drains_after_either_tcp_half_closes_privsep() {
+    let server = PrivsepServer::start_with_args(&["--allow-forward"]);
+    lifecycle::drain_half_closes(|spec| {
+        spawn_forward_client(&server, &test_user(), &test_password(), spec)
+    })
+    .await;
+}
+
 /// Default (no `--allow-forward`): the real worker must refuse the forward
 /// channel — the local connection opens but is closed without reaching the echo
 /// service, so we read EOF (0 bytes).

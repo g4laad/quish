@@ -4,20 +4,30 @@
 //! panic, hang, or over-allocate on arbitrary input.
 
 use libfuzzer_sys::fuzz_target;
-use quish_proto::{ChannelMessage, ChannelOpen, LEN_PREFIX, decode, parse_len};
+use quish_proto::{AcceptedSignal, ChannelMessage, ChannelOpen, FrameDecoder, decode};
 
 fuzz_target!(|data: &[u8]| {
     // Bare body decode for both frame enums.
     let _ = decode::<ChannelMessage>(data);
     let _ = decode::<ChannelOpen>(data);
 
-    // Full framed path: parse the length prefix, then decode the bounded body.
-    if data.len() >= LEN_PREFIX {
-        let prefix: [u8; LEN_PREFIX] = data[..LEN_PREFIX].try_into().unwrap();
-        if let Ok(len) = parse_len(prefix) {
-            let body = &data[LEN_PREFIX..];
-            let take = len.min(body.len());
-            let _ = decode::<ChannelMessage>(&body[..take]);
+    let mut decoder = FrameDecoder::default();
+    let chunk_size = 1 + usize::from(data.first().copied().unwrap_or_default());
+    let mut consumed = 0;
+    for chunk in data.chunks(chunk_size) {
+        decoder.feed(chunk);
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(body)) => {
+                    consumed += quish_proto::LEN_PREFIX + body.len();
+                    let _ = decode::<ChannelMessage>(&body);
+                    let _ = decode::<ChannelOpen>(&body);
+                    let _ = decode::<AcceptedSignal>(&body);
+                }
+                Ok(None) => break,
+                Err(_) => return,
+            }
         }
     }
+    assert_eq!(decoder.finish().is_ok(), consumed == data.len());
 });

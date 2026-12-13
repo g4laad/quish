@@ -193,6 +193,39 @@ pub(super) async fn bounded(test: impl Future<Output = ()>) {
         .expect("session lifecycle stalled");
 }
 
+pub(super) async fn drain_half_closes(spawn: impl FnOnce(&str) -> std::process::Child) {
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let lport = super::free_local_port();
+    let mut client = spawn(&format!("{lport}:127.0.0.1:{port}"));
+    bounded(async {
+        for service_first in [true, false] {
+            let local = super::connect_retry(lport, Duration::from_secs(5));
+            local.set_nonblocking(true).unwrap();
+            let local = TcpStream::from_std(local).unwrap();
+            let (remote, _) = service.accept().await.unwrap();
+            let (mut first, mut second) = if service_first {
+                (remote, local)
+            } else {
+                (local, remote)
+            };
+            first.write_all(b"request").await.unwrap();
+            first.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            second.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"request");
+            second.write_all(b"reply after EOF").await.unwrap();
+            second.shutdown().await.unwrap();
+            buf.clear();
+            first.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"reply after EOF");
+        }
+    })
+    .await;
+    let _ = client.kill();
+    let _ = client.wait();
+}
+
 pub(super) async fn reaped(pid: u32) {
     let path = format!("/proc/{pid}");
     while std::fs::exists(&path).unwrap() {
@@ -236,6 +269,68 @@ async fn signal_reaches_command_after_output_eof() {
         let signal = encode(&ChannelMessage::Signal(Signal::Int)).unwrap();
         channel.send_data(signal.into()).await.unwrap();
         expect_exit(channel, b"", 42).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn interrupted_upload_never_acknowledges_success() {
+    use std::os::unix::fs::PermissionsExt;
+
+    bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        let dir = super::fresh_temp_dir("quish-interrupted");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let path = dir.join("destination");
+        for (index, reset) in [
+            None,
+            Some(h3::error::Code::H3_REQUEST_CANCELLED),
+            Some(h3::error::Code::H3_NO_ERROR),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = std::fs::File::create_new(&path).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(0o666))
+                .unwrap();
+            let mut stream = client
+                .open(ChannelOpen::WriteFile {
+                    path: path.to_str().unwrap().into(),
+                    mode: 0o600,
+                })
+                .await;
+            let prefix = vec![index as u8; 8192];
+            let data = encode(&ChannelMessage::Data(prefix.clone())).unwrap();
+            stream.send_data(data.into()).await.unwrap();
+            // Synchronize with the actual writer, not just QUIC buffering.
+            while std::fs::read(&path).unwrap() != prefix {
+                sleep(Duration::from_millis(10)).await;
+            }
+            if let Some(code) = reset {
+                stream.stop_stream(code);
+            } else {
+                stream
+                    .send_data(Bytes::from_static(&[0, 0, 0, 2, 0]))
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+            }
+            let mut response = quish_proto::FrameDecoder::default();
+            while let Ok(Some(chunk)) = stream.recv_data().await {
+                response.feed(chunk);
+                while let Some(body) = response.next_frame().unwrap() {
+                    assert_ne!(
+                        decode::<ChannelMessage>(&body).unwrap(),
+                        ChannelMessage::ExitStatus(0)
+                    );
+                }
+            }
+            client.sibling().await;
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     })
     .await;
 }

@@ -6,11 +6,10 @@
 //! remote directories as the authenticated user via `MkDir`). Each transfer op
 //! opens its own Extended CONNECT channel on the one authed connection.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
 use quish_proto::{ChannelMessage, ChannelOpen};
 
 #[derive(clap::Args, Debug)]
@@ -222,9 +221,7 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
                 &final_path,
             )
             .await;
-            drop(send_request);
-            let _ = drive.await;
-            res
+            crate::finish_session(send_request, drive, res).await
         }
         (
             CpSpec::Local(local),
@@ -256,9 +253,7 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
                     &walk,
                 )
                 .await;
-                drop(send_request);
-                let _ = drive.await;
-                res
+                crate::finish_session(send_request, drive, res).await
             } else {
                 let src_name = local_basename(&local);
                 let remote_final = resolve_remote_dst(&remote, &src_name);
@@ -272,9 +267,7 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
                     &remote_final,
                 )
                 .await;
-                drop(send_request);
-                let _ = drive.await;
-                res
+                crate::finish_session(send_request, drive, res).await
             }
         }
     }
@@ -350,9 +343,8 @@ fn collect_dir(dir: &std::path::Path, rel: String, walk: &mut Walk) -> Result<()
 }
 
 /// Download `remote` to `final_path`: write incoming `Data` frames to a temp
-/// file `.<name>.quish-part` beside the destination, then rename on
-/// `ExitStatus(0)`. A nonzero status, transport error, or a stream that ends
-/// with no status deletes the temp file and fails (never a silent success).
+/// file `.<name>.quish-part` beside the destination, then rename only after
+/// `ExitStatus(0)`, clean FIN and a successful local flush.
 async fn download_one(
     send_request: &mut crate::SendRequest,
     target: &crate::Target,
@@ -360,67 +352,38 @@ async fn download_one(
     remote: &str,
     final_path: &std::path::Path,
 ) -> Result<i32> {
-    let (mut send, recv) = crate::open_channel(send_request, target, authorization).await?;
-    send.send_data(Bytes::from(quish_proto::encode(&ChannelOpen::ReadFile {
-        path: remote.to_string(),
-    })?))
-    .await
-    .context("sending ReadFile open")?;
+    let (send, recv) = crate::open_channel(send_request, target, authorization).await?;
+    let mut writer = crate::ChannelWriter::new(send);
+    writer
+        .send(&ChannelOpen::ReadFile {
+            path: remote.to_string(),
+        })
+        .await
+        .context("sending ReadFile open")?;
+    writer.finish().await?;
 
     let temp_path = part_path(final_path);
     let mut file = std::fs::File::create(&temp_path)
         .with_context(|| format!("creating temp file {}", temp_path.display()))?;
-
     let mut reader = crate::ChannelFrameReader::new(recv);
-    let mut status: Option<i32> = None;
-    let mut transport_err: Option<anyhow::Error> = None;
-    loop {
-        match reader.next().await {
-            Ok(Some(ChannelMessage::Data(d))) => {
-                if let Err(e) = file.write_all(&d) {
-                    transport_err = Some(anyhow::Error::new(e).context("writing download data"));
-                    break;
-                }
-            }
-            Ok(Some(ChannelMessage::ExitStatus(c))) => {
-                status = Some(c);
-                break;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(e) => {
-                transport_err = Some(e);
-                break;
-            }
-        }
-    }
-    let _ = send.finish().await;
-
-    if let Some(e) = transport_err {
-        drop(file);
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(e);
-    }
-    match status {
-        Some(0) => {
-            file.flush().context("flushing download")?;
-            drop(file);
-            std::fs::rename(&temp_path, final_path)
-                .with_context(|| format!("renaming to {}", final_path.display()))?;
-            Ok(0)
-        }
-        Some(code) => {
-            drop(file);
-            let _ = std::fs::remove_file(&temp_path);
+    let result = receive_transfer(async || reader.next().await, Some(&mut file))
+        .await
+        .with_context(|| format!("download of {remote}"));
+    drop(file);
+    let result = match result {
+        Ok(0) => std::fs::rename(&temp_path, final_path)
+            .with_context(|| format!("renaming to {}", final_path.display()))
+            .map(|()| 0),
+        Ok(code) => {
             eprintln!("quish: download of {remote} failed (status {code})");
             Ok(code)
         }
-        None => {
-            drop(file);
-            let _ = std::fs::remove_file(&temp_path);
-            bail!("download of {remote} ended without a status");
-        }
+        Err(e) => Err(e),
+    };
+    if !matches!(result, Ok(0)) {
+        let _ = std::fs::remove_file(&temp_path);
     }
+    result
 }
 
 /// Upload the regular file `local` to `remote`, sending its mode (`& 0o777`) in
@@ -439,35 +402,33 @@ async fn upload_one(
     }
     let mode = meta.permissions().mode() & 0o777;
 
-    let (mut send, recv) = crate::open_channel(send_request, target, authorization).await?;
-    send.send_data(Bytes::from(quish_proto::encode(&ChannelOpen::WriteFile {
-        path: remote.to_string(),
-        mode,
-    })?))
-    .await
-    .context("sending WriteFile open")?;
-
     let mut file =
         std::fs::File::open(local).with_context(|| format!("opening {}", local.display()))?;
-    let mut buf = vec![0u8; 32 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading {}", local.display()))?;
-        if n == 0 {
-            break;
-        }
-        send.send_data(Bytes::from(quish_proto::encode(&ChannelMessage::Data(
-            buf[..n].to_vec(),
-        ))?))
+    let (send, recv) = crate::open_channel(send_request, target, authorization).await?;
+    let mut writer = crate::ChannelWriter::new(send);
+    writer
+        .send(&ChannelOpen::WriteFile {
+            path: remote.to_string(),
+            mode,
+        })
         .await
-        .context("sending upload data")?;
-    }
-    send.finish().await.context("finishing upload send")?;
+        .context("sending WriteFile open")?;
 
-    await_status(recv)
-        .await?
-        .with_context(|| format!("upload of {remote} ended without a status"))
+    let mut buf = vec![0u8; 32 * 1024];
+    while let Some(data) = crate::read_chunk(&mut file, &mut buf)
+        .with_context(|| format!("reading {}", local.display()))?
+    {
+        writer
+            .send(&ChannelMessage::Data(data))
+            .await
+            .context("sending upload data")?;
+    }
+    writer.finish().await.context("finishing upload send")?;
+
+    let mut reader = crate::ChannelFrameReader::new(recv);
+    receive_transfer(async || reader.next().await, None)
+        .await
+        .with_context(|| format!("upload of {remote}"))
 }
 
 /// Create the single remote directory `remote` (mode `& 0o777`); the client
@@ -479,18 +440,21 @@ async fn mkdir_one(
     remote: &str,
     mode: u32,
 ) -> Result<i32> {
-    let (mut send, recv) = crate::open_channel(send_request, target, authorization).await?;
-    send.send_data(Bytes::from(quish_proto::encode(&ChannelOpen::MkDir {
-        path: remote.to_string(),
-        mode,
-    })?))
-    .await
-    .context("sending MkDir open")?;
-    send.finish().await.context("finishing mkdir send")?;
+    let (send, recv) = crate::open_channel(send_request, target, authorization).await?;
+    let mut writer = crate::ChannelWriter::new(send);
+    writer
+        .send(&ChannelOpen::MkDir {
+            path: remote.to_string(),
+            mode,
+        })
+        .await
+        .context("sending MkDir open")?;
+    writer.finish().await.context("finishing mkdir send")?;
 
-    await_status(recv)
-        .await?
-        .with_context(|| format!("mkdir of {remote} ended without a status"))
+    let mut reader = crate::ChannelFrameReader::new(recv);
+    receive_transfer(async || reader.next().await, None)
+        .await
+        .with_context(|| format!("mkdir of {remote}"))
 }
 
 /// Upload a directory tree: mkdir the remote root, then each subdir top-down,
@@ -532,20 +496,138 @@ async fn upload_tree(
     Ok(0)
 }
 
-/// Read frames until the terminal `ExitStatus`; `None` if the stream ends first.
-async fn await_status(recv: crate::RecvHalf) -> Result<Option<i32>> {
-    let mut reader = crate::ChannelFrameReader::new(recv);
-    while let Some(msg) = reader.next().await? {
-        if let ChannelMessage::ExitStatus(c) = msg {
-            return Ok(Some(c));
+/// Only downloads carry data. Upload and mkdir replies are status-only.
+async fn receive_transfer(
+    mut next: impl AsyncFnMut() -> Result<Option<ChannelMessage>>,
+    mut file: Option<&mut dyn Write>,
+) -> Result<i32> {
+    loop {
+        match crate::validate_output(next().await, next()).await? {
+            ChannelMessage::Data(data) => file
+                .as_mut()
+                .context("unexpected data in transfer status")?
+                .write_all(&data)
+                .context("writing download data")?,
+            ChannelMessage::ExitStatus(code) => {
+                if code == 0
+                    && let Some(file) = file
+                {
+                    loop {
+                        match file.flush() {
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            result => break result.context("flushing download")?,
+                        }
+                    }
+                }
+                return Ok(code);
+            }
+            _ => bail!("unexpected transfer message"),
         }
     }
-    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_requires_status_after_data() {
+        let mut data = Some(ChannelMessage::Data(b"partial".to_vec()));
+        let mut out = Vec::new();
+        let err = receive_transfer(async || Ok(data.take()), Some(&mut out))
+            .await
+            .unwrap_err();
+        assert_eq!(out, b"partial");
+        assert!(err.to_string().contains("without an exit status"));
+    }
+
+    #[tokio::test]
+    async fn reset_after_success_status_fails_the_transfer() {
+        let mut replies = [
+            Ok(Some(ChannelMessage::ExitStatus(0))),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
+        ]
+        .into_iter();
+        let err = receive_transfer(async || replies.next().unwrap(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    async fn download_rejects_trailing_data_after_status() {
+        let mut replies = [
+            ChannelMessage::ExitStatus(0),
+            ChannelMessage::Data(b"extra".to_vec()),
+        ]
+        .into_iter();
+        let mut out = Vec::new();
+        assert!(
+            receive_transfer(async || Ok(replies.next()), Some(&mut out))
+                .await
+                .is_err()
+        );
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_propagates_a_partial_write_failure() {
+        let mut replies = [
+            ChannelMessage::Data(b"abcdef".to_vec()),
+            ChannelMessage::ExitStatus(0),
+        ]
+        .into_iter();
+        let mut out = [0; 3];
+        let err = receive_transfer(async || Ok(replies.next()), Some(&mut out.as_mut_slice()))
+            .await
+            .unwrap_err();
+        assert_eq!(&out, b"abc");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+    }
+
+    #[tokio::test]
+    async fn download_retries_interrupted_flush_and_reports_final_error() {
+        #[derive(Default)]
+        struct Sink {
+            data: Vec<u8>,
+            interrupted: bool,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.data.write(data)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let mut replies = [
+            ChannelMessage::Data(b"data".to_vec()),
+            ChannelMessage::ExitStatus(0),
+        ]
+        .into_iter();
+        let mut out = Sink::default();
+        let err = receive_transfer(async || Ok(replies.next()), Some(&mut out))
+            .await
+            .unwrap_err();
+        assert_eq!(out.data, b"data");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[test]
     fn parse_remote_no_user() {

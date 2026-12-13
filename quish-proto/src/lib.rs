@@ -6,7 +6,7 @@
 //! from the client, then [`ChannelMessage`]s each way.
 
 use base64::prelude::{BASE64_STANDARD, Engine};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Bumped on any incompatible wire change. Sent in the `quish-version` header.
@@ -165,12 +165,15 @@ pub struct AcceptedSignal {
     pub conn_ref: u64,
 }
 
-/// Codec errors. Framing (length prefix, cap) is the caller's job; these cover
-/// only the body encode/decode.
+/// Errors in the frame envelope or postcard body.
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
     #[error("frame body {len} exceeds cap {MAX_FRAME_LEN}")]
     TooLarge { len: usize },
+    #[error("end of stream with {buffered} bytes of an unfinished frame")]
+    Truncated { buffered: usize },
+    #[error("{remaining} trailing bytes after postcard message")]
+    TrailingBytes { remaining: usize },
     #[error("postcard: {0}")]
     Postcard(#[from] postcard::Error),
 }
@@ -189,9 +192,18 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {
 }
 
 /// Decode a frame body (the bytes *after* the length prefix) into a message.
-/// The caller enforces the cap while reading the prefix; this is the fuzz target.
+/// Each body must contain exactly one message.
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, CodecError> {
-    Ok(postcard::from_bytes(body)?)
+    if body.len() > MAX_FRAME_LEN {
+        return Err(CodecError::TooLarge { len: body.len() });
+    }
+    let (msg, rest) = postcard::take_from_bytes(body)?;
+    if !rest.is_empty() {
+        return Err(CodecError::TrailingBytes {
+            remaining: rest.len(),
+        });
+    }
+    Ok(msg)
 }
 
 /// Parse a 4-byte big-endian length prefix, rejecting anything over the cap.
@@ -223,6 +235,34 @@ pub fn take_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, CodecError> {
     let mut frame = buf.split_to(LEN_PREFIX + len); // O(1); `buf` keeps the tail
     frame.advance(LEN_PREFIX); // drop the length prefix, O(1)
     Ok(Some(frame.freeze())) // -> Bytes, no copy
+}
+
+/// Incremental decoder for a channel direction. Drain [`Self::next_frame`]
+/// until `None` after each chunk, then call [`Self::finish`] on clean FIN.
+#[derive(Default)]
+pub struct FrameDecoder {
+    buf: BytesMut,
+}
+
+impl FrameDecoder {
+    pub fn feed(&mut self, data: impl Buf) {
+        self.buf.put(data);
+    }
+
+    /// Return a raw body for [`decode`]; its type depends on the channel state.
+    pub fn next_frame(&mut self) -> Result<Option<Bytes>, CodecError> {
+        take_frame(&mut self.buf)
+    }
+
+    pub fn finish(&self) -> Result<(), CodecError> {
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(CodecError::Truncated {
+                buffered: self.buf.len(),
+            })
+        }
+    }
 }
 
 /// One prompt in a challenge round. `echo == false` marks a secret the client
@@ -422,12 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn garbage_body_errs_not_panics() {
-        // Fuzz-target invariant: decode never panics on arbitrary bytes.
-        let _: Result<ChannelMessage, _> = decode(&[0xff, 0xff, 0xff, 0xff]);
-    }
-
-    #[test]
     fn version_supported_accepts_current_rejects_others() {
         assert!(version_supported(Some(&PROTOCOL_VERSION.to_string())));
         // Literal "2" tracks PROTOCOL_VERSION == 2; update if the version is bumped.
@@ -437,6 +471,66 @@ mod tests {
         assert!(!version_supported(Some("3")));
         assert!(!version_supported(Some("abc")));
         assert!(!version_supported(Some("")));
+    }
+
+    #[test]
+    fn every_split_preserves_frames_and_detects_premature_fin() {
+        let msg = ChannelMessage::Data(vec![1, 2, 3]);
+        let frame = encode(&msg).unwrap();
+        let signal = AcceptedSignal { conn_ref: 42 };
+        let next = encode(&signal).unwrap();
+        for split in 0..frame.len() {
+            let mut decoder = FrameDecoder::default();
+            decoder.feed(&frame[..split]);
+            assert!(decoder.next_frame().unwrap().is_none());
+            if split == 0 {
+                decoder.finish().unwrap();
+            } else {
+                assert!(
+                    matches!(decoder.finish(), Err(CodecError::Truncated { buffered }) if buffered == split)
+                );
+            }
+
+            decoder.feed((&frame[split..]).chain(&next[..]));
+            let first = decoder.next_frame().unwrap().unwrap();
+            let second = decoder.next_frame().unwrap().unwrap();
+            assert_eq!(decode::<ChannelMessage>(&first).unwrap(), msg);
+            assert_eq!(decode::<AcceptedSignal>(&second).unwrap(), signal);
+            assert!(decoder.next_frame().unwrap().is_none());
+            decoder.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn decoder_accepts_exact_cap_and_rejects_larger_prefix_immediately() {
+        let mut decoder = FrameDecoder::default();
+        // One variant byte and a three-byte postcard length at this size.
+        let msg = ChannelMessage::Data(vec![0; MAX_FRAME_LEN - 4]);
+        let frame = encode(&msg).unwrap();
+        assert_eq!(frame.len(), LEN_PREFIX + MAX_FRAME_LEN);
+        decoder.feed(&frame[..]);
+        let body = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(decode::<ChannelMessage>(&body).unwrap(), msg);
+        decoder.finish().unwrap();
+        decoder.feed(&((MAX_FRAME_LEN + 1) as u32).to_be_bytes()[..]);
+        assert!(matches!(
+            decoder.next_frame(),
+            Err(CodecError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn malformed_or_extra_postcard_data_is_not_a_message() {
+        assert!(matches!(
+            decode::<ChannelMessage>(&[0xff]),
+            Err(CodecError::Postcard(_))
+        ));
+        let mut frame = encode(&ChannelMessage::ExitStatus(0)).unwrap();
+        frame.push(0);
+        assert!(matches!(
+            decode::<ChannelMessage>(&frame[LEN_PREFIX..]),
+            Err(CodecError::TrailingBytes { remaining: 1 })
+        ));
     }
 
     #[test]

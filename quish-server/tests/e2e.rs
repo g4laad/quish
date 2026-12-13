@@ -605,6 +605,17 @@ fn local_forward_roundtrips_when_enabled() {
     let _ = client.wait();
 }
 
+#[tokio::test]
+#[ignore]
+async fn local_forward_drains_after_either_tcp_half_closes() {
+    let server = DevServer::start_with_args("testuser", &["--allow-forward"]);
+    let target = format!("testuser@{}", server.addr);
+    lifecycle::drain_half_closes(|spec| {
+        run_client_child(&server, &["-L", spec, &target], Some("anything"))
+    })
+    .await;
+}
+
 /// With forwarding disabled (the default — no `--allow-forward`), the server
 /// must refuse the forward channel: the local connection opens but is closed
 /// without ever reaching the echo service, so no bytes come back.

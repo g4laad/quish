@@ -5,12 +5,14 @@
 //! *authenticated* user and execs their shell.
 
 use std::ffi::CString;
-use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, bail};
 use nix::unistd::{Gid, Uid, User, chdir, chroot, execve, initgroups, setgid, setgroups, setuid};
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
+};
 
 use crate::ipc;
 
@@ -171,8 +173,19 @@ pub fn install_seccomp(enforce: bool) -> Result<()> {
         SeccompAction::Log
     };
     // Empty rule chain per syscall = allow it unconditionally (match_action).
-    let rules: std::collections::BTreeMap<i64, Vec<SeccompRule>> =
+    let mut rules: std::collections::BTreeMap<i64, Vec<SeccompRule>> =
         WORKER_SYSCALLS.iter().map(|&nr| (nr, Vec::new())).collect();
+    // TCP forwarding propagates request FIN without closing the read half.
+    let write_only = SeccompCondition::new(
+        1,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Eq,
+        libc::SHUT_WR as u64,
+    )?;
+    rules.insert(
+        libc::SYS_shutdown,
+        vec![SeccompRule::new(vec![write_only])?],
+    );
     let arch = std::env::consts::ARCH
         .try_into()
         .map_err(|_| anyhow::anyhow!("no seccomp arch mapping for {}", std::env::consts::ARCH))?;
@@ -332,7 +345,7 @@ fn run_transfer_helper(path: String) -> Result<()> {
 
     let mut stdout = std::io::stdout().lock();
     std::io::copy(&mut file, &mut stdout).context("copy file to stdout")?;
-    stdout.flush().context("flush stdout")?;
+    crate::session::flush_writer(&mut stdout).context("flush stdout")?;
     Ok(())
 }
 
@@ -375,7 +388,7 @@ fn run_transfer_write_helper(path: String) -> Result<()> {
 
     let mut stdin = std::io::stdin().lock();
     std::io::copy(&mut stdin, &mut file).context("copy stdin to file")?;
-    file.flush().context("flush file")?;
+    crate::session::flush_writer(&mut file).context("flush file")?;
     Ok(())
 }
 

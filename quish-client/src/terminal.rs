@@ -7,16 +7,14 @@
 
 use std::io::Read;
 
-use anyhow::{Context, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
-use tokio::io::{AsyncWriteExt, stderr, stdout};
+use tokio::io::{stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-type SendHalf = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+use crate::{ChannelFrameReader, ChannelWriter, RecvHalf, SendHalf};
 
 /// Current terminal size, or `(80, 24)` if stdin isn't a tty.
 pub fn winsize() -> (u16, u16) {
@@ -57,8 +55,8 @@ impl Drop for RawMode {
     }
 }
 
-/// Send the opening frame, then pump the channel until the server sends an
-/// `ExitStatus`. Returns the remote process exit code. `interactive` enables raw
+/// Send the opening frame, then pump the channel through `ExitStatus` and
+/// clean FIN. Returns the remote process exit code. `interactive` enables raw
 /// mode + SIGWINCH resize.
 pub async fn run_channel(
     send: SendHalf,
@@ -68,11 +66,14 @@ pub async fn run_channel(
 ) -> Result<i32> {
     let _raw = interactive.then(RawMode::enable);
 
-    let mut send = Some(send);
-    send_frame_open(&mut send, &open).await?;
+    let mut writer = ChannelWriter::new(send);
+    writer.send(&open).await.context("sending ChannelOpen")?;
 
-    let mut frames = spawn_frame_reader(recv);
-    let mut stdin_rx = spawn_stdin();
+    // Dropping the set aborts the receive task on local errors or cancellation.
+    let mut readers = tokio::task::JoinSet::new();
+    let (tx, mut frames) = mpsc::channel(64);
+    readers.spawn(read_output(recv, tx));
+    let mut stdin_rx = spawn_stdin(std::io::stdin());
     let mut winch = if interactive {
         Some(signal(SignalKind::window_change()).context("SIGWINCH handler")?)
     } else {
@@ -86,59 +87,33 @@ pub async fn run_channel(
         .transpose()?;
     let mut out = stdout();
     let mut err = stderr();
-    let mut stdin_done = false;
-    let exit;
-
     loop {
         tokio::select! {
-            // remote → local
-            msg = frames.recv() => match msg {
-                Some(ChannelMessage::Data(d)) => { out.write_all(&d).await?; out.flush().await?; }
-                Some(ChannelMessage::DataErr(d)) => { err.write_all(&d).await?; err.flush().await?; }
-                Some(ChannelMessage::ExitStatus(code)) => { exit = code; break; }
-                Some(ChannelMessage::Resize { .. }) => {} // server never sends these
-                Some(ChannelMessage::Signal(_)) => {} // client never receives signals
-                None => { exit = -1; break; } // stream closed without an exit status
+            msg = recv_output(&mut frames) => match msg? {
+                ChannelMessage::Data(d) => crate::write_chunk(&mut out, &d).await.context("writing stdout")?,
+                ChannelMessage::DataErr(d) => crate::write_chunk(&mut err, &d).await.context("writing stderr")?,
+                // Status + response FIN ends the session. Cancel any open stdin
+                // rather than requiring the exited peer to accept another FIN.
+                ChannelMessage::ExitStatus(code) => return Ok(code),
+                _ => bail!("unexpected terminal message"),
             },
-            // local stdin → remote
-            chunk = stdin_rx.recv(), if !stdin_done => match chunk {
-                Some(bytes) => send_frame(&mut send, &ChannelMessage::Data(bytes)).await?,
-                None => {
-                    stdin_done = true;
-                    // Half-close our send side: FIN signals stdin EOF to the remote
-                    // process while the recv half keeps delivering its output.
-                    if let Some(mut s) = send.take() {
-                        let _ = s.finish().await;
-                    }
-                }
+            chunk = stdin_rx.recv(), if !writer.finished => match chunk
+                .context("stdin reader stopped before EOF")?.context("reading stdin")? {
+                Some(bytes) => writer.send(&ChannelMessage::Data(bytes)).await?,
+                // FIN closes remote stdin; continue draining remote output.
+                None => writer.finish().await?,
             },
-            // terminal resize (interactive only)
-            _ = recv_winch(&mut winch) => {
+            _ = recv_sig(&mut winch), if !writer.finished => {
                 let (cols, rows) = winsize();
-                send_frame(&mut send, &ChannelMessage::Resize { cols, rows }).await?;
+                writer.send(&ChannelMessage::Resize { cols, rows }).await?;
             },
-            // forward interrupts on exec (non-interactive) channels
-            _ = recv_sig(&mut sigint) => {
-                send_frame(&mut send, &ChannelMessage::Signal(quish_proto::Signal::Int)).await?;
+            _ = recv_sig(&mut sigint), if !writer.finished => {
+                writer.send(&ChannelMessage::Signal(quish_proto::Signal::Int)).await?;
             }
-            _ = recv_sig(&mut sigquit) => {
-                send_frame(&mut send, &ChannelMessage::Signal(quish_proto::Signal::Quit)).await?;
+            _ = recv_sig(&mut sigquit), if !writer.finished => {
+                writer.send(&ChannelMessage::Signal(quish_proto::Signal::Quit)).await?;
             }
         }
-    }
-
-    if let Some(mut s) = send.take() {
-        let _ = s.finish().await;
-    }
-    Ok(exit)
-}
-
-async fn recv_winch(winch: &mut Option<tokio::signal::unix::Signal>) {
-    match winch {
-        Some(sig) => {
-            sig.recv().await;
-        }
-        None => std::future::pending::<()>().await,
     }
 }
 
@@ -151,67 +126,89 @@ async fn recv_sig(sig: &mut Option<tokio::signal::unix::Signal>) {
     }
 }
 
-async fn send_frame_open(send: &mut Option<SendHalf>, open: &ChannelOpen) -> Result<()> {
-    if let Some(s) = send.as_mut() {
-        s.send_data(Bytes::from(quish_proto::encode(open)?))
-            .await
-            .context("sending ChannelOpen")?;
-    }
-    Ok(())
-}
-
-async fn send_frame(send: &mut Option<SendHalf>, msg: &ChannelMessage) -> Result<()> {
-    if let Some(s) = send.as_mut() {
-        s.send_data(Bytes::from(quish_proto::encode(msg)?))
-            .await
-            .context("sending frame")?;
-    }
-    Ok(())
-}
-
-/// Blocking stdin reader → mpsc (dropping the sender on EOF closes the channel).
-fn spawn_stdin() -> mpsc::Receiver<Vec<u8>> {
+/// Send EOF explicitly; a lost reader thread is not a successful read.
+fn spawn_stdin(
+    mut stdin: impl Read + Send + 'static,
+) -> mpsc::Receiver<std::io::Result<Option<Vec<u8>>>> {
     let (tx, rx) = mpsc::channel(64);
     std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
         let mut buf = [0u8; 8192];
         loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        break;
+            let chunk = crate::read_chunk(&mut stdin, &mut buf);
+            let done = !matches!(chunk, Ok(Some(_)));
+            if tx.blocking_send(chunk).is_err() || done {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+async fn recv_output(
+    frames: &mut mpsc::Receiver<Result<ChannelMessage>>,
+) -> Result<ChannelMessage> {
+    frames
+        .recv()
+        .await
+        .context("channel reader stopped before completion")?
+}
+
+/// Only a validated status (including FIN) can complete the channel.
+async fn read_output(recv: RecvHalf, tx: mpsc::Sender<Result<ChannelMessage>>) {
+    let mut reader = ChannelFrameReader::new(recv);
+    loop {
+        let msg = crate::validate_output(reader.next().await, reader.next()).await;
+        let done = matches!(msg, Err(_) | Ok(ChannelMessage::ExitStatus(_)));
+        if tx.send(msg).await.is_err() || done {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, ErrorKind};
+
+    #[tokio::test]
+    async fn interrupted_input_retries_but_later_error_is_not_eof() {
+        struct Input(u8);
+
+        impl Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[0] = b'x';
+                        Ok(1)
                     }
+                    _ => Err(ErrorKind::PermissionDenied.into()),
                 }
             }
         }
-    });
-    rx
-}
 
-/// Dedicated reader task: decode frames off the recv half into an mpsc so the
-/// pump never `select!`s a non-cancel-safe `recv_data` directly.
-fn spawn_frame_reader(mut recv: RecvHalf) -> mpsc::Receiver<ChannelMessage> {
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        let mut buf = BytesMut::new();
-        loop {
-            match quish_proto::take_frame(&mut buf) {
-                Ok(Some(body)) => match quish_proto::decode::<ChannelMessage>(&body) {
-                    Ok(msg) => {
-                        if tx.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => return,
-                },
-                Ok(None) => match recv.recv_data().await {
-                    Ok(Some(chunk)) => buf.put(chunk),
-                    _ => return,
-                },
-                Err(_) => return,
-            }
-        }
-    });
-    rx
+        let mut input = spawn_stdin(Input(0));
+        assert_eq!(input.recv().await.unwrap().unwrap(), Some(vec![b'x']));
+        assert_eq!(
+            input.recv().await.unwrap().unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_reader_after_output_is_not_remote_exit() {
+        let (tx, mut frames) = mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            tx.send(Ok(ChannelMessage::Data(vec![1]))).await.unwrap();
+            tx.closed().await;
+        });
+        assert_eq!(
+            recv_output(&mut frames).await.unwrap(),
+            ChannelMessage::Data(vec![1])
+        );
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert!(recv_output(&mut frames).await.is_err());
+    }
 }

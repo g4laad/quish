@@ -220,13 +220,15 @@ impl MonitorClient {
         let result = loop {
             tokio::select! {
                 signal = signals.recv() => {
-                    let Some(signal) = signal else { break Ok(-1) };
-                    if let Err(e) = self.call(&Request::Signal {session_id, signal}).await {
-                        break Err(e);
+                    let Some(signal) = signal else { break Err(anyhow::anyhow!("session cancelled")) };
+                    match self.call(&Request::Signal {session_id, signal}).await {
+                        Ok((Response::Closed, _)) => {}
+                        Ok(_) => break Err(anyhow::anyhow!("monitor rejected signal")),
+                        Err(e) => break Err(e),
                     }
                 }
                 start = &mut ready, if !polling => {
-                    if start.is_err() { break Ok(-1); }
+                    if start.is_err() { break Err(anyhow::anyhow!("session cancelled before collection")); }
                     polling = true;
                 }
                 _ = tokio::time::sleep_until(next), if polling => {
@@ -416,6 +418,29 @@ mod tests {
         })
         .await
         .expect("abandoned spawn wedged the control channel");
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_not_a_collected_exit_status() {
+        let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+        let client = Arc::new(MonitorClient::new(worker));
+        let (signals, rx) = mpsc::channel(1);
+        let (collect, ready) = oneshot::channel();
+        let supervisor = tokio::spawn(client.supervise(7, rx, ready));
+        drop(collect);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                ipc::ctrl_recv::<Request>(&monitor).await.unwrap(),
+                ipc::Recv::Msg(Request::Terminate { session_id: 7 }, _)
+            ));
+            ipc::ctrl_send(&monitor, &Response::Closed, &[])
+                .await
+                .unwrap();
+            assert!(supervisor.await.unwrap().is_err());
+        })
+        .await
+        .expect("cancelled session did not terminate");
+        drop(signals);
     }
 
     #[test]
