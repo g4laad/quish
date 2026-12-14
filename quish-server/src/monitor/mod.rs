@@ -48,7 +48,9 @@ pub fn run(cfg: Config) -> Result<()> {
     // Host identity: self-signed ECDSA P-256 (client pins via TOFU). The key lives
     // here only — the worker gets the cert and a signing proxy.
     let (cert_der, key_der) = host_identity(cfg.host_key.as_deref())?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
+    let signing_key = quish_tls::PROVIDER
+        .key_provider
+        .load_private_key(key_der)
         .context("loading host signing key")?;
     let scheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 

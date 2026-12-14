@@ -478,10 +478,6 @@ fn cli() -> Result<()> {
         )
         .init();
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
-
     let args = Args::parse();
 
     match args.action {

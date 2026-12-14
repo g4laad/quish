@@ -22,6 +22,9 @@ use crate::channel::{self, ForwardManager, FullStream as ReqStream};
 use crate::ratelimit::RateLimiter;
 use crate::worker::MonitorClient;
 
+#[cfg(test)]
+mod tls_tests;
+
 /// Outcome of one authentication attempt as the transport presents it.
 pub(crate) enum AuthOutcome {
     /// Authenticated: bind identity and serve the channel.
@@ -180,16 +183,16 @@ pub fn dev_endpoint(listen: SocketAddr) -> Result<quinn::Endpoint> {
     let fingerprint = quish_proto::cert_fingerprint(&cert_der);
     info!(%fingerprint, "server certificate SHA-256 (pin as: localhost:PORT <fingerprint>)");
 
-    let mut tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key)
-        .context("building rustls server config")?;
-    tls.alpn_protocols = vec![quish_proto::ALPN.to_vec()];
+    let identity = rustls::sign::CertifiedKey::from_der(vec![cert_der], key, &quish_tls::PROVIDER)?;
+    quinn::Endpoint::server(server_config(identity)?, listen).context("binding endpoint")
+}
 
-    let quic = QuicServerConfig::try_from(tls).context("quinn rustls config")?;
+pub(crate) fn server_config(identity: rustls::sign::CertifiedKey) -> Result<quinn::ServerConfig> {
+    let quic =
+        QuicServerConfig::try_from(quish_tls::server(identity)?).context("quinn rustls config")?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic));
     sc.transport_config(transport_config());
-    quinn::Endpoint::server(sc, listen).context("binding endpoint")
+    Ok(sc)
 }
 
 /// Serve until the endpoint is closed.
@@ -200,7 +203,7 @@ pub async fn run(
     max_auth_fails: u32,
     forwards: ForwardManager,
 ) -> Result<()> {
-    info!(addr = ?endpoint.local_addr().ok(), %path, "quishd listening");
+    info!(addr = ?endpoint.local_addr().ok(), "quishd listening");
 
     let limiter = Arc::new(RateLimiter::default());
     let forwards = Arc::new(forwards);
@@ -250,6 +253,7 @@ async fn handle_connection(
     let conn = incoming.await.context("QUIC handshake")?;
     let peer_addr = conn.remote_address();
     info!(%conn_id, peer = %peer_addr, "connection established");
+    tracing::debug!(%conn_id, required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
 
     let mut channel_binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
     conn.export_keying_material(

@@ -155,7 +155,10 @@ impl Signer for ProxySigner {
             })
             .map_err(|_| rustls::Error::General("signing thread gone".into()))?;
         match rx.recv_timeout(self.timeout) {
-            Ok(Some(sig)) => Ok(sig),
+            Ok(Some(sig)) => {
+                tracing::debug!(host_signature = ?self.scheme, "signed TLS CertificateVerify");
+                Ok(sig)
+            }
             _ => Err(rustls::Error::General("monitor signing failed".into())),
         }
     }

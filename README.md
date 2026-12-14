@@ -11,6 +11,16 @@ ssh3 implementation. Linux only, both sides.
 
 ## How it works
 
+**Upgrade client and server together.** TLS 1.3 requires hybrid `X25519MLKEM768`
+key exchange. Classical-only peers fail at transport setup, before login; there
+is no fallback, session resumption or 0-RTT. Keep the existing host key, DER
+certificate and SHA-256 pins. Host authentication remains classical, and the
+application protocol is still v2.
+
+Use `RUST_LOG=quish=debug` on the client to see the verified host signature
+scheme and required key exchange after connection. Quinn does not expose the
+negotiated group in its normal handshake metadata.
+
 A session is an HTTP/3 **Extended CONNECT** to a configurable secret path (default
 `/quish`; any other path returns a generic 404 before any quish logic runs).
 Credentials ride the `Authorization` header — Basic for a PAM password, Bearer for
@@ -50,7 +60,10 @@ cargo build --release                       # dev mode only (no PAM)
 cargo build --release --features pam -p quish-server   # + PAM (needs clang + libpam-dev)
 ```
 
-`--features pam` needs `clang`/`libclang-dev` and `libpam0g-dev` (bindgen).
+Both binaries and their packages build AWS-LC from source. Install a C compiler,
+Make and CMake (`build-essential cmake` on Debian/Ubuntu, `gcc gcc-c++ make cmake`
+on Fedora). `--features pam` additionally needs `clang`/`libclang-dev` and
+`libpam0g-dev` (bindgen).
 
 ## Run
 

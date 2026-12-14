@@ -135,11 +135,6 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    // rustls needs a process-wide crypto provider (ring backend).
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
-
     let args = Args::parse();
 
     if args.internal_worker {

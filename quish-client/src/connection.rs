@@ -38,6 +38,7 @@ pub(crate) async fn run(
         .await
         .with_context(|| format!("transport connection to {addr} failed"))?;
     info!(%addr, "connected");
+    tracing::debug!(required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
 
     let mut binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
     transport

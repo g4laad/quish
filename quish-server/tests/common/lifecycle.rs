@@ -51,12 +51,12 @@ impl ServerCertVerifier for Pin {
             msg,
             cert,
             signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &quish_tls::PROVIDER.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        quish_tls::PROVIDER
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -72,15 +72,7 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) async fn connect(addr: SocketAddr, pin: &str, user: &str, password: &str) -> Self {
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pin(pin.into())))
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![quish_proto::ALPN.to_vec()];
+        let tls = quish_tls::client(Arc::new(Pin(pin.into()))).unwrap();
         let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
         let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         let conn = endpoint

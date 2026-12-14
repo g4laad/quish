@@ -167,6 +167,14 @@ const WORKER_SYSCALLS: &[libc::c_long] = &[
 /// unprivileged process install a filter). No `unsafe` in our code — the raw
 /// `seccomp(2)` call lives inside the `seccompiler` crate.
 pub fn install_seccomp(enforce: bool) -> Result<()> {
+    // AWS-LC's first RNG use probes /dev/sysgenid with stat(2). Do this once
+    // inside the empty chroot, before filtering, rather than allow filesystem
+    // access during handshakes. Subsequent entropy comes from getrandom(2).
+    quish_tls::PROVIDER
+        .secure_random
+        .fill(&mut [0; 1])
+        .map_err(|_| anyhow::anyhow!("initializing worker TLS randomness"))?;
+
     let default_action = if enforce {
         SeccompAction::KillProcess
     } else {

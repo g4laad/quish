@@ -2,9 +2,9 @@
 #   podman build -t quish-privsep-e2e -f dist/test/Containerfile .
 FROM docker.io/library/rust:1-bookworm
 
-# PAM: build deps (bindgen needs libclang + libpam headers) and the runtime lib.
+# AWS-LC needs a native C toolchain and CMake; PAM bindgen needs Clang and headers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        clang libclang-dev libpam0g-dev libpam0g procps openssh-client && \
+        build-essential cmake clang libclang-dev libpam0g-dev libpam0g procps openssh-client openssl && \
     rm -rf /var/lib/apt/lists/*
 
 # The unprivileged worker account (mirrors dist/sysusers.d/quishd.conf) …

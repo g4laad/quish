@@ -18,7 +18,6 @@ use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::WebPkiServerVerifier,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
@@ -27,23 +26,17 @@ use rustls::{
 pub fn endpoint(host_key: String) -> Result<quinn::Endpoint> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let webpki = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .context("building web PKI verifier")?;
+    let webpki =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), quish_tls::PROVIDER.clone())
+            .build()
+            .context("building web PKI verifier")?;
 
     let verifier = Arc::new(TofuVerifier {
         webpki,
-        provider: rustls::crypto::ring::default_provider().into(),
         host_key,
         known_hosts: known_hosts_path()?,
     });
-    let verifier: Arc<dyn ServerCertVerifier> = verifier;
-
-    let mut tls = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![quish_proto::ALPN.to_vec()];
+    let tls = quish_tls::client(verifier)?;
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .context("quinn rustls client config")?;
@@ -69,7 +62,6 @@ fn known_hosts_path() -> Result<PathBuf> {
 #[derive(Debug)]
 struct TofuVerifier {
     webpki: Arc<WebPkiServerVerifier>,
-    provider: Arc<CryptoProvider>,
     host_key: String,
     known_hosts: PathBuf,
 }
@@ -130,12 +122,7 @@ impl ServerCertVerifier for TofuVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.webpki.verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -144,18 +131,13 @@ impl ServerCertVerifier for TofuVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        let valid = self.webpki.verify_tls13_signature(message, cert, dss)?;
+        tracing::debug!(host_signature = ?dss.scheme, "verified TLS CertificateVerify");
+        Ok(valid)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.webpki.supported_verify_schemes()
     }
 }
 

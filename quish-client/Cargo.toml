@@ -29,12 +29,13 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1.4.2"
 qrcode = { version = "0.14.1", default-features = false }
-quinn = "0.11.11"
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "bloom", "log"] }
 quish-auth = { version = "0.2.0", path = "../quish-auth", default-features = false }
 quish-proto = { version = "0.2.0", path = "../quish-proto" }
+quish-tls = { version = "0.1.0", path = "../quish-tls" }
 rpassword = "7.5.4"
 rustix = { version = "1.1.4", features = ["termios", "stdio", "fs"] }
-rustls = { version = "0.23.41", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.41", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = "1.15.0"
 serde = { version = "1.0.228", features = ["derive"] }
 tempfile = "3.27.0"
@@ -48,4 +49,4 @@ webpki-roots = "1.0.8"
 workspace = true
 
 [dev-dependencies]
-rcgen = "0.14.8"
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }

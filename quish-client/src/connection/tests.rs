@@ -167,15 +167,16 @@ async fn pair() -> (quinn::Connection, Peer) {
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(der.clone()).unwrap();
-    let mut server_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![der], key.into())
-        .unwrap();
-    server_tls.alpn_protocols = vec![quish_proto::ALPN.to_vec()];
-    let mut client_tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    client_tls.alpn_protocols = server_tls.alpn_protocols.clone();
+    let identity =
+        rustls::sign::CertifiedKey::from_der(vec![der], key.into(), &quish_tls::PROVIDER).unwrap();
+    let server_tls = quish_tls::server(identity).unwrap();
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        quish_tls::PROVIDER.clone(),
+    )
+    .build()
+    .unwrap();
+    let client_tls = quish_tls::client(verifier).unwrap();
     let server = quinn::Endpoint::server(
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap())),
         "127.0.0.1:0".parse().unwrap(),

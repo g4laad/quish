@@ -15,7 +15,6 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use quish_auth::ConnInfo;
 use rustls::SignatureScheme;
 use rustls::pki_types::CertificateDer;
-use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_seqpacket::UnixSeqpacket;
@@ -82,16 +81,8 @@ pub fn run() -> Result<()> {
 
         // TLS with the signing proxy (host key stays in the monitor).
         let proxy = ProxySigningKey::new(sign_stream, scheme);
-        let certified = Arc::new(CertifiedKey::new(vec![cert_der], Arc::new(proxy)));
-        let mut tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCert(certified)));
-        tls.alpn_protocols = vec![quish_proto::ALPN.to_vec()];
-
-        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-            .context("quinn rustls config")?;
-        let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic));
-        sc.transport_config(crate::transport::transport_config());
+        let certified = CertifiedKey::new(vec![cert_der], Arc::new(proxy));
+        let sc = crate::transport::server_config(certified)?;
         let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
         let endpoint =
             quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(sc), socket, runtime)
@@ -101,16 +92,6 @@ pub fn run() -> Result<()> {
         let backend = Arc::new(crate::transport::Backend::Privsep { client });
         crate::transport::run(endpoint, path, backend, max_auth_fails, forwards).await
     })
-}
-
-/// Static single-cert resolver returning the monitor-provided chain + proxy key.
-#[derive(Debug)]
-struct SingleCert(Arc<CertifiedKey>);
-
-impl ResolvesServerCert for SingleCert {
-    fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.clone())
-    }
 }
 
 type Reply = (Response, Vec<OwnedFd>);

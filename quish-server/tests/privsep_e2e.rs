@@ -231,6 +231,63 @@ fn exec_runs_command_and_returns_output_privsep() {
     );
 }
 
+/// Provision a P-256 PKCS#8/DER pair independently of the current TLS provider.
+#[test]
+#[ignore]
+fn hybrid_login_preserves_existing_host_certificate_under_seccomp() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-out",
+            "key.pem",
+        ][..],
+        &[
+            "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "host.key",
+        ],
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "key.pem",
+            "-subj",
+            "/CN=localhost",
+            "-outform",
+            "DER",
+            "-out",
+            "host.crt",
+        ],
+    ] {
+        assert!(
+            Command::new("openssl")
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let key = dir.path().join("host.key");
+    let cert = dir.path().join("host.crt");
+    let original = std::fs::read(&cert).unwrap();
+    let server = PrivsepServer::start_with_args(&["--host-key", key.to_str().unwrap()]);
+    assert_eq!(server.fingerprint, quish_proto::cert_fingerprint(&original));
+    let target = format!("{}@{}", test_user(), server.addr);
+    let out = run_client(
+        &server,
+        &[&target, "echo", "hybrid-ok"],
+        Some(&test_password()),
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"hybrid-ok\n");
+    assert_eq!(std::fs::read(cert).unwrap(), original);
+}
+
 #[test]
 #[ignore]
 fn no_seccomp_flag_still_serves_privsep() {
