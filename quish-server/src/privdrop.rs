@@ -306,8 +306,9 @@ pub fn run_session_helper() -> Result<()> {
             .map(|s| CString::new(s).expect("env has no nul")),
     );
 
-    execve(&shell_c, &argv, &envp).context("exec shell")?;
-    unreachable!("execve returned without error")
+    execve(&shell_c, &argv, &envp)
+        .context("exec shell")
+        .map(|never| match never {})
 }
 
 /// Transfer-channel entry: drop to the target user, then open `path` and copy it
