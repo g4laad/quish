@@ -11,11 +11,12 @@ pub(crate) struct RegisteredFd(AsyncFd<File>);
 
 impl RegisteredFd {
     pub(crate) fn new(fd: OwnedFd) -> io::Result<Self> {
-        #[expect(
-            deprecated,
-            reason = "register requires unsafe; ownership is enforced here"
-        )]
-        AsyncFd::new(File::from(fd)).map(Self)
+        // SAFETY: File takes ownership of the open descriptor. The private
+        // wrapper exposes only shared access, so the file cannot be replaced
+        // or closed before Tokio deregisters it.
+        #[expect(unsafe_code, reason = "Tokio requires proof of descriptor stability")]
+        let registered = unsafe { AsyncFd::register(File::from(fd)) }?;
+        Ok(Self(registered))
     }
 }
 
