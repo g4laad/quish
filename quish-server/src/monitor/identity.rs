@@ -1,55 +1,135 @@
 //! Host key persistence and authentication backend configuration.
 
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use nix::unistd::User;
 use quish_auth::pubkey::PubkeyBackend;
 use quish_auth::{AuthBackend, Registry};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tracing::{info, warn};
+use rustls::SignatureScheme;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::sign::{CertifiedKey, Signer};
+use tempfile::NamedTempFile;
+use tracing::warn;
 
-/// Load the persisted host key + cert (DER), or generate and persist a fresh
-/// pair. Ephemeral (new each start) when `path` is `None`.
-pub(super) fn host_identity(
-    path: Option<&Path>,
-) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
-    let Some(path) = path else {
-        warn!("no --host-key: using an ephemeral host key (fingerprint changes each restart)");
-        let (cert, key, _) = generate_identity()?;
-        return Ok((cert, key));
-    };
-
-    let cert_path = path.with_extension("crt");
-    if path.exists() && cert_path.exists() {
-        let key = std::fs::read(path).context("reading host key")?;
-        let cert = std::fs::read(&cert_path).context("reading host cert")?;
-        return Ok((
-            CertificateDer::from(cert),
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-        ));
-    }
-
-    let (cert, key, key_bytes) = generate_identity()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(path, &key_bytes).context("writing host key")?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::write(&cert_path, cert.as_ref()).context("writing host cert")?;
-    info!(path = %path.display(), "generated + persisted host key");
-    Ok((cert, key))
+pub(crate) fn generate_identity() -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>
+{
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?.self_signed(&key)?;
+    Ok((cert.into(), key.serialize_der().into()))
 }
 
-fn generate_identity() -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, Vec<u8>)> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-        .context("generating host cert")?;
-    let cert_der = cert.cert.der().clone();
-    let key_bytes = cert.signing_key.serialize_der();
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.clone()));
-    Ok((cert_der, key_der, key_bytes))
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn check_directory(path: &Path) -> Result<()> {
+    let meta = parent(path)
+        .symlink_metadata()
+        .context("checking host identity directory")?;
+    ensure!(
+        meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o022 == 0,
+        "host identity directory must be owned by the daemon user and not writable by group or others"
+    );
+    Ok(())
+}
+
+fn read_file(path: &Path, private: bool) -> Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let mode = meta.mode() & 0o7777;
+    let valid_mode = if private {
+        matches!(mode, 0o400 | 0o600)
+    } else {
+        mode & 0o7133 == 0 && mode & 0o400 != 0
+    };
+    ensure!(
+        meta.is_file() && meta.uid() == nix::unistd::geteuid().as_raw() && valid_mode,
+        "invalid host identity file ownership or permissions: {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) struct HostIdentity {
+    pub cert: CertificateDer<'static>,
+    pub signer: Box<dyn Signer>,
+}
+
+fn load_pair(key: &Path, cert: &Path) -> Result<HostIdentity> {
+    let key = PrivatePkcs8KeyDer::from(read_file(key, true).context("reading host key")?);
+    let cert = CertificateDer::from(read_file(cert, false).context("reading host certificate")?);
+    let key = quish_tls::PROVIDER
+        .key_provider
+        .load_private_key(key.into())?;
+    let mut pair = CertifiedKey::new(vec![cert], key);
+    pair.keys_match()
+        .context("matching host key and certificate")?;
+    let signer = pair
+        .key
+        .choose_scheme(&[
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ])
+        .context("host identity must use ECDSA P-384 or P-256")?;
+    Ok(HostIdentity {
+        cert: pair.cert.pop().context("missing host certificate")?,
+        signer,
+    })
+}
+
+pub(super) fn host_identity(path: &Path) -> Result<HostIdentity> {
+    check_directory(path)?;
+    load_pair(path, &path.with_extension("crt"))
+}
+
+fn stage(dir: &Path, data: &[u8]) -> Result<NamedTempFile> {
+    // NamedTempFile creates the file privately (0600) before any bytes are written.
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+pub(crate) fn provision(path: &Path) -> Result<String> {
+    check_directory(path)?;
+    let cert_path = path.with_extension("crt");
+    ensure!(path != cert_path, "host key path must not end in .crt");
+    for dest in [path, &cert_path] {
+        match dest.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => anyhow::bail!("refusing to replace {}", dest.display()),
+        }
+    }
+
+    let dir = parent(path);
+    let (cert, key) = generate_identity()?;
+    let staged_key = stage(dir, key.secret_pkcs8_der())?;
+    let staged_cert = stage(dir, cert.as_ref())?;
+    load_pair(staged_key.path(), staged_cert.path())?;
+
+    // The certificate is the activation point. A crash between publishes leaves
+    // a lone key; neither startup nor another provisioning run will replace it.
+    staged_key
+        .persist_noclobber(path)
+        .context("publishing host key")?;
+    staged_cert
+        .persist_noclobber(cert_path)
+        .context("publishing host certificate")?;
+    File::open(dir)?.sync_all()?;
+    Ok(quish_proto::cert_fingerprint(&cert))
 }
 
 pub(super) fn build_registry(
@@ -105,4 +185,103 @@ fn per_user_totp_secret(user: &str) -> Option<Vec<u8>> {
     let u = User::from_name(user).ok()??;
     let text = std::fs::read_to_string(u.dir.join(".config/quish/totp")).ok()?;
     quish_auth::totp::decode_base32_secret(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn private_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn provision_once_and_restart_without_reissuance() {
+        let dir = private_dir();
+        let path = dir.path().join("host.der");
+        assert!(host_identity(&path).is_err());
+        let pin = provision(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        for _ in 0..2 {
+            let identity = host_identity(&path).unwrap();
+            assert_eq!(
+                identity.signer.scheme(),
+                SignatureScheme::ECDSA_NISTP384_SHA384
+            );
+            assert_eq!(quish_proto::cert_fingerprint(&identity.cert), pin);
+            assert!(provision(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_pair_is_preserved_and_other_algorithms_are_rejected() {
+        let dir = private_dir();
+        for alg in [
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ED25519,
+            &rcgen::PKCS_ECDSA_P521_SHA512,
+        ] {
+            let key = rcgen::KeyPair::generate_for(alg).unwrap();
+            let cert = rcgen::CertificateParams::default()
+                .self_signed(&key)
+                .unwrap();
+            let path = dir.path().join("host.der");
+            stage(dir.path(), &key.serialize_der())
+                .unwrap()
+                .persist(&path)
+                .unwrap();
+            stage(dir.path(), cert.der())
+                .unwrap()
+                .persist(path.with_extension("crt"))
+                .unwrap();
+            let result = host_identity(&path);
+            if alg == &rcgen::PKCS_ECDSA_P256_SHA256 {
+                let identity = result.unwrap();
+                assert_eq!(
+                    identity.signer.scheme(),
+                    SignatureScheme::ECDSA_NISTP256_SHA256
+                );
+                assert_eq!(&identity.cert, cert.der());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_provisioning_never_replaces_the_surviving_half() {
+        for missing in ["crt", "der"] {
+            let dir = private_dir();
+            let path = dir.path().join("host.der");
+            provision(&path).unwrap();
+            let survivor = path.with_extension(if missing == "crt" { "der" } else { "crt" });
+            let original = fs::read(&survivor).unwrap();
+            fs::remove_file(path.with_extension(missing)).unwrap();
+            assert!(host_identity(&path).is_err());
+            assert!(provision(&path).is_err());
+            assert_eq!(fs::read(survivor).unwrap(), original);
+            assert!(!path.with_extension(missing).exists());
+        }
+    }
+
+    #[test]
+    fn rejects_insecure_files_and_same_curve_key_mismatch() {
+        let dir = private_dir();
+        let path = dir.path().join("host.der");
+        let cert = path.with_extension("crt");
+        provision(&path).unwrap();
+        for (file, insecure) in [(&path, 0o644), (&cert, 0o666)] {
+            fs::set_permissions(file, fs::Permissions::from_mode(insecure)).unwrap();
+            assert!(host_identity(&path).is_err());
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (other, _) = generate_identity().unwrap();
+        fs::write(cert, other).unwrap();
+        assert!(host_identity(&path).is_err());
+    }
 }

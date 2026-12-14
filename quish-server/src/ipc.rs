@@ -6,8 +6,9 @@
 //!     Carries [`Request`]/[`Response`].
 //!   * **signing** — a blocking `std::os::unix::net::UnixStream`; the worker's
 //!     rustls cert resolver proxies each handshake signature here so the host key
-//!     never leaves the monitor. Carries [`SignRequest`]/[`SignResponse`],
-//!     length-prefixed (SOCK_STREAM has no message boundaries).
+//!     never leaves the monitor. The monitor announces its fixed TLS signature
+//!     scheme (`u16`) once, then handles [`SignRequest`]/[`SignResponse`] pairs.
+//!     All messages are length-prefixed (SOCK_STREAM has no message boundaries).
 
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -30,6 +31,7 @@ pub const ENV_LISTEN: &str = "QUISH_LISTEN";
 pub const ENV_PATH: &str = "QUISH_PATH";
 pub const ENV_CHROOT: &str = "QUISH_CHROOT";
 pub const ENV_USER: &str = "QUISH_USER";
+/// Decimal TLS signature scheme expected on the monitor's signing socket.
 pub const ENV_SIGN_SCHEME: &str = "QUISH_SIGN_SCHEME";
 pub const ENV_MAX_AUTH_FAILS: &str = "QUISH_MAX_AUTH_FAILS";
 /// Server cert chain (public), base64 DER, `\n`-separated — passed to the worker.

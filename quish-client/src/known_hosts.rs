@@ -1,0 +1,475 @@
+//! Certificate pins for the resolved host and port, independent of user and path.
+//! Stable entries retain the original `host:port sha256` format. A rotation is
+//! one record, so a failed update can never publish just half the trust policy.
+
+use std::{
+    borrow::Cow,
+    fs,
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{FlockOperation, OFlags, flock};
+use rustls::pki_types::{ServerName, UnixTime};
+
+const MAX_WINDOW: u64 = 7 * 24 * 60 * 60;
+
+#[derive(clap::Subcommand, Debug)]
+pub(crate) enum Action {
+    /// List pins and rotations (old, new, start in Unix ns, expiry in Unix seconds, login state).
+    List,
+    /// Pin a new HOST:PORT using the SHA-256 verified over an independent trusted channel.
+    Add {
+        #[arg(value_parser = host_key, value_name = "HOST:PORT")]
+        host: String,
+        #[arg(value_parser = fingerprint)]
+        sha256: String,
+    },
+    /// Stage an independently verified replacement. The old pin expires at the deadline.
+    Rotate {
+        #[arg(value_parser = host_key, value_name = "HOST:PORT")]
+        host: String,
+        #[arg(value_parser = fingerprint)]
+        old_sha256: String,
+        #[arg(value_parser = fingerprint)]
+        new_sha256: String,
+        /// Maximum overlap in seconds (1 to 604800).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=MAX_WINDOW))]
+        window_secs: u64,
+    },
+    /// Retire the old pin after a fresh successful login with the replacement.
+    Retire {
+        #[arg(value_parser = host_key, value_name = "HOST:PORT")]
+        host: String,
+        #[arg(value_parser = fingerprint)]
+        old_sha256: String,
+        #[arg(value_parser = fingerprint)]
+        new_sha256: String,
+    },
+    /// Remove a decommissioned host. Not available during rotation.
+    Remove {
+        #[arg(value_parser = host_key, value_name = "HOST:PORT")]
+        host: String,
+    },
+}
+
+impl Action {
+    pub(crate) fn run(self) -> Result<()> {
+        self.apply(&known_hosts_path()?)
+    }
+
+    pub(crate) fn apply(self, path: &Path) -> Result<()> {
+        match self {
+            Self::List => {
+                for line in read(path)?.lines().filter(|l| !l.trim().is_empty()) {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+            Self::Add { host, sha256 } => add(path, &host, sha256),
+            Self::Rotate {
+                host,
+                old_sha256,
+                new_sha256,
+                window_secs,
+            } => update(path, &host, |pins| {
+                let mut pins = pins.context("no pin for this host and port")?;
+                ensure!(pins.rotation.is_none(), "rotation already in progress");
+                ensure!(pins.current == old_sha256, "old fingerprint does not match");
+                ensure!(new_sha256 != old_sha256, "replacement must be different");
+                let now = UNIX_EPOCH.elapsed()?;
+                pins.rotation = Some(Rotation {
+                    replacement: new_sha256,
+                    started_ns: now.as_nanos(),
+                    expires: now.as_secs() + window_secs,
+                    verified: false,
+                });
+                Ok(Change::Write(pins))
+            }),
+            Self::Retire {
+                host,
+                old_sha256,
+                new_sha256,
+            } => update(path, &host, |pins| {
+                let pins = pins.context("no pin for this host and port")?;
+                let rotation = pins.rotation.context("no rotation in progress")?;
+                ensure!(
+                    pins.current == old_sha256 && rotation.replacement == new_sha256,
+                    "fingerprints do not match this rotation"
+                );
+                ensure!(
+                    rotation.verified,
+                    "a fresh successful login with the replacement certificate is required"
+                );
+                Ok(Change::Write(Pins::single(new_sha256)))
+            }),
+            Self::Remove { host } => update(path, &host, |pins| {
+                let Some(pins) = pins else {
+                    eprintln!("quish: no pinned key for {host}");
+                    return Ok(Change::Keep);
+                };
+                ensure!(pins.rotation.is_none(), "cannot remove a rotating host");
+                Ok(Change::Remove)
+            }),
+        }
+    }
+}
+
+fn known_hosts_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME not set")?;
+    ensure!(!home.is_empty(), "HOME not set");
+    Ok(PathBuf::from(home).join(".config/quish/known_hosts"))
+}
+
+fn host_key(input: &str) -> Result<String> {
+    Ok(normalized_host(input)?.into_owned())
+}
+
+// Normalize legacy records too. Avoid allocating for every unrelated host in
+// the common case of canonical DNS or IPv4 records.
+fn normalized_host(input: &str) -> Result<Cow<'_, str>> {
+    let (host, digits) = input.rsplit_once(':').context("expected host:port")?;
+    ensure!(
+        digits.bytes().all(|b| b.is_ascii_digit()),
+        "invalid host port"
+    );
+    let port: u16 = digits.parse().context("invalid host port")?;
+    ensure!(port != 0, "invalid host port");
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let ip: std::net::Ipv6Addr = ip.parse().context("invalid IPv6 host")?;
+        return Ok(Cow::Owned(format!("[{ip}]:{port}")));
+    }
+    ensure!(!host.contains(':'), "expected [IPv6]:port");
+    ServerName::try_from(host).context("invalid host name")?;
+    if !host.ends_with('.')
+        && !host.bytes().any(|b| b.is_ascii_uppercase())
+        && !digits.starts_with('0')
+    {
+        return Ok(Cow::Borrowed(input));
+    }
+    let mut key = format!("{}:{port}", host.trim_end_matches('.'));
+    key.make_ascii_lowercase();
+    Ok(Cow::Owned(key))
+}
+
+fn fingerprint(input: &str) -> Result<String> {
+    ensure!(
+        input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected a 64-digit hexadecimal SHA-256 certificate fingerprint"
+    );
+    Ok(input.to_ascii_lowercase())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Pins {
+    current: String,
+    rotation: Option<Rotation>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Rotation {
+    replacement: String,
+    // Distinguish even rotations of the same pair staged in the same second.
+    started_ns: u128,
+    expires: u64,
+    verified: bool,
+}
+
+impl Rotation {
+    fn start(&self) -> Result<u64> {
+        Ok(u64::try_from(self.started_ns / 1_000_000_000)?)
+    }
+}
+
+impl Pins {
+    fn single(current: String) -> Self {
+        Self {
+            current,
+            rotation: None,
+        }
+    }
+
+    fn parse(mut fields: std::str::SplitAsciiWhitespace<'_>) -> Result<Self> {
+        let first = fields.next().context("missing fingerprint")?;
+        let pins = if first == "rotate" {
+            let current = fingerprint(fields.next().context("missing old fingerprint")?)?;
+            let rotation = Rotation {
+                replacement: fingerprint(fields.next().context("missing new fingerprint")?)?,
+                started_ns: fields.next().context("missing start")?.parse()?,
+                expires: fields.next().context("missing expiry")?.parse()?,
+                verified: match fields.next() {
+                    Some("pending") => false,
+                    Some("verified") => true,
+                    _ => bail!("invalid rotation login state"),
+                },
+            };
+            ensure!(
+                current != rotation.replacement
+                    && (1..=MAX_WINDOW)
+                        .contains(&rotation.expires.saturating_sub(rotation.start()?)),
+                "invalid rotation"
+            );
+            Self {
+                current,
+                rotation: Some(rotation),
+            }
+        } else {
+            Self::single(fingerprint(first)?)
+        };
+        ensure!(fields.next().is_none(), "unexpected pin fields");
+        Ok(pins)
+    }
+
+    fn write(&self, out: &mut impl Write, host: &str) -> Result<()> {
+        if let Some(r) = &self.rotation {
+            let state = if r.verified { "verified" } else { "pending" };
+            writeln!(
+                out,
+                "{host} rotate {} {} {} {} {state}",
+                self.current, r.replacement, r.started_ns, r.expires
+            )?;
+        } else {
+            writeln!(out, "{host} {}", self.current)?;
+        }
+        Ok(())
+    }
+
+    fn verify(&self, host: &str, fp: &str, now: u64) -> Result<()> {
+        if let Some(r) = &self.rotation {
+            ensure!(now >= r.start()?, "rotation for {host} is not yet valid");
+            if fp == r.replacement {
+                return Ok(());
+            }
+            ensure!(
+                fp != self.current || now < r.expires,
+                "old certificate pin expired for {host}"
+            );
+        }
+        ensure!(
+            fp == self.current,
+            "host key mismatch for {host} — possible MITM; refusing to connect. \
+             Verify any replacement through an independent trusted channel before rotating."
+        );
+        Ok(())
+    }
+}
+
+fn read(path: &Path) -> Result<String> {
+    let dir = path.parent().context("missing known_hosts directory")?;
+    let parent = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e).context("checking known_hosts directory"),
+    };
+    ensure!(
+        parent.is_dir()
+            && parent.mode() & 0o022 == 0
+            && (parent.uid() == rustix::process::geteuid().as_raw() || parent.uid() == 0),
+        "known_hosts directory must be owned by the current user or root, not a symlink or writable by group or others"
+    );
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = match fs::File::options()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e).context("opening known_hosts"),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.mode() & 0o022 == 0
+            && (meta.uid() == parent.uid() || meta.uid() == 0),
+        "known_hosts must be a regular file owned by the directory owner or root and not writable by group or others"
+    );
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .context("reading known_hosts")?;
+    Ok(contents)
+}
+
+fn lookup(contents: &str, host: &str) -> Result<Option<(usize, Pins)>> {
+    let mut found = None;
+    for (index, line) in contents.lines().enumerate() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(key) = fields.next() else { continue };
+        if key.starts_with('#') {
+            continue;
+        }
+        let key = normalized_host(key)
+            .with_context(|| format!("invalid known_hosts line {}", index + 1))?;
+        if key == host {
+            ensure!(found.is_none(), "duplicate known_hosts entries for {host}");
+            let pins = Pins::parse(fields).with_context(|| format!("invalid pin for {host}"))?;
+            found = Some((index, pins));
+        }
+    }
+    Ok(found)
+}
+
+enum Change {
+    Write(Pins),
+    Remove,
+    Keep,
+}
+
+fn add(path: &Path, host: &str, fp: String) -> Result<()> {
+    update(path, host, |pins| {
+        ensure!(pins.is_none(), "a pin already exists for {host}");
+        Ok(Change::Write(Pins::single(fp)))
+    })
+}
+
+fn update(
+    path: &Path,
+    host: &str,
+    change: impl FnOnce(Option<Pins>) -> Result<Change>,
+) -> Result<()> {
+    let dir = path.parent().context("missing known_hosts directory")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // Lock the directory, not the file whose inode changes with every rename.
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let lock = fs::File::options()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(dir)?;
+    flock(&lock, FlockOperation::LockExclusive)?;
+    let contents = read(path)?;
+    let (index, pins) = lookup(&contents, host)?.unzip();
+    let change = change(pins)?;
+    if matches!(change, Change::Keep) {
+        return Ok(());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    for (i, line) in contents.lines().enumerate() {
+        if Some(i) != index {
+            writeln!(tmp, "{line}")?;
+        }
+    }
+    if let Change::Write(pins) = change {
+        pins.write(&mut tmp, host)?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .context("replacing known_hosts")?;
+    lock.sync_all()?;
+    Ok(())
+}
+
+/// One verifier per fresh QUIC connection. Only a handshake that saw the staged
+/// replacement can supply login evidence for that exact rotation.
+#[derive(Debug)]
+pub(crate) struct Host {
+    path: PathBuf,
+    key: String,
+    approval: OnceLock<Approval>,
+}
+
+#[derive(Debug)]
+struct Approval {
+    fingerprint: String,
+    pinned: bool,
+    pending: Option<Pins>,
+}
+
+impl Host {
+    pub(crate) fn for_target(key: &str) -> Result<Self> {
+        Self::new(known_hosts_path()?, key)
+    }
+
+    pub(crate) fn new(path: PathBuf, key: &str) -> Result<Self> {
+        Ok(Self {
+            path,
+            key: host_key(key)?,
+            approval: OnceLock::new(),
+        })
+    }
+
+    fn pins(&self) -> Result<Option<Pins>> {
+        Ok(lookup(&read(&self.path)?, &self.key)?.map(|(_, pins)| pins))
+    }
+
+    pub(crate) fn verify(
+        &self,
+        der: &[u8],
+        now: u64,
+        webpki: impl FnOnce() -> bool,
+        prompt: impl FnOnce(&str, &str) -> bool,
+    ) -> Result<()> {
+        let fp = quish_proto::cert_fingerprint(der);
+        let pins = self.pins()?;
+        let pinned = if let Some(pins) = &pins {
+            pins.verify(&self.key, &fp, now)?;
+            true
+        } else if webpki() {
+            false
+        } else {
+            ensure!(
+                prompt(&self.key, &fp),
+                "host key not accepted for {}",
+                self.key
+            );
+            add(&self.path, &self.key, fp.clone())?;
+            eprintln!("quish: pinned new host key for {} (SHA-256 {fp})", self.key);
+            true
+        };
+        let pending = pins.filter(|p| {
+            p.rotation
+                .as_ref()
+                .is_some_and(|r| r.replacement == fp && !r.verified)
+        });
+        self.approval
+            .set(Approval {
+                fingerprint: fp,
+                pinned,
+                pending,
+            })
+            .map_err(|_| anyhow::anyhow!("host verifier reused"))
+    }
+
+    pub(crate) fn before_login(&self) -> Result<Option<PendingLogin<'_>>> {
+        let approval = self.approval.get().context("missing host verification")?;
+        if let Some(pins) = self.pins()? {
+            pins.verify(&self.key, &approval.fingerprint, UnixTime::now().as_secs())?;
+            if approval.pending.as_ref() == Some(&pins) {
+                return Ok(Some(PendingLogin { host: self, pins }));
+            }
+        } else {
+            ensure!(!approval.pinned, "host pin removed before login");
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) struct PendingLogin<'a> {
+    host: &'a Host,
+    pins: Pins,
+}
+
+impl PendingLogin<'_> {
+    pub(crate) fn confirm(self) -> Result<()> {
+        update(&self.host.path, &self.host.key, |current| {
+            // Another process may have recorded the login or completed a
+            // rotation while CONNECT was in flight. Never restore stale pins.
+            if current.as_ref() != Some(&self.pins) {
+                return Ok(Change::Keep);
+            }
+            let mut pins = self.pins;
+            pins.rotation.as_mut().context("missing rotation")?.verified = true;
+            Ok(Change::Write(pins))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

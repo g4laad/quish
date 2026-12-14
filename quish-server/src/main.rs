@@ -74,8 +74,11 @@ struct Args {
     #[arg(long)]
     privsep_user: Option<String>,
 
-    /// Persist the host key (DER) here; generated on first use. Without it the
-    /// key is ephemeral and the fingerprint changes on every restart.
+    /// Create a new P-384 host key and sibling .crt, print the SHA-256 pin and exit.
+    #[arg(long, value_name = "PATH", exclusive = true)]
+    provision_host_key: Option<PathBuf>,
+
+    /// Existing PKCS#8 DER host key with a sibling .crt (required outside dev mode).
     #[arg(long, value_name = "PATH")]
     host_key: Option<PathBuf>,
 
@@ -136,6 +139,11 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if let Some(path) = args.provision_host_key {
+        println!("{}", monitor::provision(&path)?);
+        return Ok(());
+    }
 
     if args.internal_worker {
         return worker::run();
@@ -203,7 +211,7 @@ fn main() -> anyhow::Result<()> {
             .privsep_user
             .or(file.privsep_user)
             .unwrap_or_else(|| "quish".to_string()),
-        host_key,
+        host_key: host_key.context("production requires --host-key or host_key in config; provision a new identity separately with --provision-host-key")?,
         max_auth_fails,
         allow_forward,
         allow_remote_forward,

@@ -34,7 +34,7 @@ quish-auth = { version = "0.2.0", path = "../quish-auth", default-features = fal
 quish-proto = { version = "0.2.0", path = "../quish-proto" }
 quish-tls = { version = "0.1.0", path = "../quish-tls" }
 rpassword = "7.5.4"
-rustix = { version = "1.1.4", features = ["termios", "stdio", "fs"] }
+rustix = { version = "1.1.4", features = ["termios", "stdio", "fs", "process"] }
 rustls = { version = "0.23.41", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = "1.15.0"
 serde = { version = "1.0.228", features = ["derive"] }

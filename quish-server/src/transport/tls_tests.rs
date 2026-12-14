@@ -26,7 +26,7 @@ fn identity() -> (CertifiedKey, Arc<WebPkiServerVerifier>) {
 
 // Quinn's public HandshakeData omits the group. Drive the same configs through
 // rustls directly, including post-handshake tickets, and inspect both transcripts.
-fn handshake(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> HandshakeKind {
+pub(crate) fn handshake(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> HandshakeKind {
     let mut client =
         rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
     let mut server = rustls::ServerConnection::new(server).unwrap();

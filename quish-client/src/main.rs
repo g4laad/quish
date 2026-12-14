@@ -1,7 +1,7 @@
 //! `quish` — the client CLI.
 //!
 //! Milestone 4: parse an ssh-style target, open a QUIC+H3 connection with
-//! web-PKI→TOFU server verification, authenticate the Extended CONNECT (password
+//! pinned or Web PKI server verification, authenticate Extended CONNECT (password
 //! Basic or channel-bound pubkey Bearer), then open a shell (interactive PTY) or
 //! exec channel and pump it to completion, exiting with the remote status.
 
@@ -9,6 +9,7 @@ mod config;
 mod connect;
 mod connection;
 mod cp;
+mod known_hosts;
 mod terminal;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -65,10 +66,10 @@ struct ConnectArgs {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// Manage pinned server host keys (TOFU known_hosts).
+    /// Manage SHA-256 pins of the complete DER server certificate.
     KnownHosts {
         #[command(subcommand)]
-        action: KnownHostsAction,
+        action: known_hosts::Action,
     },
     /// Copy a file or folder to/from a server (scp-like). Exactly one of
     /// SRC/DST is remote (`[user@]host:path`); a local folder SRC uploads
@@ -96,14 +97,6 @@ enum Command {
         #[command(subcommand)]
         action: TotpAction,
     },
-}
-
-#[derive(clap::Subcommand, Debug)]
-enum KnownHostsAction {
-    /// List pinned hosts and their fingerprints.
-    List,
-    /// Remove a pinned host (like `ssh-keygen -R`). HOST is the `host:port` shown by `list`.
-    Remove { host: String },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -361,7 +354,7 @@ pub(crate) fn whoami() -> String {
 /// authorized_keys line and install instructions. Synchronous — no runtime.
 fn run_keygen(output: Option<std::path::PathBuf>, comment: Option<String>) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let output = match output {
         Some(p) => p,
@@ -378,7 +371,10 @@ fn run_keygen(output: Option<std::path::PathBuf>, comment: Option<String>) -> Re
     let (pem, pub_line) = quish_auth::pubkey::generate_keypair(&comment)?;
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
 
@@ -481,12 +477,7 @@ fn cli() -> Result<()> {
     let args = Args::parse();
 
     match args.action {
-        Some(Command::KnownHosts { action }) => {
-            return match action {
-                KnownHostsAction::List => connect::list_known_hosts(),
-                KnownHostsAction::Remove { host } => connect::remove_known_host(&host),
-            };
-        }
+        Some(Command::KnownHosts { action }) => return action.run(),
         Some(Command::Cp(a)) => {
             let code = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

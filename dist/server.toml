@@ -1,5 +1,5 @@
 # quish server configuration. Pass with `quishd --config /etc/quish/server.toml`.
-# Every field is optional; a CLI flag of the same name overrides what's here.
+# CLI flags override these values. Production requires host_key or --host-key.
 
 # UDP address to listen on. Privileged ports (<1024) are supported: the worker
 # binds while still root, then drops privileges.
@@ -15,8 +15,10 @@ privsep_user = "quish"
 # Empty directory the worker chroots into (systemd RuntimeDirectory=quishd).
 privsep_dir = "/run/quishd"
 
-# Persist the host key here so the fingerprint is stable across restarts (clients
-# pin it TOFU-style). Generated with 0600 perms on first start.
+# Existing PKCS#8 DER key and sibling host_key.crt (DER). New installations only:
+# sudo install -d -m700 /var/lib/quishd
+# sudo quishd --provision-host-key /var/lib/quishd/host_key.der
+# Keep both files unchanged on upgrade. Startup never generates a replacement.
 host_key = "/var/lib/quishd/host_key.der"
 
 # Failed auth attempts tolerated on a single connection before further attempts

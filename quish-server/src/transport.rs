@@ -14,7 +14,6 @@ use h3::ext::Protocol;
 use http::{Method, Response, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::time::{Instant, timeout};
 use tracing::{info, warn};
 
@@ -23,7 +22,7 @@ use crate::ratelimit::RateLimiter;
 use crate::worker::MonitorClient;
 
 #[cfg(test)]
-mod tls_tests;
+pub(crate) mod tls_tests;
 
 /// Outcome of one authentication attempt as the transport presents it.
 pub(crate) enum AuthOutcome {
@@ -175,15 +174,13 @@ impl Backend {
 /// Build a dev endpoint with a fresh self-signed cert; logs the fingerprint for
 /// TOFU pinning. (Privsep builds its own endpoint via the signing proxy.)
 pub fn dev_endpoint(listen: SocketAddr) -> Result<quinn::Endpoint> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-        .context("generating self-signed cert")?;
-    let cert_der = cert.cert.der().clone();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let (cert_der, key) = crate::monitor::generate_identity()?;
 
     let fingerprint = quish_proto::cert_fingerprint(&cert_der);
     info!(%fingerprint, "server certificate SHA-256 (pin as: localhost:PORT <fingerprint>)");
 
-    let identity = rustls::sign::CertifiedKey::from_der(vec![cert_der], key, &quish_tls::PROVIDER)?;
+    let identity =
+        rustls::sign::CertifiedKey::from_der(vec![cert_der], key.into(), &quish_tls::PROVIDER)?;
     quinn::Endpoint::server(server_config(identity)?, listen).context("binding endpoint")
 }
 

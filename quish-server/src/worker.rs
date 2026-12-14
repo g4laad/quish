@@ -80,7 +80,7 @@ pub fn run() -> Result<()> {
         );
 
         // TLS with the signing proxy (host key stays in the monitor).
-        let proxy = ProxySigningKey::new(sign_stream, scheme);
+        let proxy = ProxySigningKey::new(sign_stream, scheme)?;
         let certified = CertifiedKey::new(vec![cert_der], Arc::new(proxy));
         let sc = crate::transport::server_config(certified)?;
         let runtime = quinn::default_runtime().context("no async runtime for quinn")?;

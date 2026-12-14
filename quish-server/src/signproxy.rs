@@ -9,6 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use anyhow::{Context, ensure};
 use rustls::sign::{Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
@@ -31,7 +32,6 @@ struct Job {
 pub struct ProxySigningKey {
     jobs: mpsc::Sender<Job>,
     scheme: SignatureScheme,
-    algorithm: SignatureAlgorithm,
     timeout: Duration,
 }
 
@@ -44,24 +44,36 @@ impl fmt::Debug for ProxySigningKey {
 }
 
 impl ProxySigningKey {
-    /// `stream` is the worker's end of the signing socket.
-    pub fn new(stream: UnixStream, scheme: SignatureScheme) -> Self {
+    /// Check the monitor's fixed scheme against the public handoff before
+    /// advertising the certificate to any peer.
+    pub fn new(stream: UnixStream, scheme: SignatureScheme) -> anyhow::Result<Self> {
         Self::with_timeout(stream, scheme, SIGN_TIMEOUT)
     }
 
-    pub(crate) fn with_timeout(
-        stream: UnixStream,
+    fn with_timeout(
+        mut stream: UnixStream,
         scheme: SignatureScheme,
         timeout: Duration,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            matches!(
+                scheme,
+                SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384
+            ),
+            "unsupported host signature scheme {scheme:?}"
+        );
+        // Bound both this initial read and subsequent signing round-trips.
+        stream.set_read_timeout(Some(timeout))?;
+        let announced = ipc::sign_read::<u16>(&mut stream)?.context("missing signing scheme")?;
+        ensure!(
+            SignatureScheme::from(announced) == scheme,
+            "monitor signing scheme disagrees with worker handoff"
+        );
+
         let (tx, rx) = mpsc::channel::<Job>();
-        // Bound the socket read so a hung monitor can't block the signing thread
-        // (and, via the reply channel, the reactor) forever.
-        let _ = stream.set_read_timeout(Some(timeout));
         std::thread::spawn(move || {
-            let mut stream = stream;
             while let Ok(job) = rx.recv() {
-                match sign_once(&mut stream, &job.message) {
+                match sign_once(&mut stream, job.message) {
                     SignOutcome::Signed(sig) => {
                         let _ = job.reply.send(Some(sig));
                     }
@@ -77,12 +89,11 @@ impl ProxySigningKey {
                 }
             }
         });
-        Self {
+        Ok(Self {
             jobs: tx,
             scheme,
-            algorithm: algorithm_of(scheme),
             timeout,
-        }
+        })
     }
 }
 
@@ -99,15 +110,8 @@ enum SignOutcome {
     Broken,
 }
 
-fn sign_once(stream: &mut UnixStream, message: &[u8]) -> SignOutcome {
-    if ipc::sign_write(
-        stream,
-        &SignRequest {
-            message: message.to_vec(),
-        },
-    )
-    .is_err()
-    {
+fn sign_once(stream: &mut UnixStream, message: Vec<u8>) -> SignOutcome {
+    if ipc::sign_write(stream, &SignRequest { message }).is_err() {
         return SignOutcome::Broken;
     }
     match ipc::sign_read::<SignResponse>(stream) {
@@ -129,7 +133,7 @@ impl SigningKey for ProxySigningKey {
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
-        self.algorithm
+        SignatureAlgorithm::ECDSA
     }
 }
 
@@ -168,52 +172,37 @@ impl Signer for ProxySigner {
     }
 }
 
-/// Map a signature scheme to its algorithm (only the schemes we might advertise).
-fn algorithm_of(scheme: SignatureScheme) -> SignatureAlgorithm {
-    match u16::from(scheme) {
-        0x0807 => SignatureAlgorithm::ED25519,
-        0x0403 | 0x0503 | 0x0603 => SignatureAlgorithm::ECDSA,
-        _ => SignatureAlgorithm::RSA,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::SignatureScheme;
-    use std::time::{Duration, Instant};
+    use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384};
+    use std::time::Instant;
 
     #[test]
-    fn sign_returns_signature_on_monitor_reply() {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        // Fake monitor: read the request, reply with a fixed signature.
-        let monitor = std::thread::spawn(move || {
-            let mut s = theirs;
-            let _req = ipc::sign_read::<SignRequest>(&mut s).unwrap().unwrap();
-            ipc::sign_write(&mut s, &SignResponse::Signature(vec![1, 2, 3, 4])).unwrap();
-        });
-        let key =
-            ProxySigningKey::with_timeout(ours, SignatureScheme::ED25519, Duration::from_secs(5));
-        let signer = key
-            .choose_scheme(&[SignatureScheme::ED25519])
-            .expect("scheme offered");
-        assert_eq!(signer.sign(b"hello").unwrap(), vec![1, 2, 3, 4]);
-        monitor.join().unwrap();
+    fn rejects_scheme_disagreement_before_signing() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ipc::sign_write(&mut theirs, &u16::from(ECDSA_NISTP384_SHA384)).unwrap();
+        let err = ProxySigningKey::new(ours, ECDSA_NISTP256_SHA256).unwrap_err();
+        assert!(err.to_string().contains("disagrees"));
+    }
+
+    #[test]
+    fn rejects_unsupported_scheme_even_when_both_sides_agree() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ipc::sign_write(&mut theirs, &u16::from(SignatureScheme::ED25519)).unwrap();
+        let err = ProxySigningKey::new(ours, SignatureScheme::ED25519).unwrap_err();
+        assert!(err.to_string().contains("unsupported"));
     }
 
     #[test]
     fn sign_times_out_when_monitor_never_replies() {
-        let (ours, _theirs) = UnixStream::pair().unwrap();
-        // `_theirs` is held but never answers -> the round-trip must time out
-        // instead of blocking forever.
-        let key = ProxySigningKey::with_timeout(
-            ours,
-            SignatureScheme::ED25519,
-            Duration::from_millis(150),
-        );
-        let signer = key
-            .choose_scheme(&[SignatureScheme::ED25519])
-            .expect("scheme offered");
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        // Announce the scheme, then leave the signing request unanswered.
+        ipc::sign_write(&mut theirs, &u16::from(ECDSA_NISTP384_SHA384)).unwrap();
+        let key =
+            ProxySigningKey::with_timeout(ours, ECDSA_NISTP384_SHA384, Duration::from_millis(150))
+                .unwrap();
+        let signer = key.choose_scheme(&[ECDSA_NISTP384_SHA384]).unwrap();
         let start = Instant::now();
         let err = signer.sign(b"hello").unwrap_err();
         assert!(

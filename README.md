@@ -81,13 +81,21 @@ quish "$USER@127.0.0.1:4433"                              # interactive shell
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin quish
 sudo mkdir -p /run/quishd
 sudo install -m644 dist/pam.d/quish /etc/pam.d/quish
+# New installations only. Keep both existing files on upgrade.
+sudo install -d -m700 /var/lib/quishd
+sudo quishd --provision-host-key /var/lib/quishd/host_key.der
 sudo quishd --listen 127.0.0.1:4433 \
      --privsep-user quish --privsep-dir /run/quishd \
-     --host-key /var/lib/quishd/host_key.der    # persist the host key
+     --host-key /var/lib/quishd/host_key.der
 ```
 
-Pass `--host-key <path>` to persist the host identity; without it the key is
-ephemeral and clients see a host-key mismatch after every restart.
+Production **requires** an existing PKCS#8 DER private key (0400 or 0600) and
+matching DER certificate (`host_key.crt` here). Keep both and their directory
+root-owned, with no group or other writes. Provision before enabling the packaged
+service. New pairs and ephemeral dev certificates use ECDSA P-384/SHA-384;
+existing P-256/SHA-256 pairs keep their pins. Startup never creates or repairs
+files. After an interrupted installation, recover the original pair from trusted
+backup or provision under a different basename and authorize it separately.
 
 Instead of flags you can use a TOML config (`quishd --config /etc/quish/server.toml`,
 see `dist/server.toml`); any CLI flag overrides the file. Privileged ports (`<1024`)
@@ -103,8 +111,40 @@ work — the worker binds while still root, then drops privileges.
   `~/.ssh/authorized_keys`) and connect with
   `quish -i ~/.config/quish/id_ed25519 user@host`. ed25519 only.
 
-Server identity is verified against the web PKI, else pinned trust-on-first-use in
-`~/.config/quish/known_hosts` (hard-fail on mismatch).
+### Server trust and rotation
+
+An explicit `~/.config/quish/known_hosts` pin overrides Web PKI, even for a
+publicly valid replacement. Without a pin, Web PKI or interactive first-use
+approval is required. For automation, pre-pin the exact resolved `host:port`
+(bracket IPv6). Obtain the 64-character SHA-256 digest from provisioning output
+or `sha256sum host_key.crt` over an **independent authenticated channel**.
+It covers the entire DER certificate: reissuing with the same key changes it.
+Use the hostname after config alias expansion. Existing `host:port digest`
+entries remain valid. Keep the file and its directory non-writable by group
+and others; avoid symlinks and duplicate entries. Upgrade clients before rotation.
+
+```sh
+quish known-hosts add example.org:4433 "$OLD"
+```
+
+For a planned rotation, provision a separate pair (e.g. `next.der` and
+`next.crt`), independently verify its digest as `NEW`, then on each client:
+
+```sh
+quish known-hosts list
+quish known-hosts rotate example.org:4433 "$OLD" "$NEW" --window-secs 3600
+# Switch the server's --host-key to next.der and restart.
+quish user@example.org:4433 true
+quish known-hosts retire example.org:4433 "$OLD" "$NEW"
+```
+
+The overlap is 1–604800 seconds. Only the new pin works after the deadline;
+retirement requires a successful fresh login with it. `known-hosts list` shows
+the old and new pins, start (Unix nanoseconds), expiry (Unix seconds), and
+`pending` or `verified` login status. Roll back only to a
+still-trusted, uncompromised pair during overlap. On unexpected changes, stop
+and verify the deployment through the management channel. Never clear trust to
+accept a replacement. User keys and account policy are independent of rotation.
 
 ### Two-factor (TOTP)
 

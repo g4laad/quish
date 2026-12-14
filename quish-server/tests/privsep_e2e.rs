@@ -34,6 +34,14 @@ fn fresh_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 /// Pull a `127.0.0.1:PORT` token out of a log line, tolerating a wrapper like
 /// `addr=Some(127.0.0.1:49873)`.
 fn extract_addr(line: &str) -> Option<SocketAddr> {
@@ -101,7 +109,19 @@ impl PrivsepServer {
         // Privsep mode: no --dev-insecure-user. The monitor binds and re-execs
         // the worker, which logs the resolved listen address on inherited
         // stdout (transport.rs), exactly like dev mode.
-        let mut child = Command::new(&quishd)
+        let dir = private_dir();
+        let mut daemon = Command::new(&quishd);
+        if !extra.contains(&"--host-key") {
+            let path = dir.path().join("host.der");
+            let provision = Command::new(&quishd)
+                .arg("--provision-host-key")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(provision.status.success(), "{provision:?}");
+            daemon.arg("--host-key").arg(path);
+        }
+        let mut child = daemon
             .args([
                 "--listen",
                 "127.0.0.1:0",
@@ -159,17 +179,21 @@ impl PrivsepServer {
     }
 
     /// Seed a fresh client `$HOME` with `known_hosts` pre-trusting this server's
-    /// ephemeral cert, returning the home dir. Callers that drive the client
+    /// host cert, returning the home dir. Callers that drive the client
     /// directly (PTY scenarios) reuse this instead of `run_client`.
     fn client_home(&self) -> PathBuf {
         let home = fresh_temp_dir("quish-client-home");
-        let kh_dir = home.join(".config/quish");
-        std::fs::create_dir_all(&kh_dir).unwrap();
-        std::fs::write(
-            kh_dir.join("known_hosts"),
-            format!("{} {}\n", self.addr, self.fingerprint),
-        )
-        .unwrap();
+        let output = Command::new(quish_client())
+            .env("HOME", &home)
+            .args([
+                "known-hosts",
+                "add",
+                &self.addr.to_string(),
+                &self.fingerprint,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
         home
     }
 }
@@ -235,7 +259,7 @@ fn exec_runs_command_and_returns_output_privsep() {
 #[test]
 #[ignore]
 fn hybrid_login_preserves_existing_host_certificate_under_seccomp() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     for args in [
         &[
             "genpkey",
@@ -274,6 +298,8 @@ fn hybrid_login_preserves_existing_host_certificate_under_seccomp() {
     }
     let key = dir.path().join("host.key");
     let cert = dir.path().join("host.crt");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o644)).unwrap();
     let original = std::fs::read(&cert).unwrap();
     let server = PrivsepServer::start_with_args(&["--host-key", key.to_str().unwrap()]);
     assert_eq!(server.fingerprint, quish_proto::cert_fingerprint(&original));

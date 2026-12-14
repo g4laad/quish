@@ -16,13 +16,13 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use rustix::process;
-use rustls::SignatureScheme;
 use tokio_seqpacket::UnixSeqpacketListener;
 use tracing::info;
 
 use crate::ipc;
 use control::serve_control;
 use identity::{build_registry, host_identity};
+pub(crate) use identity::{generate_identity, provision};
 pub(crate) use sessions::supervise_child;
 use signing::spawn_sign_thread;
 
@@ -32,7 +32,7 @@ pub struct Config {
     pub path: String,
     pub chroot_dir: String,
     pub worker_user: String,
-    pub host_key: Option<PathBuf>,
+    pub host_key: PathBuf,
     pub max_auth_fails: u32,
     pub allow_forward: bool,
     pub allow_remote_forward: bool,
@@ -42,20 +42,13 @@ pub struct Config {
     pub oidc: Option<quish_auth::oidc::OidcConfig>,
 }
 
-/// Run the monitor: generate the host key, wire up sockets, launch the worker,
+/// Run the monitor: load the host key, wire up sockets, launch the worker,
 /// and serve RPCs until it exits.
 pub fn run(cfg: Config) -> Result<()> {
-    // Host identity: self-signed ECDSA P-256 (client pins via TOFU). The key lives
-    // here only — the worker gets the cert and a signing proxy.
-    let (cert_der, key_der) = host_identity(cfg.host_key.as_deref())?;
-    let signing_key = quish_tls::PROVIDER
-        .key_provider
-        .load_private_key(key_der)
-        .context("loading host signing key")?;
-    let scheme = SignatureScheme::ECDSA_NISTP256_SHA256;
-
-    let fingerprint = quish_proto::cert_fingerprint(&cert_der);
-    info!(%fingerprint, "host certificate SHA-256 (pin as: localhost:PORT <fingerprint>)");
+    let identity = host_identity(&cfg.host_key)?;
+    let scheme = identity.signer.scheme();
+    let fingerprint = quish_proto::cert_fingerprint(&identity.cert);
+    info!(%fingerprint, ?scheme, "host certificate SHA-256");
 
     // Root-only socket dir: a sibling of the chroot dir so it isn't exposed inside
     // the chroot. Created exclusively (fails if it already exists) so a local
@@ -67,7 +60,7 @@ pub fn run(cfg: Config) -> Result<()> {
 
     // Signing channel: blocking UnixListener; a thread signs with the host key.
     let sign_listener = UnixListener::bind(&sign_path).context("bind sign socket")?;
-    spawn_sign_thread(sign_listener, signing_key, scheme);
+    spawn_sign_thread(sign_listener, identity.signer);
 
     // Auth registry (pubkey per-user; PAM when compiled in).
     let registry = build_registry(cfg.totp, cfg.policy, cfg.oidc);
@@ -97,7 +90,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 cfg.allow_remote_forward.to_string(),
             )
             .env(ipc::ENV_NO_SECCOMP, cfg.no_seccomp.to_string())
-            .env(ipc::ENV_CERT, BASE64_STANDARD.encode(&cert_der))
+            .env(ipc::ENV_CERT, BASE64_STANDARD.encode(identity.cert))
             .spawn()
             .context("spawning worker")?;
         info!(pid = worker.id(), "worker started");

@@ -1,11 +1,9 @@
 //! Rate-limited host-key signing for the worker.
 
-use std::os::unix::net::UnixListener;
-use std::sync::Arc;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use rustls::SignatureScheme;
-use rustls::sign::SigningKey;
+use rustls::sign::Signer;
 use tracing::{info, warn};
 
 use crate::ipc::{self, SignRequest, SignResponse};
@@ -58,62 +56,159 @@ impl SignThrottle {
     }
 }
 
-/// Blocking signing loop: proxy each worker signature request to the host key. The
-/// scheme is pinned to `scheme` (the monitor's choice) — the worker cannot select it.
-/// A token bucket bounds oracle-abuse throughput and every refusal is logged.
-pub(super) fn spawn_sign_thread(
-    listener: UnixListener,
-    key: Arc<dyn SigningKey>,
-    scheme: SignatureScheme,
-) {
+/// Reconnecting the worker must not reset the rate limit or change the signer.
+pub(super) fn spawn_sign_thread(listener: UnixListener, signer: Box<dyn Signer>) {
     std::thread::spawn(move || {
-        let mut throttle = SignThrottle::new();
-        let mut signed: u64 = 0;
-        // One worker -> one sign connection; loop to tolerate reconnects.
-        for conn in listener.incoming() {
-            let Ok(mut stream) = conn else { continue };
-            loop {
-                let req: SignRequest = match ipc::sign_read(&mut stream) {
-                    Ok(Some(r)) => r,
-                    _ => break,
-                };
-                let resp = if !throttle.allow(Instant::now()) {
-                    warn!(
-                        "host-key signing rate limit exceeded; refusing (possible worker compromise)"
-                    );
-                    SignResponse::Failed
-                } else {
-                    match sign_with(&key, scheme, &req.message) {
-                        Some(sig) => {
-                            signed += 1;
-                            if signed.is_multiple_of(SIGN_AUDIT_INTERVAL) {
-                                info!(signed, "host-key signatures served (audit)");
-                            }
-                            SignResponse::Signature(sig)
-                        }
-                        None => SignResponse::Failed,
-                    }
-                };
-                if ipc::sign_write(&mut stream, &resp).is_err() {
-                    break;
-                }
+        let mut service = SigningService::new(signer);
+        for stream in listener.incoming().flatten() {
+            if let Err(error) = service.serve(stream) {
+                warn!(%error, "host-key signing connection failed");
             }
         }
     });
 }
 
-fn sign_with(
-    key: &Arc<dyn SigningKey>,
-    scheme: SignatureScheme,
-    message: &[u8],
-) -> Option<Vec<u8>> {
-    let signer = key.choose_scheme(&[scheme])?;
-    signer.sign(message).ok()
+struct SigningService {
+    signer: Box<dyn Signer>,
+    throttle: SignThrottle,
+    signed: u64,
+}
+
+impl SigningService {
+    fn new(signer: Box<dyn Signer>) -> Self {
+        Self {
+            signer,
+            throttle: SignThrottle::new(),
+            signed: 0,
+        }
+    }
+
+    fn serve(&mut self, mut stream: UnixStream) -> anyhow::Result<()> {
+        ipc::sign_write(&mut stream, &u16::from(self.signer.scheme()))?;
+        while let Some(req) = ipc::sign_read::<SignRequest>(&mut stream)? {
+            ipc::sign_write(&mut stream, &self.sign(&req.message))?;
+        }
+        Ok(())
+    }
+
+    fn sign(&mut self, message: &[u8]) -> SignResponse {
+        if !self.throttle.allow(Instant::now()) {
+            warn!("host-key signing rate limit exceeded; refusing (possible worker compromise)");
+            return SignResponse::Failed;
+        }
+        if !is_server_certificate_verify(message) {
+            warn!("refusing invalid TLS server CertificateVerify input");
+            return SignResponse::Failed;
+        }
+        let Ok(signature) = self.signer.sign(message) else {
+            warn!("host-key signing failed");
+            return SignResponse::Failed;
+        };
+        self.signed += 1;
+        if self.signed.is_multiple_of(SIGN_AUDIT_INTERVAL) {
+            info!(signed = self.signed, "host-key signatures served (audit)");
+        }
+        SignResponse::Signature(signature)
+    }
+}
+
+/// RFC 8446 §4.4.3: restrict the worker to the TLS 1.3 server signing context.
+/// The cipher suite, not the host key, selects the transcript hash (SHA-256/384).
+fn is_server_certificate_verify(message: &[u8]) -> bool {
+    message
+        .strip_prefix(&[b' '; 64])
+        .and_then(|rest| rest.strip_prefix(b"TLS 1.3, server CertificateVerify\0"))
+        .is_some_and(|hash| matches!(hash.len(), 32 | 48))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signproxy::ProxySigningKey;
+    use crate::transport::tls_tests::handshake;
+    use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384};
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::sign::{CertifiedKey, SigningKey};
+    use std::sync::Arc;
+
+    #[test]
+    fn proxy_completes_verified_tls_handshakes_on_both_curves() {
+        for (algorithm, scheme, other) in [
+            (
+                &rcgen::PKCS_ECDSA_P256_SHA256,
+                ECDSA_NISTP256_SHA256,
+                ECDSA_NISTP384_SHA384,
+            ),
+            (
+                &rcgen::PKCS_ECDSA_P384_SHA384,
+                ECDSA_NISTP384_SHA384,
+                ECDSA_NISTP256_SHA256,
+            ),
+        ] {
+            let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let key_der = PrivatePkcs8KeyDer::from(key.serialize_der());
+            let signer = quish_tls::PROVIDER
+                .key_provider
+                .load_private_key(key_der.into())
+                .unwrap()
+                .choose_scheme(&[scheme])
+                .unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+            let verifier = WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                quish_tls::PROVIDER.clone(),
+            )
+            .build()
+            .unwrap();
+            let client = quish_tls::client(verifier).unwrap();
+
+            let (monitor, worker) = UnixStream::pair().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || SigningService::new(signer).serve(monitor).unwrap());
+                let proxy = ProxySigningKey::new(worker, scheme).unwrap();
+                assert!(proxy.choose_scheme(&[other]).is_none());
+                // A refusal must not poison the next legitimate handshake.
+                let signer = proxy.choose_scheme(&[other, scheme]).unwrap();
+                assert_eq!(signer.scheme(), scheme);
+                assert!(signer.sign(b"not a TLS handshake").is_err());
+
+                let identity = CertifiedKey::new(vec![cert.into()], Arc::new(proxy));
+                let server = quish_tls::server(identity).unwrap();
+                assert_eq!(
+                    handshake(Arc::new(client), Arc::new(server)),
+                    rustls::HandshakeKind::Full
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn certificate_verify_requires_server_context_and_exact_transcript_hash() {
+        let mut message = vec![b' '; 64];
+        message.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        let prefix_len = message.len();
+        for len in [0, 31, 32, 33, 47, 48, 49, 64] {
+            message.resize(prefix_len + len, 0xab);
+            assert_eq!(
+                is_server_certificate_verify(&message),
+                matches!(len, 32 | 48)
+            );
+        }
+        message.truncate(prefix_len + 32);
+        for index in 0..prefix_len {
+            message[index] ^= 1;
+            assert!(!is_server_certificate_verify(&message), "byte {index}");
+            message[index] ^= 1;
+        }
+        message[73..79].copy_from_slice(b"client");
+        assert!(!is_server_certificate_verify(&message));
+    }
 
     #[test]
     fn sign_throttle_allows_burst_then_refuses() {

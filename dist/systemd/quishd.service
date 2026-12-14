@@ -10,6 +10,7 @@ Wants=network-online.target
 # worker, which chroots to RuntimeDirectory, setuids to `quish`, and sets
 # no_new_privs on itself — so the network-facing process is unprivileged.
 Type=simple
+# Before the first start only, provision the pair as described in server.toml.
 ExecStart=/usr/bin/quishd --listen [::]:443 --privsep-user quish --privsep-dir /run/quishd --host-key /var/lib/quishd/host_key.der
 User=root
 RuntimeDirectory=quishd

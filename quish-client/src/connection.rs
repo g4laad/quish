@@ -1,6 +1,6 @@
 //! One QUIC connection, its HTTP/3 driver and the credentials bound to it.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -9,11 +9,12 @@ use http::{HeaderValue, Request, StatusCode};
 use quish_proto::{Capabilities, ChannelOpen};
 use tracing::info;
 
-use crate::{ChannelWriter, RecvHalf, Target, connect};
+use crate::{ChannelWriter, RecvHalf, Target, connect, known_hosts::Host};
 
 /// Borrowed by each operation. Only an in-flight CONNECT needs a request clone.
 pub(crate) struct Connection {
     transport: quinn::Connection,
+    host: Arc<Host>,
     requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     request: Request<()>,
 }
@@ -31,7 +32,8 @@ pub(crate) async fn run(
         .next()
         .with_context(|| format!("no address for {host_key}"))?;
     let uri = format!("https://{host_key}{}", target.path);
-    let endpoint = connect::endpoint(host_key)?;
+    let host = Arc::new(Host::for_target(&host_key)?);
+    let endpoint = connect::endpoint(host.clone())?;
     let transport = endpoint
         .connect(addr, &target.host)
         .context("starting connection")?
@@ -46,11 +48,12 @@ pub(crate) async fn run(
         .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
     let authorization = build_authorization(&target.user, identity, &binding)?;
     let request = build_connect_request(uri, authorization)?;
-    run_h3(transport, request, operation).await
+    run_h3(transport, host, request, operation).await
 }
 
 async fn run_h3(
     transport: quinn::Connection,
+    host: Arc<Host>,
     request: Request<()>,
     operation: impl AsyncFnOnce(&Connection) -> Result<i32>,
 ) -> Result<i32> {
@@ -61,6 +64,7 @@ async fn run_h3(
         .context("h3 handshake")?;
     let connection = Connection {
         transport,
+        host,
         requests,
         request,
     };
@@ -99,6 +103,8 @@ impl Connection {
         let mut answer = None;
         for round in 0..=MAX_CHALLENGE_ROUNDS {
             let req = channel_request(&self.request, answer.take(), requested);
+            // A password or challenge prompt may outlast the rotation window.
+            let pending = self.host.before_login()?;
             let mut stream = requests
                 .send_request(req)
                 .await
@@ -110,6 +116,9 @@ impl Connection {
             match resp.status() {
                 StatusCode::OK => {
                     let caps = negotiate(requested, resp.headers())?;
+                    if let Some(login) = pending {
+                        login.confirm()?;
+                    }
                     info!("session authenticated");
                     let (send, recv) = stream.split();
                     let mut writer = ChannelWriter::new(send);

@@ -59,6 +59,23 @@ struct DevServer {
 }
 
 impl DevServer {
+    fn seed_pin(&self, home: &Path) {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let dir = home.join(".config/quish");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("known_hosts"))
+            .unwrap();
+        writeln!(file, "{} {}", self.addr, self.fingerprint).unwrap();
+    }
+
     fn start(user: &str) -> DevServer {
         Self::start_with_args(user, &[])
     }
@@ -245,13 +262,7 @@ fn run_client(server: &DevServer, args: &[&str], password: Option<&str>) -> Outp
     // Pre-trust the dev server's ephemeral cert: the client now prompts on the
     // controlling terminal for unknown host keys (StrictHostKeyChecking=ask), so
     // seed known_hosts to keep these non-interactive runs from blocking.
-    let kh_dir = home.join(".config/quish");
-    std::fs::create_dir_all(&kh_dir).unwrap();
-    std::fs::write(
-        kh_dir.join("known_hosts"),
-        format!("{} {}\n", server.addr, server.fingerprint),
-    )
-    .unwrap();
+    server.seed_pin(&home);
     let mut cmd = Command::new(&quish);
     cmd.args(args).env("HOME", &home);
     if let Some(p) = password {
@@ -427,6 +438,60 @@ fn cp_rejects_two_remote_or_two_local() {
 }
 
 #[test]
+fn production_refuses_to_start_without_a_persistent_identity() {
+    let output = Command::new(env!("CARGO_BIN_EXE_quishd")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --host-key"));
+}
+
+#[test]
+#[ignore]
+fn rotation_requires_a_fresh_authenticated_login_to_the_new_certificate() {
+    let server = DevServer::start("testuser");
+    let host = server.addr.to_string();
+    let target = format!("testuser@{host}");
+    let old = "ab".repeat(32);
+    let new = &server.fingerprint;
+    let home = tempfile::tempdir().unwrap();
+    let client = PathBuf::from(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish");
+    let run = |args: &[&str], success: bool| {
+        // Detach from any controlling terminal: unknown certificates must not
+        // receive a password or prompt the developer running the test.
+        let output = Command::new("setsid")
+            .arg("--wait")
+            .arg(&client)
+            .args(args)
+            .env("HOME", home.path())
+            .env("QUISH_PASSWORD", "test")
+            .env_remove("QUISH_OIDC_TOKEN")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{args:?}: {output:?}");
+    };
+    run(&[&target, "true"], false);
+    run(&["known-hosts", "add", &host, &old], true);
+    run(&[&target, "true"], false);
+    run(
+        &[
+            "known-hosts",
+            "rotate",
+            &host,
+            &old,
+            new,
+            "--window-secs",
+            "3600",
+        ],
+        true,
+    );
+    let retire = ["known-hosts", "retire", &host, &old, new];
+    run(&[&format!("wronguser@{host}"), "true"], false);
+    run(&retire, false);
+    run(&[&target, "true"], true);
+    run(&retire, true);
+    run(&[&target, "true"], true);
+}
+
+#[test]
 #[ignore]
 fn exec_runs_command_and_returns_output() {
     let server = DevServer::start("testuser");
@@ -480,13 +545,7 @@ fn run_client_child(server: &DevServer, args: &[&str], password: Option<&str>) -
     }
 
     let home = fresh_temp_dir("quish-client-home");
-    let kh_dir = home.join(".config/quish");
-    std::fs::create_dir_all(&kh_dir).unwrap();
-    std::fs::write(
-        kh_dir.join("known_hosts"),
-        format!("{} {}\n", server.addr, server.fingerprint),
-    )
-    .unwrap();
+    server.seed_pin(&home);
     let mut cmd = Command::new(&quish);
     cmd.args(args)
         .env("HOME", &home)
@@ -843,13 +902,7 @@ fn run_client_2fa(
         );
     }
     let home = fresh_temp_dir("quish-client-home");
-    let kh_dir = home.join(".config/quish");
-    std::fs::create_dir_all(&kh_dir).unwrap();
-    std::fs::write(
-        kh_dir.join("known_hosts"),
-        format!("{} {}\n", server.addr, server.fingerprint),
-    )
-    .unwrap();
+    server.seed_pin(&home);
     let mut cmd = Command::new(&quish);
     cmd.args(args)
         .env("HOME", &home)
@@ -1061,13 +1114,7 @@ fn config_alias_connects() {
     // Client home with the dev server's ephemeral cert pre-trusted (TOFU seed),
     // so the non-interactive run does not block on an unknown-host prompt.
     let home = fresh_temp_dir("quish-client-home");
-    let kh_dir = home.join(".config/quish");
-    std::fs::create_dir_all(&kh_dir).unwrap();
-    std::fs::write(
-        kh_dir.join("known_hosts"),
-        format!("{} {}\n", server.addr, server.fingerprint),
-    )
-    .unwrap();
+    server.seed_pin(&home);
 
     // A config aliasing `devbox` to the spawned server's host/port + user.
     let cfg_path = home.join("config.toml");
@@ -1120,13 +1167,7 @@ fn cp_honors_host_block_path() {
     // Client home: pre-trust the dev server's ephemeral cert (TOFU seed) so the
     // non-interactive run does not block on an unknown-host prompt.
     let home = fresh_temp_dir("quish-cp-path-home");
-    let kh_dir = home.join(".config/quish");
-    std::fs::create_dir_all(&kh_dir).unwrap();
-    std::fs::write(
-        kh_dir.join("known_hosts"),
-        format!("{} {}\n", server.addr, server.fingerprint),
-    )
-    .unwrap();
+    server.seed_pin(&home);
 
     // Config aliasing `cpbox` to the server, INCLUDING the custom secret path.
     let cfg_path = home.join("config.toml");
@@ -1244,13 +1285,7 @@ fn run_client_oidc(server: &DevServer, args: &[&str], token: &str) -> (Output, D
         "quish client binary not found; run `cargo build --workspace` first"
     );
     let home = fresh_temp_dir("quish-client-home");
-    let kh_dir = home.join(".config/quish");
-    std::fs::create_dir_all(&kh_dir).unwrap();
-    std::fs::write(
-        kh_dir.join("known_hosts"),
-        format!("{} {}\n", server.addr, server.fingerprint),
-    )
-    .unwrap();
+    server.seed_pin(&home);
     let mut cmd = Command::new(&quish);
     cmd.args(args)
         .env("HOME", &home)

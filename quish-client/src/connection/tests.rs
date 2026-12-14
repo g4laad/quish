@@ -1,10 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use http::Response;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use tokio::time::timeout;
 
 use super::*;
+use crate::known_hosts::Action;
 
 fn request() -> Request<()> {
     build_connect_request(
@@ -136,9 +137,20 @@ type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Byte
 struct Peer {
     transport: quinn::Connection,
     requests: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    home: tempfile::TempDir,
+    fingerprint: String,
 }
 
 impl Peer {
+    fn retire(&self) -> Result<()> {
+        Action::Retire {
+            host: "localhost:4433".into(),
+            old_sha256: quish_proto::cert_fingerprint(b"previous"),
+            new_sha256: self.fingerprint.clone(),
+        }
+        .apply(&self.home.path().join("known_hosts"))
+    }
+
     async fn accept(&mut self) -> RequestStream {
         let resolver = self.requests.accept().await.unwrap().unwrap();
         let (req, stream) = resolver.resolve_request().await.unwrap();
@@ -161,22 +173,46 @@ impl Peer {
 }
 
 /// Private loopback CA and ephemeral endpoints; no process-wide TOFU or auth state.
-async fn pair() -> (quinn::Connection, Peer) {
+async fn pair() -> (quinn::Connection, Arc<Host>, Peer) {
+    pair_with_rotation(false).await
+}
+
+async fn pair_with_rotation(rotate: bool) -> (quinn::Connection, Arc<Host>, Peer) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let path = home.path().join("known_hosts");
+    let fingerprint = quish_proto::cert_fingerprint(&der);
+    let name = "localhost:4433";
+    if rotate {
+        let old = quish_proto::cert_fingerprint(b"previous");
+        Action::Add {
+            host: name.into(),
+            sha256: old.clone(),
+        }
+        .apply(&path)
+        .unwrap();
+        Action::Rotate {
+            host: name.into(),
+            old_sha256: old,
+            new_sha256: fingerprint.clone(),
+            window_secs: 300,
+        }
+        .apply(&path)
+        .unwrap();
+    }
+    let host = Arc::new(Host::new(path, name).unwrap());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(der.clone()).unwrap();
     let identity =
         rustls::sign::CertifiedKey::from_der(vec![der], key.into(), &quish_tls::PROVIDER).unwrap();
     let server_tls = quish_tls::server(identity).unwrap();
-    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        quish_tls::PROVIDER.clone(),
-    )
-    .build()
-    .unwrap();
-    let client_tls = quish_tls::client(verifier).unwrap();
+    let client_tls = connect::client_tls(host.clone(), roots).unwrap();
     let server = quinn::Endpoint::server(
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap())),
         "127.0.0.1:0".parse().unwrap(),
@@ -199,18 +235,48 @@ async fn pair() -> (quinn::Connection, Peer) {
         .unwrap();
     (
         client.unwrap(),
+        host,
         Peer {
             transport,
             requests,
+            home,
+            fingerprint,
         },
     )
 }
 
 #[tokio::test]
+async fn changed_pin_after_tls_blocks_connect_before_credentials() {
+    timeout(DEADLINE, async {
+        let (transport, host, peer) = pair().await;
+        Action::Add {
+            host: "localhost:4433".into(),
+            sha256: quish_proto::cert_fingerprint(b"approved instead"),
+        }
+        .apply(&peer.home.path().join("known_hosts"))
+        .unwrap();
+        let client = run_h3(transport, host, request(), async |conn| {
+            conn.open_channel(&ChannelOpen::RemoteForwardData { conn_ref: 1 })
+                .await?;
+            Ok(0)
+        });
+        let (result, ()) = tokio::join!(client, peer.expect_clean_close());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("host key mismatch")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn rejected_open_still_joins_the_driver() {
     timeout(DEADLINE, async {
-        let (transport, mut peer) = pair().await;
-        let client = run_h3(transport, request(), async |conn| {
+        let (transport, host, mut peer) = pair_with_rotation(true).await;
+        let client = run_h3(transport, host, request(), async |conn| {
             conn.open_channel(&ChannelOpen::RemoteForwardData { conn_ref: 1 })
                 .await?;
             Ok(0)
@@ -231,6 +297,7 @@ async fn rejected_open_still_joins_the_driver() {
         };
         let (result, ()) = tokio::join!(client, server);
         assert_eq!(result.unwrap_err().to_string(), "authentication failed");
+        assert!(peer.retire().unwrap_err().to_string().contains("login"));
     })
     .await
     .unwrap();
@@ -239,8 +306,8 @@ async fn rejected_open_still_joins_the_driver() {
 #[tokio::test]
 async fn cancellation_while_waiting_for_connect_releases_the_transport() {
     timeout(DEADLINE, async {
-        let (transport, mut peer) = pair().await;
-        let client = run_h3(transport, request(), async |conn| {
+        let (transport, host, mut peer) = pair().await;
+        let client = run_h3(transport, host, request(), async |conn| {
             conn.open_channel(&ChannelOpen::RemoteForwardData { conn_ref: 2 })
                 .await?;
             Ok(0)
@@ -261,8 +328,9 @@ async fn cancellation_while_waiting_for_connect_releases_the_transport() {
 #[tokio::test]
 async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
     timeout(DEADLINE, async {
-        let (transport, mut peer) = pair().await;
-        let client = run_h3(transport, request(), async |conn| {
+        let (transport, host, mut peer) = pair_with_rotation(true).await;
+        assert!(peer.retire().unwrap_err().to_string().contains("login"));
+        let client = run_h3(transport, host, request(), async |conn| {
             let channel = async |conn_ref| {
                 let (mut writer, mut recv, _) = conn
                     .open_channel(&ChannelOpen::RemoteForwardData { conn_ref })
@@ -299,6 +367,7 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
         };
         let (result, ()) = tokio::join!(client, server);
         assert_eq!(result.unwrap(), 0);
+        peer.retire().unwrap();
     })
     .await
     .unwrap();
@@ -316,8 +385,8 @@ async fn failed_remote_listener_cancels_pending_data_connect_before_join() {
             lhost: "127.0.0.1".into(),
             lport: target.local_addr().unwrap().port(),
         };
-        let (transport, mut peer) = pair().await;
-        let client = run_h3(transport, request(), async |conn| {
+        let (transport, host, mut peer) = pair().await;
+        let client = run_h3(transport, host, request(), async |conn| {
             crate::run_forwarding(conn, vec![], vec![spec]).await
         });
         let server = async {
@@ -350,8 +419,8 @@ async fn failed_remote_listener_cancels_pending_data_connect_before_join() {
 async fn operation_error_takes_precedence_over_a_failing_driver() {
     timeout(DEADLINE, async {
         for fail_operation in [false, true] {
-            let (transport, peer) = pair().await;
-            let result = run_h3(transport, request(), async |conn| {
+            let (transport, host, peer) = pair().await;
+            let result = run_h3(transport, host, request(), async |conn| {
                 peer.transport.close(0x102u32.into(), b"server failure");
                 conn.closed().await;
                 if fail_operation {
