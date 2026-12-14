@@ -43,9 +43,9 @@ pub enum Credentials {
     },
     /// HTTP Bearer → signed, channel-bound pubkey token.
     SignedToken(pubkey::Token),
-    /// HTTP Bearer carrying a compact JWT (contains `.`) — OIDC. Discriminated
-    /// from pubkey tokens by dot-presence: pubkey blobs are standard base64 (no
-    /// dots), a compact JWT is three base64url segments joined by two `.`.
+    /// Explicitly tagged, channel-bound ECDSA proof.
+    P384(Box<pubkey::proof::Proof>),
+    /// HTTP Bearer carrying a compact JWT (contains `.`) — OIDC.
     Jwt(String),
 }
 
@@ -237,7 +237,11 @@ fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
         })
     } else if let Some(rest) = header.strip_prefix("Bearer ") {
         let rest = rest.trim();
-        if rest.contains('.') {
+        if let Some(encoded) = rest.strip_prefix(pubkey::proof::PREFIX) {
+            Some(Credentials::P384(Box::new(pubkey::proof::Proof::parse(
+                encoded,
+            )?)))
+        } else if rest.contains('.') {
             Some(Credentials::Jwt(rest.to_string()))
         } else {
             Some(Credentials::SignedToken(pubkey::parse_token(rest)?))

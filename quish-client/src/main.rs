@@ -42,8 +42,8 @@ struct ConnectArgs {
     /// Target as `[user@]host[:port][/path]`.
     target: Option<String>,
 
-    /// OpenSSH ed25519 private key for pubkey auth. Without it, password auth is
-    /// used (prompted, or read from `QUISH_PASSWORD`).
+    /// OpenSSH ECDSA P-384 or Ed25519 private key. Without a configured key,
+    /// password auth is used (prompted, or read from `QUISH_PASSWORD`).
     #[arg(short, long)]
     identity: Option<std::path::PathBuf>,
 
@@ -81,10 +81,14 @@ enum Command {
     /// Existing hard links keep the old contents. Check the destination before
     /// retrying an upload whose outcome is unknown.
     Cp(cp::CpArgs),
-    /// Generate an OpenSSH ed25519 identity for pubkey auth and print the
-    /// authorized_keys line to install server-side.
+    /// Generate an OpenSSH identity and print the authorized_keys line to
+    /// install on the server. Neither the private key nor its .pub file may exist.
     Keygen {
-        /// Output path. [default: ~/.config/quish/id_ed25519]
+        /// Key algorithm.
+        #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::P384)]
+        key_type: KeyType,
+        /// Private key path. Defaults to ~/.config/quish/id_ecdsa_p384
+        /// for P-384 or ~/.config/quish/id_ed25519 for Ed25519.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
         /// Key comment. [default: user@host]
@@ -97,6 +101,12 @@ enum Command {
         #[command(subcommand)]
         action: TotpAction,
     },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum KeyType {
+    P384,
+    Ed25519,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -349,18 +359,27 @@ pub(crate) fn whoami() -> String {
     std::env::var("USER").unwrap_or_else(|_| "root".into())
 }
 
-/// `quish keygen`: generate an OpenSSH ed25519 identity, write the private key
-/// (mode 0600, refusing to overwrite) and its `.pub` (mode 0644), then print the
-/// authorized_keys line and install instructions. Synchronous — no runtime.
-fn run_keygen(output: Option<std::path::PathBuf>, comment: Option<String>) -> Result<()> {
+fn run_keygen(
+    key_type: KeyType,
+    output: Option<std::path::PathBuf>,
+    comment: Option<String>,
+) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+    use quish_auth::pubkey::{KeyAlgorithm, generate_keypair};
+
+    let (algorithm, filename) = match key_type {
+        KeyType::P384 => (KeyAlgorithm::P384, "id_ecdsa_p384"),
+        KeyType::Ed25519 => (KeyAlgorithm::Ed25519, "id_ed25519"),
+    };
     let output = match output {
         Some(p) => p,
         None => {
-            let home = std::env::var("HOME").context("HOME not set")?;
-            std::path::PathBuf::from(home).join(".config/quish/id_ed25519")
+            let home = std::env::var_os("HOME").context("HOME not set")?;
+            std::path::PathBuf::from(home)
+                .join(".config/quish")
+                .join(filename)
         }
     };
     let comment = comment.unwrap_or_else(|| {
@@ -368,7 +387,7 @@ fn run_keygen(output: Option<std::path::PathBuf>, comment: Option<String>) -> Re
         format!("{}@{}", whoami(), host)
     });
 
-    let (pem, pub_line) = quish_auth::pubkey::generate_keypair(&comment)?;
+    let (pem, pub_line) = generate_keypair(&comment, algorithm)?;
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
@@ -378,27 +397,37 @@ fn run_keygen(output: Option<std::path::PathBuf>, comment: Option<String>) -> Re
             .with_context(|| format!("creating {}", parent.display()))?;
     }
 
-    // Refuse to overwrite an existing identity; the private key is mode 0600.
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&output)
-        .with_context(|| format!("creating {} (refusing to overwrite)", output.display()))?;
-    f.write_all(pem.as_bytes())
-        .with_context(|| format!("writing {}", output.display()))?;
-
-    let mut pub_os = output.clone().into_os_string();
+    let mut pub_os = output.as_os_str().to_owned();
     pub_os.push(".pub");
     let pub_path = std::path::PathBuf::from(pub_os);
-    let mut pf = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(&pub_path)
-        .with_context(|| format!("creating {}", pub_path.display()))?;
-    writeln!(pf, "{pub_line}").with_context(|| format!("writing {}", pub_path.display()))?;
+
+    // Reserve both names exclusively before writing any key material.
+    let create = |path: &std::path::Path, mode| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)
+            .with_context(|| format!("creating {} (refusing to overwrite)", path.display()))
+    };
+    let cleanup = |path: &std::path::Path| {
+        if let Err(err) = std::fs::remove_file(path) {
+            warn!("could not remove incomplete key {}: {err}", path.display());
+        }
+    };
+    let mut public = create(&pub_path, 0o644)?;
+    let mut private = create(&output, 0o600).inspect_err(|_| cleanup(&pub_path))?;
+    private
+        .write_all(pem.as_bytes())
+        .with_context(|| format!("writing {}", output.display()))
+        .and_then(|()| {
+            writeln!(public, "{pub_line}")
+                .with_context(|| format!("writing {}", pub_path.display()))
+        })
+        .inspect_err(|_| {
+            cleanup(&output);
+            cleanup(&pub_path);
+        })?;
 
     println!("{pub_line}");
     println!();
@@ -485,8 +514,12 @@ fn cli() -> Result<()> {
                 .block_on(cp::run_cp(a))?;
             std::process::exit(code);
         }
-        Some(Command::Keygen { output, comment }) => {
-            return run_keygen(output, comment);
+        Some(Command::Keygen {
+            key_type,
+            output,
+            comment,
+        }) => {
+            return run_keygen(key_type, output, comment);
         }
         Some(Command::Totp { action }) => {
             return run_totp(action);

@@ -1499,14 +1499,25 @@ fn pam_session_registers_a_pubkey_login_privsep() {
     let server = PrivsepServer::start();
     let target = format!("{user}@{}", server.addr);
 
-    // Generate an ed25519 key and install its public half as the test user's
+    // Generate a P-384 key and install its public half as the test user's
     // authorized_keys. It must be a REGULAR file (the monitor's reader uses
     // O_NOFOLLOW and refuses non-regular files); a root-created regular file is
     // fine (no ownership check), mirroring `pubkey_auth_as_root_privsep`.
-    let keypath = fresh_temp_dir("quish-userkey").join("id_ed25519");
-    let keypath_str = keypath.to_str().unwrap().to_string();
+    let keys = private_dir();
+    let keypath = keys.path().join("id_ecdsa_p384");
+    let keypath_str = keypath.to_str().unwrap();
     let keygen = Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-q", "-f", &keypath_str])
+        .args([
+            "-t",
+            "ecdsa",
+            "-b",
+            "384",
+            "-N",
+            "",
+            "-q",
+            "-f",
+            keypath_str,
+        ])
         .status()
         .expect("spawn ssh-keygen");
     assert!(keygen.success(), "ssh-keygen failed to generate a key");
@@ -1520,8 +1531,7 @@ fn pam_session_registers_a_pubkey_login_privsep() {
 
     let (out, open_during) = thread::scope(|s| {
         // Background a long-ish PUBKEY exec: `-i <key>`, NO password.
-        let bg =
-            s.spawn(|| run_client(&server, &["-i", &keypath_str, &target, "sleep", "3"], None));
+        let bg = s.spawn(|| run_client(&server, &["-i", keypath_str, &target, "sleep", "3"], None));
 
         let mut seen = open_before;
         let deadline = Instant::now() + Duration::from_secs(2);

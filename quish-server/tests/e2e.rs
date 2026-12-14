@@ -627,63 +627,121 @@ fn auth_rejects_unknown_user() {
     );
 }
 
-/// A `quish keygen`-generated identity, once its public line is installed in the
-/// server user's `authorized_keys`, authenticates a real login end to end. This
-/// exercises the full onboarding path the CLI now supports: generate → install
-/// → connect with `-i`.
-#[test]
-#[ignore]
-fn keygen_key_logs_in() {
-    let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
-    let quish = quishd.with_file_name("quish");
-    assert!(
-        quish.exists(),
-        "quish client binary not found; run `cargo build --workspace` first"
-    );
-
-    // Dev mode reads $HOME/.config/quish/authorized_keys, so give the server a
-    // controlled HOME we can seed after generating the key.
-    let server_home = fresh_temp_dir("quishd-home");
-    let key_path = server_home.join(".config/quish/id_ed25519");
-
-    // 1. Generate an identity via the client's keygen subcommand.
-    let keygen = Command::new(&quish)
-        .args(["keygen", "-o", key_path.to_str().unwrap()])
+fn keygen(home: &Path, args: &[&str]) -> String {
+    let quish = PathBuf::from(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish");
+    let out = Command::new(quish)
+        .env("HOME", home)
+        .arg("keygen")
+        .args(args)
         .output()
         .expect("spawn quish keygen");
-    assert!(keygen.status.success(), "keygen failed: {keygen:?}");
-    let pub_line = String::from_utf8_lossy(&keygen.stdout)
+    assert!(out.status.success(), "keygen failed: {out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
         .lines()
         .next()
         .expect("keygen printed a public line")
-        .to_string();
-    assert!(
-        pub_line.starts_with("ssh-ed25519 "),
-        "unexpected keygen output: {pub_line}"
-    );
+        .to_owned()
+}
 
-    // 2. Install the public line as the server user's authorized_keys.
-    let ak = server_home.join(".config/quish/authorized_keys");
-    std::fs::create_dir_all(ak.parent().unwrap()).unwrap();
-    std::fs::write(&ak, format!("{pub_line}\n")).unwrap();
-
-    // 3. Start the dev server with that HOME and log in with the generated key.
-    let server = DevServer::start_with_home("testuser", &server_home);
+fn pubkey_login(server: &DevServer, key: &Path) -> Output {
     let target = format!("testuser@{}", server.addr);
-    let output = run_client(
-        &server,
-        &["-i", key_path.to_str().unwrap(), &target, "echo", "hi"],
+    run_client(
+        server,
+        &["-i", key.to_str().unwrap(), &target, "echo", "hi"],
         None,
+    )
+}
+
+fn assert_pubkey_login(server: &DevServer, key: &Path) {
+    let out = pubkey_login(server, key);
+    assert!(out.status.success(), "login with {key:?} failed: {out:?}");
+    assert_eq!(out.stdout, b"hi\n", "unexpected stdout: {out:?}");
+}
+
+#[test]
+#[ignore]
+fn keygen_rotates_ed25519_to_p384_on_fresh_logins() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/quish");
+    let old = dir.join("id_ed25519");
+    let new = dir.join("id_ecdsa_p384");
+    let authorized = dir.join("authorized_keys");
+
+    let ed = keygen(home.path(), &["--type", "ed25519"]);
+    assert!(ed.starts_with("ssh-ed25519 "), "unexpected key: {ed}");
+    std::fs::write(&authorized, format!("{ed}\n")).unwrap();
+    let server = DevServer::start_with_home("testuser", home.path());
+    assert_pubkey_login(&server, &old);
+
+    // Keep the daemon running; every login starts a separate client and connection.
+    let p384 = keygen(home.path(), &[]);
+    assert!(
+        p384.starts_with("ecdsa-sha2-nistp384 "),
+        "unexpected key: {p384}"
+    );
+    let assert_denied = |key: &Path| {
+        let out = pubkey_login(&server, key);
+        assert!(!out.status.success(), "unauthorized login: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("authentication failed"),
+            "expected generic auth failure: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "command output leaked: {out:?}");
+    };
+    assert_denied(&new);
+    std::fs::write(&authorized, format!("{ed}\n{p384}\n")).unwrap();
+    assert_pubkey_login(&server, &old);
+    assert_pubkey_login(&server, &new);
+
+    std::fs::write(&authorized, format!("{p384}\n")).unwrap();
+    assert_denied(&old);
+    assert_pubkey_login(&server, &new);
+}
+
+#[test]
+#[ignore]
+fn keygen_p384_interoperates_with_openssh() {
+    let home = tempfile::tempdir().unwrap();
+    let key = home.path().join("quish-key");
+    let public = keygen(home.path(), &["-t", "p384", "-o", key.to_str().unwrap()]);
+    let derived = Command::new("ssh-keygen")
+        .args(["-y", "-f"])
+        .arg(&key)
+        .output()
+        .expect("spawn ssh-keygen");
+    assert!(
+        derived.status.success(),
+        "ssh-keygen -y failed: {derived:?}"
+    );
+    let line = std::str::from_utf8(&derived.stdout).unwrap();
+    assert!(
+        line.starts_with("ecdsa-sha2-nistp384 "),
+        "unexpected key: {line}"
+    );
+    // Comments are optional and aren't part of the public identity.
+    assert!(
+        line.split_whitespace()
+            .take(2)
+            .eq(public.split_whitespace().take(2)),
+        "OpenSSH derived {line:?}, Quish printed {public:?}"
     );
 
+    let imported = home.path().join("openssh-key");
+    let generated = Command::new("ssh-keygen")
+        .args(["-t", "ecdsa", "-b", "384", "-N", "", "-q", "-f"])
+        .arg(&imported)
+        .output()
+        .expect("spawn ssh-keygen");
     assert!(
-        output.status.success(),
-        "pubkey login with generated key failed: {output:?}"
+        generated.status.success(),
+        "ssh-keygen failed: {generated:?}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("hi"),
-        "unexpected stdout: {output:?}"
-    );
+    let dir = home.path().join(".config/quish");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(imported.with_extension("pub"), dir.join("authorized_keys")).unwrap();
+    let server = DevServer::start_with_home("testuser", home.path());
+    assert_pubkey_login(&server, &imported);
 }
 
 /// A throwaway loopback TCP echo server: echoes every byte back until the peer
@@ -1407,57 +1465,22 @@ fn oidc_bad_token_fails_uniformly() {
     }
 }
 
-/// Regression: enabling `[oidc]` must not eat pubkey logins. The JWT
-/// dot-discrimination only diverts `Bearer` values containing a `.`; an `-i`
-/// pubkey login against the SAME `[oidc]`-enabled server config still succeeds.
-/// Models `keygen_key_logs_in`, adding `--config`.
+/// Neither legacy nor tagged public-key proofs should be routed as OIDC tokens.
 #[test]
 #[ignore]
 fn pubkey_still_works_with_oidc_enabled() {
-    let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
-    let quish = quishd.with_file_name("quish");
-    assert!(
-        quish.exists(),
-        "quish client binary not found; run `cargo build --workspace` first"
-    );
-
-    let server_home = fresh_temp_dir("quishd-home");
-    let key_path = server_home.join(".config/quish/id_ed25519");
-
-    let keygen = Command::new(&quish)
-        .args(["keygen", "-o", key_path.to_str().unwrap()])
-        .output()
-        .expect("spawn quish keygen");
-    assert!(keygen.status.success(), "keygen failed: {keygen:?}");
-    let pub_line = String::from_utf8_lossy(&keygen.stdout)
-        .lines()
-        .next()
-        .expect("keygen printed a public line")
-        .to_string();
-
-    let ak = server_home.join(".config/quish/authorized_keys");
-    std::fs::create_dir_all(ak.parent().unwrap()).unwrap();
-    std::fs::write(&ak, format!("{pub_line}\n")).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/quish");
+    let ed = keygen(home.path(), &["-t", "ed25519"]);
+    let p384 = keygen(home.path(), &[]);
+    std::fs::write(dir.join("authorized_keys"), format!("{ed}\n{p384}\n")).unwrap();
 
     let (cfg, _signing) = oidc_setup();
     let server = DevServer::start_full(
         "testuser",
         &["--config", cfg.to_str().unwrap()],
-        &server_home,
+        home.path(),
     );
-    let target = format!("testuser@{}", server.addr);
-    let output = run_client(
-        &server,
-        &["-i", key_path.to_str().unwrap(), &target, "echo", "hi"],
-        None,
-    );
-
-    assert!(
-        output.status.success(),
-        "pubkey login failed with [oidc] enabled: {output:?}"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("hi"),
-        "unexpected stdout: {output:?}"
-    );
+    assert_pubkey_login(&server, &dir.join("id_ed25519"));
+    assert_pubkey_login(&server, &dir.join("id_ecdsa_p384"));
 }

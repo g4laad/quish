@@ -1,5 +1,5 @@
 //! Public-key auth: signed, channel-bound tokens verified against a per-server
-//! `authorized_keys` file (OpenSSH line format, ed25519 only).
+//! `authorized_keys` file (OpenSSH Ed25519 or ECDSA P-384).
 //!
 //! The token is single-round-trip and replay-proof: its signature covers the
 //! TLS channel binding (so it can't be replayed on another connection) plus a
@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 
 use crate::{AuthBackend, ConnInfo, Credentials, Verdict};
+
+pub(crate) mod proof;
+use ssh_key::public::{Ed25519PublicKey, KeyData};
 
 /// Domain-separation tag prepended to every signature payload.
 const TOKEN_DOMAIN: &[u8] = b"quish-pubkey-auth-v1";
@@ -50,15 +53,12 @@ fn read_authorized_keys(path: &std::path::Path) -> Option<String> {
 }
 
 /// Does an `authorized_keys` line list `pubkey`? Blank/comment lines never match.
-fn key_line_matches(line: &str, pubkey: &[u8; 32]) -> bool {
+fn key_line_matches(line: &str, pubkey: &KeyData) -> bool {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return false;
     }
-    ssh_key::PublicKey::from_openssh(line)
-        .ok()
-        .and_then(|pk| pk.key_data().ed25519().map(|k| k.as_ref() == pubkey))
-        .unwrap_or(false)
+    ssh_key::PublicKey::from_openssh(line).is_ok_and(|pk| pk.key_data() == pubkey)
 }
 
 /// A parsed pubkey auth token (Bearer credential), postcard+base64 on the wire.
@@ -103,7 +103,7 @@ pub fn sign_token(
     BASE64_STANDARD.encode(postcard::to_stdvec(&token).expect("token encodes"))
 }
 
-/// Client convenience: load an OpenSSH ed25519 private key and mint a token bound
+/// Load an OpenSSH Ed25519 or P-384 private key and mint a token bound
 /// to `binding` for `username`, timestamped now.
 pub fn build_token(
     openssh_private_key: &[u8],
@@ -112,20 +112,44 @@ pub fn build_token(
 ) -> anyhow::Result<String> {
     let key = ssh_key::PrivateKey::from_openssh(openssh_private_key)
         .map_err(|e| anyhow::anyhow!("parsing private key: {e}"))?;
-    let kp = key
-        .key_data()
-        .ed25519()
-        .ok_or_else(|| anyhow::anyhow!("identity is not an ed25519 key"))?;
-    let signing = ed25519_dalek::SigningKey::from_bytes(&kp.private.to_bytes());
-    Ok(sign_token(&signing, username, binding, now_secs()))
+    if let Some(kp) = key.key_data().ed25519() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&kp.private.to_bytes());
+        return Ok(sign_token(&signing, username, binding, now_secs()));
+    }
+    let Some(ssh_key::private::EcdsaKeypair::NistP384 { public, private }) = key.key_data().ecdsa()
+    else {
+        anyhow::bail!("expected an OpenSSH Ed25519 or ECDSA P-384 identity");
+    };
+    proof::sign(
+        private.as_slice(),
+        public.as_bytes(),
+        username,
+        binding,
+        now_secs(),
+    )
 }
 
-/// Generate a fresh OpenSSH ed25519 identity for pubkey auth. Returns the
+#[derive(Clone, Copy)]
+pub enum KeyAlgorithm {
+    P384,
+    Ed25519,
+}
+
+/// Generate a fresh OpenSSH identity for pubkey auth. Returns the
 /// private key as an OpenSSH PEM (wrapped in `Zeroizing` so it is wiped on
 /// drop) and the single `authorized_keys` line for the matching public key.
 /// Randomness comes from the OS CSPRNG.
-pub fn generate_keypair(comment: &str) -> anyhow::Result<(zeroize::Zeroizing<String>, String)> {
-    let mut key = ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519)
+pub fn generate_keypair(
+    comment: &str,
+    algorithm: KeyAlgorithm,
+) -> anyhow::Result<(zeroize::Zeroizing<String>, String)> {
+    let algorithm = match algorithm {
+        KeyAlgorithm::P384 => ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP384,
+        },
+        KeyAlgorithm::Ed25519 => ssh_key::Algorithm::Ed25519,
+    };
+    let mut key = ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), algorithm)
         .map_err(|e| anyhow::anyhow!("generating key: {e}"))?;
     key.set_comment(comment);
     let pem = key
@@ -142,7 +166,8 @@ pub fn generate_keypair(comment: &str) -> anyhow::Result<(zeroize::Zeroizing<Str
 /// the registry maps that to the same generic failure as everything else.
 pub(crate) fn parse_token(b64: &str) -> Option<Token> {
     let bytes = BASE64_STANDARD.decode(b64.trim()).ok()?;
-    postcard::from_bytes(&bytes).ok()
+    let (token, rest) = postcard::take_from_bytes(&bytes).ok()?;
+    rest.is_empty().then_some(token)
 }
 
 fn now_secs() -> u64 {
@@ -188,25 +213,27 @@ impl AuthBackend for PubkeyBackend {
     }
 
     fn supports(&self, creds: &Credentials) -> bool {
-        matches!(creds, Credentials::SignedToken(_))
+        matches!(creds, Credentials::SignedToken(_) | Credentials::P384(_))
     }
 
     async fn authenticate(&self, conn: &ConnInfo, creds: &Credentials) -> Verdict {
-        let Credentials::SignedToken(tok) = creds else {
-            return Verdict::Deny;
+        let (username, timestamp, pubkey) = match creds {
+            Credentials::SignedToken(tok) => (
+                &tok.username,
+                tok.timestamp,
+                KeyData::Ed25519(Ed25519PublicKey(tok.pubkey)),
+            ),
+            Credentials::P384(tok) => (&tok.username, tok.timestamp, KeyData::Ecdsa(tok.key)),
+            _ => return Verdict::Deny,
         };
-
-        // Timestamp window (guards a stolen-then-replayed binding).
-        let now = now_secs();
-        if tok.timestamp.abs_diff(now) > TIMESTAMP_WINDOW_SECS {
+        if timestamp.abs_diff(now_secs()) > TIMESTAMP_WINDOW_SECS {
             return Verdict::Deny;
         }
         // Key must be explicitly authorized for the claimed user. The file read is
         // bounded and de-symlinked, and runs off this serial control task so a
         // hostile target file can't stall or freeze the monitor's reactor.
         let authorized = {
-            let path = (self.resolver)(&tok.username);
-            let pubkey = tok.pubkey;
+            let path = (self.resolver)(username);
             tokio::task::spawn_blocking(move || match path {
                 Some(p) => match read_authorized_keys(&p) {
                     Some(contents) => contents.lines().any(|line| key_line_matches(line, &pubkey)),
@@ -220,21 +247,34 @@ impl AuthBackend for PubkeyBackend {
         if !authorized {
             return Verdict::Deny;
         }
-        // Signature must cover this connection's binding.
-        let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&tok.pubkey) else {
-            return Verdict::Deny;
+        let valid = match creds {
+            Credentials::SignedToken(tok) => tok.verify(&conn.channel_binding),
+            Credentials::P384(tok) => tok.verify(&conn.channel_binding),
+            _ => false,
         };
-        let Ok(sig_bytes) = <[u8; 64]>::try_from(tok.signature.as_slice()) else {
-            return Verdict::Deny;
-        };
-        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        let payload = signing_payload(&conn.channel_binding, &tok.username, tok.timestamp);
-        match vk.verify(&payload, &sig) {
-            Ok(()) => Verdict::Allow {
-                user: tok.username.clone(),
-            },
-            Err(_) => Verdict::Deny,
+        if valid {
+            Verdict::Allow {
+                user: username.clone(),
+            }
+        } else {
+            Verdict::Deny
         }
+    }
+}
+
+impl Token {
+    fn verify(&self, binding: &[u8; 32]) -> bool {
+        let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&self.pubkey) else {
+            return false;
+        };
+        let Ok(sig) = ed25519_dalek::Signature::from_slice(&self.signature) else {
+            return false;
+        };
+        vk.verify(
+            &signing_payload(binding, &self.username, self.timestamp),
+            &sig,
+        )
+        .is_ok()
     }
 }
 
@@ -248,6 +288,113 @@ mod tests {
             peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
             channel_binding: binding,
             challenge: None,
+        }
+    }
+
+    const P384_KEY: &[u8] = include_bytes!("../tests/fixtures/p384");
+    const P384_PUBLIC: &str = include_str!("../tests/fixtures/p384.pub");
+    const VECTOR: &str = include_str!("../tests/fixtures/p384.proof");
+
+    #[test]
+    fn independent_p384_vector_and_legacy_rejection() {
+        let binding = std::array::from_fn(|i| i as u8);
+        let token = VECTOR.trim();
+        assert!(!token.contains('.'));
+        assert!(BASE64_STANDARD.decode(token).is_err());
+        let proof = proof::Proof::parse(token.strip_prefix(proof::PREFIX).unwrap()).unwrap();
+        assert!(proof.verify(&binding));
+        let key = ssh_key::PrivateKey::from_openssh(P384_KEY).unwrap();
+        let ssh_key::private::EcdsaKeypair::NistP384 { public, private } =
+            key.key_data().ecdsa().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            proof::sign(
+                private.as_slice(),
+                public.as_bytes(),
+                "alice",
+                &binding,
+                1_700_000_000
+            )
+            .unwrap(),
+            token
+        );
+    }
+
+    #[test]
+    fn proof_rejects_wrong_curve_ambiguous_routes_and_invalid_lengths() {
+        assert!(build_token(include_bytes!("../tests/fixtures/p256"), "alice", &[0; 32]).is_err());
+        let parse = |token: &str| crate::parse_authorization(Some(&crate::bearer_header(token)));
+        let max = build_token(P384_KEY, &"a".repeat(255), &[0; 32]).unwrap();
+        assert!(matches!(parse(&max), Some(Credentials::P384(_))));
+        assert!(build_token(P384_KEY, &"a".repeat(256), &[0; 32]).is_err());
+        assert!(parse("qpk~a.b.c").is_none());
+        let mut bytes = BASE64_STANDARD
+            .decode(max.strip_prefix(proof::PREFIX).unwrap())
+            .unwrap();
+        let rejected = |bytes: &[u8]| {
+            assert!(parse(&format!("qpk~{}", BASE64_STANDARD.encode(bytes))).is_none())
+        };
+        for index in [0, 1] {
+            bytes[index] = 2;
+            rejected(&bytes);
+            bytes[index] = 1;
+        }
+        rejected(&bytes[..bytes.len() - 1]);
+        bytes.push(0);
+        rejected(&bytes);
+    }
+
+    #[tokio::test]
+    async fn p384_registry_binds_account_connection_signature_time_and_policy() {
+        use crate::{Registry, UserPolicy, bearer_header};
+        use std::time::{Duration, Instant};
+        let floor = Duration::from_millis(5);
+        let registry = |policy| {
+            Registry::new(
+                vec![Box::new(PubkeyBackend::new(keys_file_with(P384_PUBLIC)))],
+                floor,
+                policy,
+            )
+        };
+        let reg = registry(UserPolicy::default());
+        let binding = std::array::from_fn(|i| i as u8);
+        let token = build_token(P384_KEY, "alice", &binding).unwrap();
+        let header = bearer_header(&token);
+        assert_eq!(
+            reg.authenticate(Some(&header), &conn(binding)).await,
+            Verdict::Allow {
+                user: "alice".into()
+            }
+        );
+        let denied = registry(UserPolicy {
+            deny_users: vec!["alice".into()],
+            ..Default::default()
+        });
+        let mutate = |index: usize| {
+            let mut bytes = BASE64_STANDARD
+                .decode(token.strip_prefix(proof::PREFIX).unwrap())
+                .unwrap();
+            bytes[index] ^= 1;
+            bearer_header(&format!("qpk~{}", BASE64_STANDARD.encode(bytes)))
+        };
+        for (registry, credential, exporter) in [
+            (&reg, mutate(3), binding),   // username, same authorized_keys
+            (&reg, mutate(113), binding), // signature
+            (&reg, mutate(0), binding),   // malformed version
+            (&reg, bearer_header(VECTOR.trim()), binding), // valid but expired
+            (&reg, header.clone(), [9; 32]),
+            (&denied, header, binding),
+        ] {
+            let started = Instant::now();
+            assert_eq!(
+                registry
+                    .authenticate(Some(&credential), &conn(exporter))
+                    .await,
+                Verdict::Deny
+            );
+            assert!(started.elapsed() >= floor);
         }
     }
 
@@ -347,7 +494,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
     // `PubkeyBackend` accepts.
     #[tokio::test]
     async fn generated_key_logs_in() {
-        let (pem, pub_line) = generate_keypair("dave@testhost").unwrap();
+        let (pem, pub_line) = generate_keypair("dave@testhost", KeyAlgorithm::Ed25519).unwrap();
         let dir = std::env::temp_dir().join(format!("quish-gk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("authorized_keys");

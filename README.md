@@ -104,12 +104,38 @@ work — the worker binds while still root, then drops privileges.
 ## Client auth
 
 - **Password** (default): prompted, or `QUISH_PASSWORD` for scripts.
-- **Public key**: generate an identity with `quish keygen` (writes
-  `~/.config/quish/id_ed25519` + `.pub` at mode 0600/0644, refuses to overwrite),
-  then install the printed line in the *server-side*
-  `~user/.config/quish/authorized_keys` (deliberately separate from
-  `~/.ssh/authorized_keys`) and connect with
-  `quish -i ~/.config/quish/id_ed25519 user@host`. ed25519 only.
+- **Public key**: upgrade the server first. `quish keygen` creates an OpenSSH
+  ECDSA P-384 identity at `~/.config/quish/id_ecdsa_p384` and its `.pub`
+  (0600/0644, neither overwritten). `quish keygen -t ed25519` uses `id_ed25519`.
+  `-i` accepts unencrypted OpenSSH keys of either type. Append the printed public
+  line to the server's `~user/.config/quish/authorized_keys`, not SSH's file.
+  Keep the old login open and the old key authorized. Unset `QUISH_OIDC_TOKEN`
+  and verify `quish -i ~/.config/quish/id_ecdsa_p384 user@host` in a fresh
+  connection before removing the old line. Verify again after removal. If the
+  new login fails, use the existing session to correct enrollment.
+
+### User proof format (protocol v2)
+
+`Authorization: Bearer qpk~` followed immediately by padded RFC 4648 standard
+Base64 of `body || signature`. The `qpk~` prefix takes precedence over JWT
+routing, even on malformed input. Older servers reject it: no dots, and `~`
+is outside the legacy Ed25519 postcard token's Base64 alphabet. No fallback
+or protocol version change. Existing Ed25519 credentials are unchanged.
+
+- `body` = `01 01` (hex: proof version 1, algorithm 1 = `ecdsa-sha2-nistp384`)
+  || one unsigned byte username length || 1–255 UTF-8 bytes without NUL
+  || uncompressed SEC1 public point (`04 || X || Y`, 48-byte big-endian
+  coordinates) || unsigned 64-bit big-endian Unix seconds (±600 s).
+- Sign `ASCII("quish-user-proof") || 00 || body || exporter` with ECDSA/SHA-384.
+  The exporter is 32 bytes, TLS label `quish channel binding`, empty context.
+  `signature` = `r || s`, each unsigned 48-byte big-endian, not DER. No
+  trailing bytes. Maximum decoded length 459 bytes.
+- [Test-only OpenSSH key](quish-auth/tests/fixtures/p384),
+  [public line](quish-auth/tests/fixtures/p384.pub) and
+  [Bearer value](quish-auth/tests/fixtures/p384.proof): `alice`, Unix
+  `1700000000`, exporter bytes `00` through `1f` in order. Generated with
+  `ssh-keygen` and Python cryptography deterministic ECDSA (RFC 6979).
+  Never authorize this published key.
 
 ### Server trust and rotation
 
@@ -219,7 +245,7 @@ Root is a first-class login: shell, exec, upload, download, and both auth
 methods work for `root@host` (covered by the privsep e2e suite). Note that most
 distros ship the root *password* locked (`root:!` in `/etc/shadow`), which
 makes password auth fail for root — an environment policy, not a quish
-restriction. For root logins prefer pubkey auth: put the ed25519 public key in
+restriction. For root logins prefer pubkey auth: put the public key in
 `/root/.config/quish/authorized_keys`.
 
 ## Client configuration
@@ -232,7 +258,7 @@ malformed file (or an unknown key) fails loud, naming the file.
 
 ```toml
 [defaults]
-identity = "~/.config/quish/id_ed25519"   # optional; tilde-expanded
+identity = "~/.config/quish/id_ecdsa_p384"   # optional; tilde-expanded
 
 [hosts.prod]                    # "prod" is the alias used on the CLI
 host = "prod.example.com"       # required in every [hosts.*] block
