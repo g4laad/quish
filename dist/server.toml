@@ -69,6 +69,11 @@ max_auth_fails = 6
 # allow_users = []
 # deny_users = []
 
+# After testing a fresh composite login and recovery access, remove the old
+# keys and list accounts that must use ssh-mldsa44-ed25519. This also blocks
+# password, PAM+TOTP, OIDC and any separately listed classical keys.
+# require_composite_users = ["alice"]
+
 # OIDC bearer auth (experimental). Accept a short-lived JWT (a `Bearer` value
 # containing a `.`, sent by the client via QUISH_OIDC_TOKEN) validated against a
 # static, operator-provisioned JWKS file — NO network I/O, the monitor never

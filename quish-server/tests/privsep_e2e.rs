@@ -1333,6 +1333,36 @@ fn download_reads_root_only_file_privsep() {
 
 #[test]
 #[ignore]
+fn composite_minimum_privsep() {
+    let user = test_user();
+    let keys = private_dir();
+    let key = keys.path().join("composite");
+    let key = key.to_str().unwrap();
+    let generated = Command::new(quish_client())
+        .args(["keygen", "-o", key])
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let directory = PathBuf::from(format!("/home/{user}/.config/quish"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let authorized = directory.join("authorized_keys");
+    std::fs::copy(format!("{key}.pub"), &authorized).unwrap();
+    let server = PrivsepServer::start_with_args(&["--require-composite-user", &user]);
+    let target = format!("{user}@{}", server.addr);
+    let success = run_client(&server, &["-i", key, &target, "id", "-un"], None);
+    let password = run_client(&server, &[&target, "id", "-un"], Some(&test_password()));
+    std::fs::remove_file(authorized).unwrap();
+    assert!(success.status.success(), "{success:?}");
+    assert_eq!(String::from_utf8_lossy(&success.stdout).trim(), user);
+    assert!(!password.status.success(), "{password:?}");
+    assert!(
+        String::from_utf8_lossy(&password.stderr).contains("authentication failed"),
+        "{password:?}"
+    );
+}
+
+#[test]
+#[ignore]
 fn pubkey_auth_as_root_privsep() {
     // Invariant: root is a first-class login. Pubkey auth must work for root and
     // the session helper must NOT grow a root refusal (the worker's root checks in

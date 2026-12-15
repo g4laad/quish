@@ -135,19 +135,24 @@ impl MonitorClient {
         let pending = std::sync::Mutex::new(HashMap::<u64, Pending>::new());
         let writer = async {
             let mut id = 0u64;
+            // Serialize the entire envelope, including its variable-width RPC ID,
+            // into one bounded buffer reused by this socket's sole writer.
+            let mut buf = vec![0; ipc::IPC_CAP];
             while let Some((request, caller)) = rx.recv().await {
                 if caller.reply.is_closed() {
                     continue;
                 }
                 id = id.checked_add(1).context("control request ID exhausted")?;
-                let bytes =
-                    postcard::to_stdvec(&(id, request)).context("encode control request")?;
-                if bytes.len() > ipc::IPC_CAP {
-                    let _ = caller.reply.send((Response::Failed, Vec::new()));
-                    continue;
-                }
+                let bytes = match postcard::to_slice(&(id, request), &mut buf) {
+                    Ok(bytes) => bytes,
+                    Err(postcard::Error::SerializeBufferFull) => {
+                        let _ = caller.reply.send((Response::Failed, Vec::new()));
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("encode control request"),
+                };
                 pending.lock().unwrap().insert(id, caller);
-                sock.send(&bytes).await.context("send control request")?;
+                sock.send(bytes).await.context("send control request")?;
             }
             Ok(())
         };
@@ -204,6 +209,8 @@ impl MonitorClient {
         conn: &ConnInfo,
     ) -> Result<crate::transport::AuthOutcome> {
         use crate::transport::AuthOutcome;
+        // Don't duplicate credentials for requests waiting for monitor capacity.
+        let permit = self.auth.clone().acquire_owned().await?;
         let req = Request::Authenticate {
             conn_id,
             authorization: authorization.map(str::to_string),
@@ -211,7 +218,7 @@ impl MonitorClient {
             channel_binding: conn.channel_binding,
             challenge_answer: answer.cloned(),
         };
-        match self.call(req).await?.0 {
+        match self.exchange(req, permit).await?.0 {
             Response::Verdict(true) => Ok(AuthOutcome::Allow),
             Response::Verdict(false) => Ok(AuthOutcome::Deny),
             Response::Challenge { challenge } => Ok(AuthOutcome::Challenge(challenge)),
@@ -296,6 +303,95 @@ mod tests {
             panic!("missing request");
         };
         packet
+    }
+
+    #[tokio::test]
+    async fn auth_limit_includes_serialized_envelope_and_rejection_is_local() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = MonitorClient::new(worker);
+            let request = |size| Request::Authenticate {
+                conn_id: u64::MAX,
+                authorization: Some("a".repeat(size)),
+                peer: "[2001:db8::1]:65535".into(),
+                channel_binding: [255; 32],
+                challenge_answer: Some(quish_proto::ChallengeAnswer {
+                    token: "token".into(),
+                    responses: vec!["123456".into()],
+                }),
+            };
+            // Both RPC IDs use one varint byte; both Authorization lengths
+            // use three. Size the request from the complete postcard envelope.
+            let probe = postcard::to_stdvec(&(1u64, request(ipc::IPC_CAP))).unwrap();
+            let size = ipc::IPC_CAP - (probe.len() - ipc::IPC_CAP);
+            assert!(matches!(
+                client.call(request(size + 1)).await.unwrap().0,
+                Response::Failed
+            ));
+            let serve = async {
+                let (id, req) = receive(&monitor).await;
+                let bytes = postcard::to_stdvec(&(id, req)).unwrap();
+                assert_eq!(bytes.len(), ipc::IPC_CAP);
+                ipc::ctrl_send(&monitor, &(id, Response::Verdict(false)), &[])
+                    .await
+                    .unwrap();
+            };
+            let (reply, ()) = tokio::join!(client.call(request(size)), serve);
+            assert!(matches!(reply.unwrap().0, Response::Verdict(false)));
+        })
+        .await
+        .expect("oversized auth wedged the control channel");
+    }
+
+    #[tokio::test]
+    async fn cancelled_auth_keeps_its_slot_until_the_monitor_replies() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = Arc::new(MonitorClient::new(worker));
+            let mut jobs = tokio::task::JoinSet::new();
+            let mut first = None;
+            for conn_id in 0..ipc::AUTH_LIMIT as u64 {
+                let client = client.clone();
+                jobs.spawn(async move {
+                    let conn = ConnInfo {
+                        peer_addr: "127.0.0.1:1234".parse().unwrap(),
+                        channel_binding: [0; 32],
+                        challenge: None,
+                    };
+                    client.authenticate(conn_id, None, None, &conn).await
+                });
+                let (id, req) = receive(&monitor).await;
+                assert!(matches!(req, Request::Authenticate { .. }));
+                first.get_or_insert(id);
+            }
+            jobs.shutdown().await;
+            let next = client.call(Request::Authenticate {
+                conn_id: 42,
+                authorization: None,
+                peer: "127.0.0.1:1234".into(),
+                channel_binding: [0; 32],
+                challenge_answer: None,
+            });
+            let serve = async {
+                let (id, req) = receive(&monitor).await;
+                assert!(matches!(req, Request::Close { .. }));
+                ipc::ctrl_send(&monitor, &(id, Response::Closed), &[])
+                    .await
+                    .unwrap();
+                ipc::ctrl_send(&monitor, &(first.unwrap(), Response::Verdict(false)), &[])
+                    .await
+                    .unwrap();
+                let (id, req) = receive(&monitor).await;
+                assert!(matches!(req, Request::Authenticate { conn_id: 42, .. }));
+                ipc::ctrl_send(&monitor, &(id, Response::Verdict(false)), &[])
+                    .await
+                    .unwrap();
+            };
+            let (reply, (), ()) = tokio::join!(biased; next, client.close(1), serve);
+            assert!(matches!(reply.unwrap().0, Response::Verdict(false)));
+        })
+        .await
+        .expect("cancelled auth blocked unrelated control work");
     }
 
     #[tokio::test]

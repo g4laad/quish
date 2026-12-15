@@ -116,6 +116,158 @@ fn endpoints(client: ClientConfig, server: ServerConfig) -> (Endpoint, Endpoint)
     (endpoint, Endpoint::server(server, addr).unwrap())
 }
 
+fn composite_header() -> String {
+    let key = include_bytes!("../../../quish-auth/tests/fixtures/mldsa44-ed25519");
+    let token = quish_auth::pubkey::build_token(key, &"a".repeat(255), &[42; 32]).unwrap();
+    quish_auth::bearer_header(&token)
+}
+
+#[tokio::test]
+async fn connect_field_budget_counts_pseudo_fields_and_rejects_truncation() {
+    use bytes::Bytes;
+    use quish_proto::{HEADER_AUTHORIZATION, HEADER_VERSION, PROTOCOL_VERSION};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (key, verifier) = identity();
+        let (client, server) = endpoints(
+            quish_tls::client(verifier).unwrap(),
+            quish_tls::server(key).unwrap(),
+        );
+        let (outgoing, incoming) = connect(&client, &server).await;
+        let conn = outgoing.unwrap();
+        // Leave the client driver unpolled so peer SETTINGS can't suppress
+        // the oversized request before the server sees it.
+        let (_driver, mut requests) = h3::client::builder()
+            .enable_extended_connect(true)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+        let mut server = super::h3_server()
+            .build::<_, Bytes>(h3_quinn::Connection::new(incoming.unwrap()))
+            .await
+            .unwrap();
+
+        let auth = composite_header();
+        let version = PROTOCOL_VERSION.to_string();
+        let fixed: usize = [
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", "/quish"),
+            (":protocol", "webtransport"),
+            (HEADER_VERSION, &version),
+            (HEADER_AUTHORIZATION, &auth),
+            ("x-padding", ""),
+        ]
+        .iter()
+        .map(|(name, value)| 32 + name.len() + value.len())
+        .sum();
+        let cap = super::MAX_FIELD_SECTION_SIZE;
+        for extra in [0, 1] {
+            let req = http::Request::builder()
+                .method(http::Method::CONNECT)
+                .uri("https://localhost/quish")
+                .extension(h3::ext::Protocol::WEB_TRANSPORT)
+                .header(HEADER_VERSION, version.as_str())
+                .header(HEADER_AUTHORIZATION, auth.as_str())
+                .header("x-padding", "p".repeat(cap as usize - fixed + extra))
+                .body(())
+                .unwrap();
+            let _stream = requests.send_request(req).await.unwrap();
+            let resolver = server.accept().await.unwrap().unwrap();
+            let result = resolver.resolve_request().await;
+            if extra == 0 {
+                let (req, _) = result.unwrap();
+                assert_eq!(req.headers()[HEADER_AUTHORIZATION], auth.as_str());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(h3::error::StreamError::HeaderTooBig { actual_size, max_size, .. })
+                        if actual_size == cap + 1 && max_size == cap
+                ));
+            }
+        }
+
+        // HEADERS declares three payload bytes, then FIN after two.
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[1, 3, 0, 0]).await.unwrap();
+        send.finish().unwrap();
+        let resolver = server.accept().await.unwrap().unwrap();
+        assert!(resolver.resolve_request().await.is_err());
+    })
+    .await
+    .expect("header resolution stalled");
+}
+
+#[tokio::test]
+async fn concurrent_failures_cannot_spend_the_same_attempt() {
+    use super::{AuthBudget, AuthOutcome, Backend, MAX_CHANNELS_PER_CONN};
+    use quish_auth::{ConnInfo, Registry, pubkey::PubkeyBackend};
+
+    let keys = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../quish-auth/tests/fixtures/mldsa44-ed25519.pub");
+    let backend = Arc::new(Backend::Dev {
+        registry: Arc::new(Registry::new(
+            vec![Box::new(PubkeyBackend::new(keys))],
+            Duration::ZERO,
+            Default::default(),
+        )),
+        challenges: Default::default(),
+    });
+    let auth = Arc::new(composite_header());
+    let mut conn = ConnInfo {
+        peer_addr: "127.0.0.1:1234".parse().unwrap(),
+        channel_binding: [42; 32],
+        challenge: None,
+    };
+    assert!(matches!(
+        backend.authenticate(1, Some(&auth), None, &conn).await,
+        AuthOutcome::Allow
+    ));
+    conn.channel_binding[0] ^= 1;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for limit in [
+            0,
+            1,
+            super::DEFAULT_MAX_AUTH_FAILS,
+            MAX_CHANNELS_PER_CONN + 1,
+        ] {
+            let budget = Arc::new(AuthBudget::new(limit));
+            let mut attempts = tokio::task::JoinSet::new();
+            for _ in 0..MAX_CHANNELS_PER_CONN * 2 {
+                let budget = budget.clone();
+                let backend = backend.clone();
+                let auth = auth.clone();
+                let conn = conn.clone();
+                attempts.spawn(async move {
+                    budget
+                        .attempt(backend.authenticate(2, Some(&auth), None, &conn))
+                        .await
+                });
+            }
+            let mut checked = 0;
+            while let Some(outcome) = attempts.join_next().await {
+                if let Some(AuthOutcome::Deny) = outcome.unwrap() {
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, limit);
+        }
+        let budget = AuthBudget::new(1);
+        let (first, next) = tokio::join!(
+            budget.attempt(async {
+                tokio::task::yield_now().await;
+                AuthOutcome::Allow
+            }),
+            budget.attempt(async { AuthOutcome::Deny })
+        );
+        assert!(matches!(first, Some(AuthOutcome::Allow)));
+        assert!(matches!(next, Some(AuthOutcome::Deny)));
+    })
+    .await
+    .expect("attempts did not unblock after the last verdict");
+}
+
 #[tokio::test]
 async fn classical_only_peers_fail_at_tls_before_any_channel() {
     let (key, verifier) = identity();

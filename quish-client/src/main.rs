@@ -42,7 +42,7 @@ struct ConnectArgs {
     /// Target as `[user@]host[:port][/path]`.
     target: Option<String>,
 
-    /// OpenSSH ECDSA P-384 or Ed25519 private key. Without a configured key,
+    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Without a configured key,
     /// password auth is used (prompted, or read from `QUISH_PASSWORD`).
     #[arg(short, long)]
     identity: Option<std::path::PathBuf>,
@@ -85,10 +85,10 @@ enum Command {
     /// install on the server. Neither the private key nor its .pub file may exist.
     Keygen {
         /// Key algorithm.
-        #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::P384)]
+        #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::MlDsa44Ed25519)]
         key_type: KeyType,
-        /// Private key path. Defaults to ~/.config/quish/id_ecdsa_p384
-        /// for P-384 or ~/.config/quish/id_ed25519 for Ed25519.
+        /// Private key path under ~/.config/quish by default: id_mldsa44_ed25519,
+        /// id_ecdsa_p384 or id_ed25519, depending on key type.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
         /// Key comment. [default: user@host]
@@ -105,6 +105,8 @@ enum Command {
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum KeyType {
+    #[value(name = "mldsa44-ed25519")]
+    MlDsa44Ed25519,
     P384,
     Ed25519,
 }
@@ -370,6 +372,7 @@ fn run_keygen(
     use quish_auth::pubkey::{KeyAlgorithm, generate_keypair};
 
     let (algorithm, filename) = match key_type {
+        KeyType::MlDsa44Ed25519 => (KeyAlgorithm::MlDsa44Ed25519, "id_mldsa44_ed25519"),
         KeyType::P384 => (KeyAlgorithm::P384, "id_ecdsa_p384"),
         KeyType::Ed25519 => (KeyAlgorithm::Ed25519, "id_ed25519"),
     };

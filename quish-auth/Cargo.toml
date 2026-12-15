@@ -23,7 +23,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha1 = "0.11.0"
 signature = { version = "2", features = ["std"] }
-ssh-key = { version = "0.7.0", features = ["alloc", "ed25519", "getrandom", "p384", "rand_core", "std"], default-features = false }
+ssh-key = { version = "0.7.0", features = ["alloc", "ed25519", "getrandom", "mldsa44-ed25519", "p384", "rand_core", "std"], default-features = false }
 thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["rt", "time", "macros"] }
 tracing = "0.1.44"

@@ -7,7 +7,7 @@
 //! backend that `supports()` the credential, and forces every failure through an
 //! identical, constant-time-floored `Deny` so nothing can be enumerated.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use tokio::time::Instant;
@@ -43,8 +43,8 @@ pub enum Credentials {
     },
     /// HTTP Bearer → signed, channel-bound pubkey token.
     SignedToken(pubkey::Token),
-    /// Explicitly tagged, channel-bound ECDSA proof.
-    P384(Box<pubkey::proof::Proof>),
+    /// Explicitly tagged, channel-bound user proof.
+    Proof(std::sync::Arc<pubkey::proof::Proof>),
     /// HTTP Bearer carrying a compact JWT (contains `.`) — OIDC.
     Jwt(String),
 }
@@ -134,19 +134,26 @@ pub trait AuthBackend: Send + Sync {
 /// (identical verdict, same constant-time floor).
 ///
 /// Semantics (sshd-like): `deny_users` always wins; a non-empty `allow_users`
-/// is an exhaustive allowlist; both empty = every authenticated user permitted.
+/// is an exhaustive allowlist. Requiring a composite proof never grants access
+/// to an otherwise excluded user.
 #[derive(Debug, Clone, Default)]
 pub struct UserPolicy {
     pub allow_users: Vec<String>,
     pub deny_users: Vec<String>,
+    /// Reject every other credential for these authenticated accounts.
+    pub require_composite_users: Vec<String>,
 }
 impl UserPolicy {
-    pub fn permits(&self, user: &str) -> bool {
-        if self.deny_users.iter().any(|u| u == user) {
-            return false;
-        }
-        self.allow_users.is_empty() || self.allow_users.iter().any(|u| u == user)
+    fn permits(&self, user: &str, composite: bool) -> bool {
+        !self.deny_users.iter().any(|u| u == user)
+            && (self.allow_users.is_empty() || self.allow_users.iter().any(|u| u == user))
+            && (composite || !self.require_composite_users.iter().any(|u| u == user))
     }
+}
+
+struct CompositeAccounts {
+    lookup: fn(&str) -> anyhow::Result<u32>,
+    uids: HashSet<u32>,
 }
 
 /// The compiled-in set of backends + the centralized failure contract.
@@ -154,12 +161,14 @@ pub struct Registry {
     backends: Vec<Box<dyn AuthBackend>>,
     fail_delay: Duration,
     policy: UserPolicy,
+    composite_accounts: Option<CompositeAccounts>,
 }
 
 impl Registry {
     /// Build a registry. `fail_delay` is the constant-time floor every failure is
     /// padded to (mask backend timing differences, e.g. PAM vs a fast reject).
-    /// `policy` filters otherwise-successful authentications (allow/deny users).
+    /// `policy` filters otherwise-successful authentications by account name.
+    /// Monitors running sessions as local users also need [`Self::with_account_ids`].
     pub fn new(
         backends: Vec<Box<dyn AuthBackend>>,
         fail_delay: Duration,
@@ -169,7 +178,26 @@ impl Registry {
             backends,
             fail_delay,
             policy,
+            composite_accounts: None,
         }
+    }
+
+    /// Protect every login name sharing a UID with a composite-required account.
+    /// Fail startup if any configured name cannot be resolved.
+    pub fn with_account_ids(
+        mut self,
+        lookup: fn(&str) -> anyhow::Result<u32>,
+    ) -> anyhow::Result<Self> {
+        if !self.policy.require_composite_users.is_empty() {
+            let uids = self
+                .policy
+                .require_composite_users
+                .iter()
+                .map(|user| lookup(user))
+                .collect::<anyhow::Result<_>>()?;
+            self.composite_accounts = Some(CompositeAccounts { lookup, uids });
+        }
+        Ok(self)
     }
 
     /// Parse the `Authorization` header, dispatch, and enforce anti-enumeration:
@@ -195,17 +223,33 @@ impl Registry {
     /// a slow PAM never stalls the monitor's serial RPC loop. Still uniform in
     /// outcome — the caller maps every `Deny` to the same 401.
     pub async fn verdict(&self, authorization: Option<&str>, conn: &ConnInfo) -> Verdict {
-        let verdict = match parse_authorization(authorization) {
-            Some(creds) => self.dispatch(&creds, conn).await,
-            None => Verdict::Deny,
+        let Some(creds) = parse_authorization(authorization) else {
+            return Verdict::Deny;
         };
-        match verdict {
-            Verdict::Allow { user } if !self.policy.permits(&user) => {
-                tracing::info!(%user, "authenticated but denied by policy (allow_users/deny_users)");
-                Verdict::Deny
-            }
-            v => v,
+        let verdict = self.dispatch(&creds, conn).await;
+        let Verdict::Allow { user } = verdict else {
+            return verdict;
+        };
+        // A challenge reply authorizes the parked identity, not a credential
+        // supplied with the reply. Only a verified single-round proof qualifies.
+        let composite = conn.challenge.is_none()
+            && matches!(creds, Credentials::Proof(proof) if proof.is_composite());
+        if !self.policy.permits(&user, composite) {
+            tracing::info!(%user, "authenticated but denied by account policy");
+            return Verdict::Deny;
         }
+        if !composite && let Some(accounts) = &self.composite_accounts {
+            // NSS may block. Do not admit unresolved names: we cannot rule out
+            // an alias of a protected account.
+            let lookup = accounts.lookup;
+            let resolved =
+                tokio::task::spawn_blocking(move || lookup(&user).map(|uid| (user, uid))).await;
+            return match resolved {
+                Ok(Ok((user, uid))) if !accounts.uids.contains(&uid) => Verdict::Allow { user },
+                _ => Verdict::Deny,
+            };
+        }
+        Verdict::Allow { user }
     }
 
     /// The constant-time failure floor (for callers applying it themselves).
@@ -238,9 +282,9 @@ fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
     } else if let Some(rest) = header.strip_prefix("Bearer ") {
         let rest = rest.trim();
         if let Some(encoded) = rest.strip_prefix(pubkey::proof::PREFIX) {
-            Some(Credentials::P384(Box::new(pubkey::proof::Proof::parse(
-                encoded,
-            )?)))
+            Some(Credentials::Proof(std::sync::Arc::new(
+                pubkey::proof::Proof::parse(encoded)?,
+            )))
         } else if rest.contains('.') {
             Some(Credentials::Jwt(rest.to_string()))
         } else {
@@ -372,9 +416,10 @@ mod tests {
             let policy = UserPolicy {
                 allow_users: allow.iter().map(|s| s.to_string()).collect(),
                 deny_users: deny.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
             };
             assert_eq!(
-                policy.permits(user),
+                policy.permits(user, false),
                 *expected,
                 "allow={allow:?} deny={deny:?} user={user}"
             );
@@ -390,7 +435,7 @@ mod tests {
             Duration::from_millis(0),
             UserPolicy {
                 allow_users: vec!["alice".into()],
-                deny_users: vec![],
+                ..Default::default()
             },
         );
         let h = basic_header("dave", "whatever");
@@ -406,13 +451,88 @@ mod tests {
             Duration::from_millis(500),
             UserPolicy {
                 allow_users: vec!["alice".into()],
-                deny_users: vec![],
+                ..Default::default()
             },
         );
         let h = basic_header("dave", "whatever");
         let start = Instant::now();
         assert_eq!(reg.authenticate(Some(&h), &conn()).await, Verdict::Deny);
         assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
+    fn composite_policy() -> UserPolicy {
+        UserPolicy {
+            require_composite_users: vec!["alice".into()],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn composite_minimum_denies_password_at_the_failure_floor() {
+        let reg = Registry::new(
+            vec![Box::new(DevInsecureBackend::new("alice".into()))],
+            Duration::from_millis(500),
+            composite_policy(),
+        );
+        let h = basic_header("alice", "whatever");
+        let start = Instant::now();
+        assert_eq!(reg.authenticate(Some(&h), &conn()).await, Verdict::Deny);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn composite_minimum_covers_the_parked_user_after_valid_totp() {
+        const SECRET: &[u8] = b"12345678901234567890";
+        let reg = Registry::new(
+            vec![Box::new(totp::TotpBackend::new(
+                Box::new(DevInsecureBackend::new("alice".into())),
+                Box::new(|_| Some(SECRET.to_vec())),
+            ))],
+            Duration::ZERO,
+            composite_policy(),
+        );
+        let mut conn = conn();
+        let h = basic_header("alice", "whatever");
+        let Verdict::Challenge { state, .. } = reg.verdict(Some(&h), &conn).await else {
+            panic!("must issue the usual challenge");
+        };
+        let code = format!("{:06}", totp::current_code(SECRET));
+        conn.challenge = Some(ChallengeResponse::new(state, vec![code]));
+        let switched = basic_header("bob", "whatever");
+        assert_eq!(
+            reg.dispatch(&parse_authorization(Some(&switched)).unwrap(), &conn)
+                .await,
+            Verdict::Allow {
+                user: "alice".into()
+            }
+        );
+        assert_eq!(reg.verdict(Some(&switched), &conn).await, Verdict::Deny);
+    }
+
+    #[tokio::test]
+    async fn composite_minimum_covers_uid_aliases_and_fails_closed_on_lookup_errors() {
+        fn lookup(name: &str) -> anyhow::Result<u32> {
+            match name {
+                "alice" | "alias" => Ok(1000),
+                "bob" => Ok(1001),
+                _ => anyhow::bail!("unresolved account"),
+            }
+        }
+        for (name, expected) in [
+            ("alias", Verdict::Deny),
+            ("unknown", Verdict::Deny),
+            ("bob", Verdict::Allow { user: "bob".into() }),
+        ] {
+            let reg = Registry::new(
+                vec![Box::new(DevInsecureBackend::new(name.into()))],
+                Duration::ZERO,
+                composite_policy(),
+            )
+            .with_account_ids(lookup)
+            .unwrap();
+            let h = basic_header(name, "whatever");
+            assert_eq!(reg.verdict(Some(&h), &conn()).await, expected, "{name}");
+        }
     }
 
     #[test]

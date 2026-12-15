@@ -52,6 +52,10 @@ pub struct FileConfig {
     /// Overridden wholesale by any `--deny-user` CLI flag. Takes effect in both
     /// dev and privsep (daemon) modes.
     pub deny_users: Option<Vec<String>>,
+    /// Require a composite public-key proof for these users on every login.
+    /// In privsep mode this covers all names sharing their Unix UIDs.
+    /// Overridden wholesale by any `--require-composite-user` CLI flag.
+    pub require_composite_users: Option<Vec<String>>,
     /// OIDC bearer auth (experimental). Config-file only — there are no CLI flags
     /// for it this slice. When present, a validated JWT (a `Bearer` value
     /// containing `.`) authenticates via a static, operator-provisioned JWKS

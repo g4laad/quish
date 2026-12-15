@@ -136,7 +136,7 @@ pub(super) fn build_registry(
     totp: bool,
     policy: quish_auth::UserPolicy,
     oidc: Option<quish_auth::oidc::OidcConfig>,
-) -> Arc<Registry> {
+) -> Result<Arc<Registry>> {
     let pubkey: Box<dyn AuthBackend> =
         Box::new(PubkeyBackend::with_resolver(Box::new(per_user_keys)));
     #[cfg(feature = "pam")]
@@ -167,7 +167,10 @@ pub(super) fn build_registry(
     if let Some(oidc) = oidc {
         backends.push(Box::new(quish_auth::oidc::OidcBackend::new(oidc)));
     }
-    Arc::new(Registry::new(backends, crate::FAIL_DELAY, policy))
+    let registry = Registry::new(backends, crate::FAIL_DELAY, policy)
+        .with_account_ids(|name| Ok(crate::privdrop::lookup_user(name)?.uid.as_raw()))
+        .context("resolving require_composite_users")?;
+    Ok(Arc::new(registry))
 }
 
 /// Resolve a user's `~/.config/quish/authorized_keys` (root reads any home).
@@ -198,6 +201,15 @@ mod tests {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap()
+    }
+
+    #[test]
+    fn monitor_rejects_unresolvable_composite_accounts_at_startup() {
+        let policy = quish_auth::UserPolicy {
+            require_composite_users: vec!["alice\0alias".into()],
+            ..Default::default()
+        };
+        assert!(build_registry(false, policy, None).is_err());
     }
 
     #[test]

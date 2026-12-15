@@ -317,6 +317,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn composite_minimum_blocks_valid_jwt_for_mapped_user() {
+        let idp = idp("k1");
+        let token = mint(&idp.signing, Some("k1"), &valid_claims());
+        let registry = crate::Registry::new(
+            vec![Box::new(OidcBackend::new(cfg_for(&idp)))],
+            std::time::Duration::ZERO,
+            crate::UserPolicy {
+                require_composite_users: vec!["alice".into()],
+                ..Default::default()
+            },
+        );
+        let header = crate::bearer_header(&token);
+        assert_eq!(
+            registry.verdict(Some(&header), &conn()).await,
+            Verdict::Deny
+        );
+    }
+
+    #[tokio::test]
     async fn no_kid_single_key_allows() {
         let idp = idp("k1");
         // Header carries no `kid`; the sole JWKS key must still be selected.

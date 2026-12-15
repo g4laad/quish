@@ -361,7 +361,7 @@ mod tests {
     ) {
         run_sessions(
             connections,
-            build_registry(false, Default::default(), None),
+            build_registry(false, Default::default(), None).unwrap(),
             client,
         )
         .await;

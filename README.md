@@ -105,14 +105,21 @@ work — the worker binds while still root, then drops privileges.
 
 - **Password** (default): prompted, or `QUISH_PASSWORD` for scripts.
 - **Public key**: upgrade the server first. `quish keygen` creates an OpenSSH
-  ECDSA P-384 identity at `~/.config/quish/id_ecdsa_p384` and its `.pub`
-  (0600/0644, neither overwritten). `quish keygen -t ed25519` uses `id_ed25519`.
-  `-i` accepts unencrypted OpenSSH keys of either type. Append the printed public
+  `ssh-mldsa44-ed25519` identity at `~/.config/quish/id_mldsa44_ed25519` and its
+  `.pub` (0600/0644, neither overwritten). `-t p384` and `-t ed25519` still
+  generate `id_ecdsa_p384` and `id_ed25519`. `-i` accepts unencrypted OpenSSH
+  keys of all three types. Append the complete printed public
   line to the server's `~user/.config/quish/authorized_keys`, not SSH's file.
   Keep the old login open and the old key authorized. Unset `QUISH_OIDC_TOKEN`
-  and verify `quish -i ~/.config/quish/id_ecdsa_p384 user@host` in a fresh
-  connection before removing the old line. Verify again after removal. If the
-  new login fails, use the existing session to correct enrollment.
+  and verify `quish -i ~/.config/quish/id_mldsa44_ed25519 user@host` in a fresh
+  connection. Verify independent recovery access, remove separately authorized
+  classical keys and set `require_composite_users = ["user"]` in server TOML
+  (or repeat `--require-composite-user USER`). Restart and test again. The
+  monitor denies password (including PAM+TOTP), OIDC and standalone classical
+  keys for these accounts, even if a classical key remains listed. Never
+  authorize a component separately. Use the recovery channel to correct a
+  failed enrollment; don't roll back to a server that ignores the minimum.
+  This changes user authentication only; host authentication remains classical.
 
 ### User proof format (protocol v2)
 
@@ -136,6 +143,23 @@ or protocol version change. Existing Ed25519 credentials are unchanged.
   `1700000000`, exporter bytes `00` through `1f` in order. Generated with
   `ssh-keygen` and Python cryptography deterministic ECDSA (RFC 6979).
   Never authorize this published key.
+- `01 02` selects `ssh-mldsa44-ed25519` with the same username, time and
+  signed input, replacing the point with the 1,344-byte composite public key
+  and the signature with the 2,484-byte composite signature from
+  [draft-ietf-sshm-composite-sigs-01](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-01.html).
+  Both components must verify for one authorized identity. No SSH string
+  lengths or nested algorithm names. The [OpenSSH 10.6p1](https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p1.tar.gz)
+  `regress/unittests/sshsig/testdata` key and public line are public test
+  material only. The [composite proof](quish-auth/tests/fixtures/mldsa44-ed25519.proof)
+  uses the same `alice`, time and exporter as above. OpenSSH `sshkey_sign`
+  signed the input directly; the signature is the inner SSH signature string.
+- Maximum composite proof: 4,094 decoded bytes, 5,471 bytes including `Bearer qpk~`
+  and padding. The entire H3 field section must fit 8,192 bytes including
+  pseudo-fields and 32 bytes overhead per field. The serialized monitor request
+  and the entire `authorized_keys` file each have independent 64 KiB limits;
+  an oversized file authorizes nothing. `ssh-mldsa87-p384` is not accepted:
+  its maximum inline Authorization value alone would take 10,267 bytes, and
+  OpenSSH 10.6p1 lacks that key type.
 
 ### Server trust and rotation
 
@@ -258,7 +282,7 @@ malformed file (or an unknown key) fails loud, naming the file.
 
 ```toml
 [defaults]
-identity = "~/.config/quish/id_ecdsa_p384"   # optional; tilde-expanded
+identity = "~/.config/quish/id_mldsa44_ed25519"   # optional; tilde-expanded
 
 [hosts.prod]                    # "prod" is the alias used on the CLI
 host = "prod.example.com"       # required in every [hosts.*] block

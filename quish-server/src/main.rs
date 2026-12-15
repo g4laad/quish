@@ -112,6 +112,11 @@ struct Args {
     #[arg(long = "deny-user", value_name = "USER")]
     deny_users: Vec<String>,
 
+    /// Require a composite public-key proof for this user (repeatable).
+    /// Overrides `require_composite_users = [...]` in the config.
+    #[arg(long = "require-composite-user", value_name = "USER")]
+    require_composite_users: Vec<String>,
+
     /// Internal: run as the privilege-dropped worker (spawned by the monitor).
     #[arg(long, hide = true)]
     internal_worker: bool,
@@ -182,6 +187,11 @@ fn main() -> anyhow::Result<()> {
             file.deny_users.unwrap_or_default()
         } else {
             args.deny_users
+        },
+        require_composite_users: if args.require_composite_users.is_empty() {
+            file.require_composite_users.unwrap_or_default()
+        } else {
+            args.require_composite_users
         },
     };
     // OIDC is config-file only this slice (no CLI flags); resolve its defaults now.

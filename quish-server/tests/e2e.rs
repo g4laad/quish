@@ -675,7 +675,7 @@ fn keygen_rotates_ed25519_to_p384_on_fresh_logins() {
     assert_pubkey_login(&server, &old);
 
     // Keep the daemon running; every login starts a separate client and connection.
-    let p384 = keygen(home.path(), &[]);
+    let p384 = keygen(home.path(), &["-t", "p384"]);
     assert!(
         p384.starts_with("ecdsa-sha2-nistp384 "),
         "unexpected key: {p384}"
@@ -1472,8 +1472,14 @@ fn pubkey_still_works_with_oidc_enabled() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".config/quish");
     let ed = keygen(home.path(), &["-t", "ed25519"]);
-    let p384 = keygen(home.path(), &[]);
-    std::fs::write(dir.join("authorized_keys"), format!("{ed}\n{p384}\n")).unwrap();
+    let p384 = keygen(home.path(), &["-t", "p384"]);
+    let composite = keygen(home.path(), &[]);
+    assert!(composite.starts_with("ssh-mldsa44-ed25519 "));
+    std::fs::write(
+        dir.join("authorized_keys"),
+        format!("{ed}\n{p384}\n{composite}\n"),
+    )
+    .unwrap();
 
     let (cfg, _signing) = oidc_setup();
     let server = DevServer::start_full(
@@ -1483,4 +1489,5 @@ fn pubkey_still_works_with_oidc_enabled() {
     );
     assert_pubkey_login(&server, &dir.join("id_ed25519"));
     assert_pubkey_login(&server, &dir.join("id_ecdsa_p384"));
+    assert_pubkey_login(&server, &dir.join("id_mldsa44_ed25519"));
 }

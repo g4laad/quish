@@ -287,6 +287,12 @@ pub async fn ctrl_recv<T: DeserializeOwned>(sock: &UnixSeqpacket) -> Result<Recv
         .await
         .context("ctrl recv")?;
 
+    // A truncated packet may itself be a valid postcard prefix. Dropping the
+    // ancillary reader also closes any descriptors that did fit.
+    if info.truncated() || info.ancillary_truncated() {
+        warn!("truncated ipc frame; skipping");
+        return Ok(Recv::Bad);
+    }
     let mut fds = Vec::new();
     for m in reader.into_messages() {
         if let OwnedAncillaryMessage::FileDescriptors(f) = m {
@@ -297,8 +303,12 @@ pub async fn ctrl_recv<T: DeserializeOwned>(sock: &UnixSeqpacket) -> Result<Recv
     if n == 0 && fds.is_empty() {
         return Ok(Recv::Closed);
     }
-    match postcard::from_bytes(&buf[..n]) {
-        Ok(msg) => Ok(Recv::Msg(msg, fds)),
+    match postcard::take_from_bytes(&buf[..n]) {
+        Ok((msg, [])) => Ok(Recv::Msg(msg, fds)),
+        Ok(_) => {
+            warn!(n, "trailing bytes in ipc frame; skipping");
+            Ok(Recv::Bad)
+        }
         Err(e) => {
             // A bad request gets no session: drop any received fds (they close
             // on drop) and skip the frame rather than killing the loop.
@@ -359,6 +369,57 @@ mod tests {
         let (a, b) = UnixSeqpacket::pair().unwrap();
         // A lone 0x7f varint selects Response variant 127, which does not exist.
         a.send(&[0x7fu8]).await.unwrap();
+        assert!(matches!(
+            ctrl_recv::<Response>(&b).await.unwrap(),
+            Recv::Bad
+        ));
+    }
+
+    #[tokio::test]
+    async fn ctrl_recv_requires_one_complete_packet_and_recovers() {
+        let (a, b) = UnixSeqpacket::pair().unwrap();
+        // The extra byte would otherwise be discarded by recvmsg, leaving
+        // exactly one fully decodable packet in the receive buffer.
+        let packet = (u64::MAX, "x".repeat(IPC_CAP - 10 - 3));
+        let mut bytes = postcard::to_stdvec(&packet).unwrap();
+        assert_eq!(bytes.len(), IPC_CAP);
+        bytes.push(0);
+        a.send(&bytes).await.unwrap();
+        assert!(matches!(
+            ctrl_recv::<Packet<String>>(&b).await.unwrap(),
+            Recv::Bad
+        ));
+        a.send(&bytes[..IPC_CAP - 1]).await.unwrap();
+        assert!(matches!(
+            ctrl_recv::<Packet<String>>(&b).await.unwrap(),
+            Recv::Bad
+        ));
+        // Trailing bytes inside the cap are not part of the RPC either.
+        a.send(&[1, 0, 0]).await.unwrap();
+        assert!(matches!(
+            ctrl_recv::<Packet<String>>(&b).await.unwrap(),
+            Recv::Bad
+        ));
+        ctrl_send(&a, &packet, &[]).await.unwrap();
+        assert!(matches!(
+            ctrl_recv::<Packet<String>>(&b).await.unwrap(),
+            Recv::Msg(received, _) if received == packet
+        ));
+    }
+
+    #[tokio::test]
+    async fn ctrl_recv_rejects_truncated_file_descriptors() {
+        use std::os::fd::AsFd;
+
+        let (a, b) = UnixSeqpacket::pair().unwrap();
+        let mut storage = [0; ANC_CAP * 4];
+        let mut anc = AncillaryMessageWriter::new(&mut storage);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        anc.add_fds([file.as_fd(); 24]).unwrap();
+        let bytes = postcard::to_stdvec(&Response::Spawned { session_id: 1 }).unwrap();
+        a.send_vectored_with_ancillary(&[IoSlice::new(&bytes)], &mut anc)
+            .await
+            .unwrap();
         assert!(matches!(
             ctrl_recv::<Response>(&b).await.unwrap(),
             Recv::Bad

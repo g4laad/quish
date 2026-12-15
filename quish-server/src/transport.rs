@@ -85,6 +85,10 @@ impl ChallengeStore {
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Max concurrent channels (bidi request streams) per connection.
 const MAX_CHANNELS_PER_CONN: u32 = 16;
+/// RFC 9114 field-section size: names + values + 32 bytes per field, including
+/// pseudo-fields. A composite Authorization (<5600 bytes) leaves over 2 KiB
+/// for the other CONNECT fields. Channel DATA frame limits do not apply here.
+const MAX_FIELD_SECTION_SIZE: u64 = 8 * 1024;
 /// A fresh connection must send its first request within this window.
 const FIRST_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// Hard ceiling on how long one auth attempt may take (guards a hung monitor).
@@ -93,6 +97,50 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 /// rejected (the connection stays up; anti-enumeration is preserved). Overridable
 /// via config file / `--max-auth-fails`; this is the built-in fallback.
 pub(crate) const DEFAULT_MAX_AUTH_FAILS: u32 = 6;
+
+/// Reserve a potential failure before starting verification. Parallel CONNECTs
+/// must not all spend the last attempt, nor lose valid channels to a temporary
+/// shortage of slots while earlier successful requests are still in flight.
+struct AuthBudget {
+    remaining: AtomicU32,
+    slots: tokio::sync::Semaphore,
+}
+
+impl AuthBudget {
+    fn new(limit: u32) -> Self {
+        let slots = tokio::sync::Semaphore::new(limit.min(MAX_CHANNELS_PER_CONN) as usize);
+        if limit == 0 {
+            slots.close();
+        }
+        Self {
+            remaining: AtomicU32::new(limit),
+            slots,
+        }
+    }
+
+    async fn attempt(&self, verify: impl Future<Output = AuthOutcome>) -> Option<AuthOutcome> {
+        let permit = self.slots.acquire().await.ok()?;
+        let outcome = verify.await;
+        if matches!(outcome, AuthOutcome::Deny) {
+            let before = self.remaining.fetch_sub(1, Ordering::Relaxed);
+            if before <= MAX_CHANNELS_PER_CONN {
+                permit.forget();
+            }
+            if before == 1 {
+                self.slots.close();
+            }
+        }
+        Some(outcome)
+    }
+}
+
+fn h3_server() -> h3::server::Builder {
+    let mut builder = h3::server::builder();
+    builder
+        .enable_extended_connect(true)
+        .max_field_section_size(MAX_FIELD_SECTION_SIZE);
+    builder
+}
 
 /// QUIC transport limits shared by dev and privsep endpoints.
 pub fn transport_config() -> Arc<quinn::TransportConfig> {
@@ -265,13 +313,12 @@ async fn handle_connection(
         challenge: None,
     };
 
-    let mut h3conn = h3::server::builder()
-        .enable_extended_connect(true)
+    let mut h3conn = h3_server()
         .build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(conn))
         .await
         .context("h3 handshake")?;
 
-    let conn_fails = Arc::new(AtomicU32::new(0));
+    let budget = Arc::new(AuthBudget::new(max_auth_fails));
     let mut first = true;
     // Dropping the connection cancels even quiet, half-closed channels.
     let mut requests = tokio::task::JoinSet::new();
@@ -293,20 +340,17 @@ async fn handle_connection(
                 let backend = backend.clone();
                 let limiter = limiter.clone();
                 let conn_info = conn_info.clone();
-                let conn_fails = conn_fails.clone();
+                let budget = budget.clone();
                 let forwards = forwards.clone();
                 while requests.try_join_next().is_some() {}
+                // Resets can free QUIC stream credit before auth tasks finish.
+                anyhow::ensure!(
+                    requests.len() < MAX_CHANNELS_PER_CONN as usize,
+                    "too many outstanding requests"
+                );
                 requests.spawn(async move {
                     if let Err(e) = handle_request(
-                        resolver,
-                        path,
-                        backend,
-                        limiter,
-                        conn_info,
-                        conn_id,
-                        conn_fails,
-                        max_auth_fails,
-                        forwards,
+                        resolver, path, backend, limiter, conn_info, conn_id, budget, forwards,
                     )
                     .await
                     {
@@ -329,13 +373,12 @@ async fn handle_request(
     limiter: Arc<RateLimiter>,
     conn_info: ConnInfo,
     conn_id: u64,
-    conn_fails: Arc<AtomicU32>,
-    max_auth_fails: u32,
+    budget: Arc<AuthBudget>,
     forwards: Arc<ForwardManager>,
 ) -> Result<()> {
-    let (req, mut stream) = resolver
-        .resolve_request()
+    let (req, mut stream) = timeout(FIRST_REQUEST_DEADLINE, resolver.resolve_request())
         .await
+        .context("request headers timed out")?
         .context("resolving request")?;
 
     let is_quish = req.method() == Method::CONNECT
@@ -363,34 +406,34 @@ async fn handle_request(
 
     // A connection that keeps failing auth gets cheap 401s (no monitor round-trip)
     // once over the cap — bounds spam without dropping the connection.
-    if conn_fails.load(Ordering::Relaxed) >= max_auth_fails {
+    let outcome = budget
+        .attempt(async {
+            tokio::time::sleep(limiter.backoff(ip)).await;
+            let authorization = req
+                .headers()
+                .get(quish_proto::HEADER_AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            let answer = req
+                .headers()
+                .get(quish_proto::HEADER_CHALLENGE_RESPONSE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(quish_proto::decode_challenge_answer);
+            timeout(
+                AUTH_DEADLINE,
+                backend.authenticate(conn_id, authorization, answer.as_ref(), &conn_info),
+            )
+            .await
+            .unwrap_or(AuthOutcome::Deny)
+        })
+        .await;
+    let Some(outcome) = outcome else {
         respond(&mut stream, StatusCode::UNAUTHORIZED).await?;
         return stream.finish().await.map_err(Into::into);
-    }
-
-    // Escalating per-IP backoff before the attempt, then a hard deadline.
-    tokio::time::sleep(limiter.backoff(ip)).await;
-    let authorization = req
-        .headers()
-        .get(quish_proto::HEADER_AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    // A challenge follow-up round echoes its opaque token + responses here.
-    let answer = req
-        .headers()
-        .get(quish_proto::HEADER_CHALLENGE_RESPONSE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(quish_proto::decode_challenge_answer);
-    let outcome = timeout(
-        AUTH_DEADLINE,
-        backend.authenticate(conn_id, authorization, answer.as_ref(), &conn_info),
-    )
-    .await
-    .unwrap_or(AuthOutcome::Deny);
+    };
 
     match outcome {
         AuthOutcome::Deny => {
             limiter.record_failure(ip);
-            conn_fails.fetch_add(1, Ordering::Relaxed);
             info!(%conn_id, peer = %conn_info.peer_addr, "auth failed");
             respond(&mut stream, StatusCode::UNAUTHORIZED).await?;
             stream.finish().await.map_err(Into::into)
@@ -399,7 +442,7 @@ async fn handle_request(
             // Not a failure: leave conn_fails/limiter untouched. Reply 401 + the
             // challenge header and finish this stream; the client answers on a
             // fresh CONNECT (challenge state is parked server-side, keyed by
-            // conn_id). The conn_fails cap check above still guards terminal
+            // conn_id). The attempt budget above still guards terminal
             // failures, and the per-IP backoff already ran before this attempt.
             info!(%conn_id, "auth challenge issued");
             respond_challenge(&mut stream, &challenge).await?;

@@ -1,5 +1,5 @@
 //! Public-key auth: signed, channel-bound tokens verified against a per-server
-//! `authorized_keys` file (OpenSSH Ed25519 or ECDSA P-384).
+//! `authorized_keys` file (OpenSSH composite or classical identities).
 //!
 //! The token is single-round-trip and replay-proof: its signature covers the
 //! TLS channel binding (so it can't be replayed on another connection) plus a
@@ -37,18 +37,22 @@ const MAX_AUTHORIZED_KEYS_BYTES: u64 = 64 * 1024;
 fn read_authorized_keys(path: &std::path::Path) -> Option<String> {
     let mut f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
     let meta = f.metadata().ok()?;
-    if !meta.file_type().is_file() {
+    if !meta.file_type().is_file() || meta.len() > MAX_AUTHORIZED_KEYS_BYTES {
         return None; // reject FIFO/device/dir/socket
     }
     let mut buf = Vec::new();
     f.by_ref()
-        .take(MAX_AUTHORIZED_KEYS_BYTES)
+        .take(MAX_AUTHORIZED_KEYS_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
+    // Reject the whole file even if it grew after metadata() and the prefix matched.
+    if buf.len() as u64 > MAX_AUTHORIZED_KEYS_BYTES {
+        return None;
+    }
     String::from_utf8(buf).ok()
 }
 
@@ -103,7 +107,7 @@ pub fn sign_token(
     BASE64_STANDARD.encode(postcard::to_stdvec(&token).expect("token encodes"))
 }
 
-/// Load an OpenSSH Ed25519 or P-384 private key and mint a token bound
+/// Load an OpenSSH private key and mint a token bound
 /// to `binding` for `username`, timestamped now.
 pub fn build_token(
     openssh_private_key: &[u8],
@@ -116,9 +120,12 @@ pub fn build_token(
         let signing = ed25519_dalek::SigningKey::from_bytes(&kp.private.to_bytes());
         return Ok(sign_token(&signing, username, binding, now_secs()));
     }
+    if let Some(pair) = key.key_data().mldsa44_ed25519() {
+        return proof::sign_composite(pair, username, binding, now_secs());
+    }
     let Some(ssh_key::private::EcdsaKeypair::NistP384 { public, private }) = key.key_data().ecdsa()
     else {
-        anyhow::bail!("expected an OpenSSH Ed25519 or ECDSA P-384 identity");
+        anyhow::bail!("expected an OpenSSH ML-DSA-44/Ed25519, Ed25519 or ECDSA P-384 identity");
     };
     proof::sign(
         private.as_slice(),
@@ -131,6 +138,7 @@ pub fn build_token(
 
 #[derive(Clone, Copy)]
 pub enum KeyAlgorithm {
+    MlDsa44Ed25519,
     P384,
     Ed25519,
 }
@@ -144,6 +152,7 @@ pub fn generate_keypair(
     algorithm: KeyAlgorithm,
 ) -> anyhow::Result<(zeroize::Zeroizing<String>, String)> {
     let algorithm = match algorithm {
+        KeyAlgorithm::MlDsa44Ed25519 => ssh_key::Algorithm::MlDsa44Ed25519,
         KeyAlgorithm::P384 => ssh_key::Algorithm::Ecdsa {
             curve: ssh_key::EcdsaCurve::NistP384,
         },
@@ -213,43 +222,42 @@ impl AuthBackend for PubkeyBackend {
     }
 
     fn supports(&self, creds: &Credentials) -> bool {
-        matches!(creds, Credentials::SignedToken(_) | Credentials::P384(_))
+        matches!(creds, Credentials::SignedToken(_) | Credentials::Proof(_))
     }
 
     async fn authenticate(&self, conn: &ConnInfo, creds: &Credentials) -> Verdict {
-        let (username, timestamp, pubkey) = match creds {
-            Credentials::SignedToken(tok) => (
-                &tok.username,
-                tok.timestamp,
-                KeyData::Ed25519(Ed25519PublicKey(tok.pubkey)),
-            ),
-            Credentials::P384(tok) => (&tok.username, tok.timestamp, KeyData::Ecdsa(tok.key)),
+        let (username, timestamp) = match creds {
+            Credentials::SignedToken(tok) => (&tok.username, tok.timestamp),
+            Credentials::Proof(tok) => (&tok.username, tok.timestamp),
             _ => return Verdict::Deny,
         };
         if timestamp.abs_diff(now_secs()) > TIMESTAMP_WINDOW_SECS {
             return Verdict::Deny;
         }
-        // Key must be explicitly authorized for the claimed user. The file read is
-        // bounded and de-symlinked, and runs off this serial control task so a
-        // hostile target file can't stall or freeze the monitor's reactor.
-        let authorized = {
-            let path = (self.resolver)(username);
-            tokio::task::spawn_blocking(move || match path {
-                Some(p) => match read_authorized_keys(&p) {
-                    Some(contents) => contents.lines().any(|line| key_line_matches(line, &pubkey)),
-                    None => false,
-                },
-                None => false,
-            })
-            .await
-            .unwrap_or(false)
-        };
-        if !authorized {
+        let Some(path) = (self.resolver)(username) else {
             return Verdict::Deny;
-        }
+        };
+        // Keep file I/O and composite verification off the monitor reactor.
+        // Match the complete identity before doing any signature work.
+        let authorized = move |key: &KeyData| {
+            read_authorized_keys(&path)
+                .is_some_and(|contents| contents.lines().any(|line| key_line_matches(line, key)))
+        };
+        let binding = conn.channel_binding;
         let valid = match creds {
-            Credentials::SignedToken(tok) => tok.verify(&conn.channel_binding),
-            Credentials::P384(tok) => tok.verify(&conn.channel_binding),
+            Credentials::Proof(tok) => {
+                let tok = std::sync::Arc::clone(tok);
+                tokio::task::spawn_blocking(move || authorized(&tok.key) && tok.verify(&binding))
+                    .await
+                    .unwrap_or(false)
+            }
+            Credentials::SignedToken(tok) => {
+                let key = KeyData::Ed25519(Ed25519PublicKey(tok.pubkey));
+                tokio::task::spawn_blocking(move || authorized(&key))
+                    .await
+                    .unwrap_or(false)
+                    && tok.verify(&binding)
+            }
             _ => false,
         };
         if valid {
@@ -294,6 +302,116 @@ mod tests {
     const P384_KEY: &[u8] = include_bytes!("../tests/fixtures/p384");
     const P384_PUBLIC: &str = include_str!("../tests/fixtures/p384.pub");
     const VECTOR: &str = include_str!("../tests/fixtures/p384.proof");
+    // OpenSSH 10.6p1 regress/unittests/sshsig/testdata, not generated by ssh-key.
+    const COMPOSITE_KEY: &[u8] = include_bytes!("../tests/fixtures/mldsa44-ed25519");
+    const COMPOSITE_PUBLIC: &str = include_str!("../tests/fixtures/mldsa44-ed25519.pub");
+
+    #[test]
+    fn openssh_composite_identity_and_signature() {
+        let key = ssh_key::PrivateKey::from_openssh(COMPOSITE_KEY).unwrap();
+        let public = ssh_key::PublicKey::from_openssh(COMPOSITE_PUBLIC).unwrap();
+        assert_eq!(key.public_key().key_data(), public.key_data());
+        // sshkey_sign() from OpenSSH signed the Quish input directly, not SSHSIG.
+        let token = include_str!("../tests/fixtures/mldsa44-ed25519.proof").trim();
+        let proof = proof::Proof::parse(token.strip_prefix(proof::PREFIX).unwrap()).unwrap();
+        assert_eq!(&proof.key, public.key_data());
+        assert_eq!(proof.username, "alice");
+        assert_eq!(proof.timestamp, 1_700_000_000);
+        assert!(proof.verify(&std::array::from_fn(|i| i as u8)));
+    }
+
+    #[test]
+    fn composite_proofs_reject_component_substitution_and_wrong_lengths() {
+        let binding = [42; 32];
+        let name = "a".repeat(255);
+        let raw = |key: &[u8], exporter: &[u8; 32]| {
+            let token = build_token(key, &name, exporter).unwrap();
+            BASE64_STANDARD
+                .decode(token.strip_prefix(proof::PREFIX).unwrap())
+                .unwrap()
+        };
+        let valid = |bytes: &[u8]| {
+            proof::Proof::parse(&BASE64_STANDARD.encode(bytes)).is_some_and(|p| p.verify(&binding))
+        };
+        let original = raw(COMPOSITE_KEY, &binding);
+        assert_eq!(original.len(), 4094);
+        assert!(valid(&original));
+        assert!(build_token(COMPOSITE_KEY, &"a".repeat(256), &binding).is_err());
+        let sig = original.len() - 2484;
+        let ed = original.len() - 64;
+        for offset in [1, 3, 258, 258 + 1312, sig, ed] {
+            let mut bad = original.clone();
+            bad[offset] ^= 1;
+            assert!(!valid(&bad));
+        }
+        let mut bad = original.clone();
+        bad.push(0);
+        assert!(!valid(&bad));
+        assert!(!valid(&original[..ed]));
+        assert!(!valid(&original[..original.len() - 1]));
+        let mut swapped = original.clone();
+        swapped[sig..].rotate_right(64);
+        assert!(!valid(&swapped));
+        let (other, _) = generate_keypair("other", KeyAlgorithm::MlDsa44Ed25519).unwrap();
+        for different in [
+            raw(other.as_bytes(), &binding),
+            raw(COMPOSITE_KEY, &[43; 32]),
+        ] {
+            for range in [sig..ed, ed..original.len()] {
+                let mut mixed = original.clone();
+                mixed[range.clone()].copy_from_slice(&different[range]);
+                assert!(!valid(&mixed));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_minimum_and_whole_file_limit() {
+        use crate::{Registry, UserPolicy, bearer_header};
+        let binding = [7; 32];
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let ed_line = openssh_line(ed.verifying_key().to_bytes());
+        let mut file = format!("{ed_line}\n{P384_PUBLIC}\n{COMPOSITE_PUBLIC}\n#");
+        file.push_str(&" ".repeat(MAX_AUTHORIZED_KEYS_BYTES as usize - file.len()));
+        let path = keys_file_with(&file);
+        let registry = |policy| {
+            Registry::new(
+                vec![Box::new(PubkeyBackend::new(path.clone()))],
+                std::time::Duration::ZERO,
+                policy,
+            )
+        };
+        let strict = registry(UserPolicy {
+            require_composite_users: vec!["alice".into()],
+            ..Default::default()
+        });
+        let normal = registry(UserPolicy::default());
+        let login = conn(binding);
+        let allowed = Verdict::Allow {
+            user: "alice".into(),
+        };
+        for token in [
+            sign_token(&ed, "alice", &binding, now_secs()),
+            build_token(P384_KEY, "alice", &binding).unwrap(),
+        ] {
+            let header = bearer_header(&token);
+            assert_eq!(normal.verdict(Some(&header), &login).await, allowed);
+            assert_eq!(strict.verdict(Some(&header), &login).await, Verdict::Deny);
+        }
+        let header = bearer_header(&build_token(COMPOSITE_KEY, "alice", &binding).unwrap());
+        assert_eq!(strict.verdict(Some(&header), &login).await, allowed);
+        file.push(' ');
+        std::fs::write(&path, file).unwrap();
+        assert_eq!(strict.verdict(Some(&header), &login).await, Verdict::Deny);
+        let key = ssh_key::PrivateKey::from_openssh(COMPOSITE_KEY).unwrap();
+        let pair = key.key_data().mldsa44_ed25519().unwrap();
+        std::fs::write(&path, openssh_line(pair.public.ed25519().0)).unwrap();
+        assert_eq!(normal.verdict(Some(&header), &login).await, Verdict::Deny);
+        std::fs::write(&path, COMPOSITE_PUBLIC).unwrap();
+        let component = ed25519_dalek::SigningKey::from_bytes(&pair.private.ed25519().to_bytes());
+        let header = bearer_header(&sign_token(&component, "alice", &binding, now_secs()));
+        assert_eq!(normal.verdict(Some(&header), &login).await, Verdict::Deny);
+    }
 
     #[test]
     fn independent_p384_vector_and_legacy_rejection() {
@@ -327,7 +445,7 @@ mod tests {
         assert!(build_token(include_bytes!("../tests/fixtures/p256"), "alice", &[0; 32]).is_err());
         let parse = |token: &str| crate::parse_authorization(Some(&crate::bearer_header(token)));
         let max = build_token(P384_KEY, &"a".repeat(255), &[0; 32]).unwrap();
-        assert!(matches!(parse(&max), Some(Credentials::P384(_))));
+        assert!(matches!(parse(&max), Some(Credentials::Proof(_))));
         assert!(build_token(P384_KEY, &"a".repeat(256), &[0; 32]).is_err());
         assert!(parse("qpk~a.b.c").is_none());
         let mut bytes = BASE64_STANDARD

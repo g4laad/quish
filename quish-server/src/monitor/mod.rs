@@ -49,6 +49,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let scheme = identity.signer.scheme();
     let fingerprint = quish_proto::cert_fingerprint(&identity.cert);
     info!(%fingerprint, ?scheme, "host certificate SHA-256");
+    let registry = build_registry(cfg.totp, cfg.policy, cfg.oidc)?;
 
     // Root-only socket dir: a sibling of the chroot dir so it isn't exposed inside
     // the chroot. Created exclusively (fails if it already exists) so a local
@@ -62,8 +63,6 @@ pub fn run(cfg: Config) -> Result<()> {
     let sign_listener = UnixListener::bind(&sign_path).context("bind sign socket")?;
     spawn_sign_thread(sign_listener, identity.signer);
 
-    // Auth registry (pubkey per-user; PAM when compiled in).
-    let registry = build_registry(cfg.totp, cfg.policy, cfg.oidc);
     let exe = std::env::current_exe().context("current_exe")?;
 
     // Everything below needs the reactor (seqpacket listener registers with it).

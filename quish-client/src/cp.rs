@@ -33,7 +33,7 @@ pub(crate) struct CpArgs {
     /// Destination: a local path, or `[user@]host:path` (remote).
     /// A trailing '/' means "into that directory".
     pub(crate) dst: OsString,
-    /// OpenSSH ECDSA P-384 or Ed25519 private key (else password auth).
+    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key (else password auth).
     #[arg(short, long)]
     pub(crate) identity: Option<std::path::PathBuf>,
     /// Server UDP port. [default: host block `port`, else 4433]
