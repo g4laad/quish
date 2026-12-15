@@ -199,6 +199,27 @@ async fn connect_field_budget_counts_pseudo_fields_and_rejects_truncation() {
     .expect("header resolution stalled");
 }
 
+#[test]
+fn expired_or_incorrect_challenge_tokens_consume_the_round() {
+    use super::{CHALLENGE_TTL, ChallengeStore, Instant};
+    let store = ChallengeStore::default();
+    let state = quish_auth::ChallengeState {
+        token: "fresh".into(),
+        pending_user: Some("alice".into()),
+        factor: quish_auth::FirstFactor::PublicKey,
+    };
+    store.insert(1, state.clone());
+    assert!(store.take(1, "wrong").is_none());
+    assert!(store.take(1, "fresh").is_none());
+    store
+        .inner
+        .lock()
+        .unwrap()
+        .insert(1, (state, Instant::now() - CHALLENGE_TTL));
+    assert!(store.take(1, "fresh").is_none());
+    assert!(store.inner.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn concurrent_failures_cannot_spend_the_same_attempt() {
     use super::{AuthBudget, AuthOutcome, Backend, MAX_CHANNELS_PER_CONN};

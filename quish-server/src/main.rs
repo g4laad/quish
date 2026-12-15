@@ -57,7 +57,7 @@ struct Args {
     /// Dev mode only: also require a TOTP second factor after the dev password.
     /// The value is the shared secret (base32, RFC 4648). Turns on the
     /// challenge/2FA path for root-free local e2e.
-    #[arg(long, value_name = "BASE32")]
+    #[arg(long, value_name = "SECRET", requires = "dev_insecure_user")]
     dev_insecure_totp_secret: Option<String>,
 
     /// Require a per-user TOTP second factor (privsep mode). Each user's base32
@@ -65,6 +65,10 @@ struct Args {
     /// the password first factor. Or set `totp = true` in the config file.
     #[arg(long)]
     totp: bool,
+
+    /// Require TOTP after public-key login (also without PAM).
+    #[arg(long)]
+    pubkey_totp: bool,
 
     /// Chroot directory for the worker (privsep mode). [default: /run/quishd]
     #[arg(long)]
@@ -194,15 +198,27 @@ fn main() -> anyhow::Result<()> {
             args.require_composite_users
         },
     };
-    // OIDC is config-file only this slice (no CLI flags); resolve its defaults now.
-    let oidc = file.oidc.map(config::OidcConfig::into_backend);
+    let pubkey_totp = args.pubkey_totp || file.pubkey_totp.unwrap_or(false);
+    anyhow::ensure!(
+        !pubkey_totp || file.oidc.is_none(),
+        "remove [oidc] before enabling pubkey_totp: bearer tokens cannot satisfy key MFA"
+    );
+    let oidc = file
+        .oidc
+        .map(config::OidcConfig::into_backend)
+        .transpose()?;
 
     if let Some(dev_user) = args.dev_insecure_user {
+        anyhow::ensure!(
+            !totp,
+            "totp requires PAM in production; use --dev-insecure-totp-secret in dev mode"
+        );
         return run_dev(
             listen,
             path,
             dev_user,
             args.dev_insecure_totp_secret,
+            pubkey_totp,
             max_auth_fails,
             allow_forward,
             allow_remote_forward,
@@ -227,6 +243,7 @@ fn main() -> anyhow::Result<()> {
         allow_remote_forward,
         no_seccomp,
         totp,
+        pubkey_totp,
         policy,
         oidc,
     })
@@ -239,30 +256,30 @@ fn run_dev(
     path: String,
     dev_user: String,
     dev_totp_secret: Option<String>,
+    pubkey_totp: bool,
     max_auth_fails: u32,
     allow_forward: bool,
     allow_remote_forward: bool,
     policy: quish_auth::UserPolicy,
     oidc: Option<quish_auth::oidc::OidcConfig>,
 ) -> anyhow::Result<()> {
-    // With a dev TOTP secret, wrap the dev password backend so every password
-    // login must clear a second factor (always-challenge). One vec entry either
-    // way, exactly like the privsep registry.
-    let password: Box<dyn AuthBackend> = match dev_totp_secret {
-        Some(b32) => {
-            let secret = quish_auth::totp::decode_base32_secret(&b32)
-                .context("--dev-insecure-totp-secret is not valid base32")?;
-            Box::new(quish_auth::totp::TotpBackend::new(
-                Box::new(DevInsecureBackend::new(dev_user)),
-                Box::new(move |_user| Some(secret.clone())),
-            ))
+    use quish_auth::totp::{Secret, TotpBackend, Verifier};
+    let mut password: Box<dyn AuthBackend> = Box::new(DevInsecureBackend::new(dev_user));
+    let mut pubkey: Box<dyn AuthBackend> = Box::new(PubkeyBackend::new(authorized_keys_path()?));
+    if let Some(record) = dev_totp_secret {
+        let secret = Secret::parse(&record).context("invalid --dev-insecure-totp-secret")?;
+        let verifier = Verifier::new(move |_| Some(secret.clone()));
+        password = Box::new(TotpBackend::new(password, verifier.clone()));
+        if pubkey_totp {
+            pubkey = Box::new(TotpBackend::new(pubkey, verifier));
         }
-        None => Box::new(DevInsecureBackend::new(dev_user)),
-    };
-    let mut backends: Vec<Box<dyn AuthBackend>> = vec![
-        password,
-        Box::new(PubkeyBackend::new(authorized_keys_path()?)),
-    ];
+    } else {
+        anyhow::ensure!(
+            !pubkey_totp,
+            "dev pubkey_totp requires --dev-insecure-totp-secret"
+        );
+    }
+    let mut backends = vec![password, pubkey];
     if let Some(oidc) = oidc {
         backends.push(Box::new(quish_auth::oidc::OidcBackend::new(oidc)));
     }

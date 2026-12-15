@@ -65,7 +65,7 @@ impl ChallengeStore {
             .lock()
             .expect("challenge store poisoned")
             .remove(&conn_id)?;
-        if created.elapsed() > CHALLENGE_TTL || state.token != token {
+        if created.elapsed() >= CHALLENGE_TTL || state.token != token {
             return None;
         }
         Some(state)
@@ -179,11 +179,15 @@ impl Backend {
             } => {
                 let mut conn = conn.clone();
                 // Resume a parked challenge if this request answers one.
-                if let Some(ans) = answer {
+                let authorization = if let Some(ans) = answer {
                     conn.challenge = challenges
                         .take(conn_id, &ans.token)
                         .map(|state| ChallengeResponse::new(state, ans.responses.clone()));
-                }
+                    authorization.filter(|_| conn.challenge.is_some())
+                } else {
+                    challenges.clear(conn_id);
+                    authorization
+                };
                 match registry.authenticate(authorization, &conn).await {
                     Verdict::Allow { .. } => AuthOutcome::Allow,
                     Verdict::Challenge { state, prompts } => {
@@ -413,11 +417,12 @@ async fn handle_request(
                 .headers()
                 .get(quish_proto::HEADER_AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
-            let answer = req
-                .headers()
-                .get(quish_proto::HEADER_CHALLENGE_RESPONSE)
+            let response = req.headers().get(quish_proto::HEADER_CHALLENGE_RESPONSE);
+            let answer = response
                 .and_then(|v| v.to_str().ok())
                 .and_then(quish_proto::decode_challenge_answer);
+            // A malformed answer must consume the challenge, not start a new login.
+            let authorization = authorization.filter(|_| response.is_none() || answer.is_some());
             timeout(
                 AUTH_DEADLINE,
                 backend.authenticate(conn_id, authorization, answer.as_ref(), &conn_info),

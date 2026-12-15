@@ -973,6 +973,36 @@ fn run_client_2fa(
     (out, start.elapsed())
 }
 
+#[test]
+#[ignore]
+fn totp_composite_login_requires_both_factors() {
+    let home = tempfile::tempdir().unwrap();
+    let key = keygen(home.path(), &[]);
+    let dir = home.path().join(".config/quish");
+    std::fs::write(dir.join("authorized_keys"), key).unwrap();
+    let (b32, raw) = totp_secret();
+    let server = DevServer::start_full(
+        "testuser",
+        &[
+            "--require-composite-user",
+            "testuser",
+            "--pubkey-totp",
+            "--dev-insecure-totp-secret",
+            &b32,
+        ],
+        home.path(),
+    );
+    let target = format!("testuser@{}", server.addr);
+    let path = dir.join("id_mldsa44_ed25519");
+    let args = ["-i", path.to_str().unwrap(), &target, "echo", "verified"];
+    let (bad, _) = run_client_2fa(&server, &args, "pw", Some("invalid"));
+    assert!(!bad.status.success());
+    let code = format!("{:06}", quish_auth::totp::current_code(&raw));
+    let (good, _) = run_client_2fa(&server, &args, "pw", Some(&code));
+    assert!(good.status.success(), "{good:?}");
+    assert_eq!(good.stdout, b"verified\n");
+}
+
 /// A full two-round login (password + correct TOTP) authenticates and runs the
 /// remote command.
 #[test]
@@ -1002,7 +1032,7 @@ fn totp_wrong_code_fails_uniformly_and_is_floored() {
         DevServer::start_with_args("testuser", &["--dev-insecure-totp-secret", b32.as_str()]);
     let target = format!("testuser@{}", server.addr);
 
-    let (out, elapsed) = run_client_2fa(&server, &[&target, "echo", "nope"], "pw", Some("000000"));
+    let (out, elapsed) = run_client_2fa(&server, &[&target, "echo", "nope"], "pw", Some("invalid"));
     assert!(!out.status.success(), "wrong TOTP must fail: {out:?}");
     assert!(
         !String::from_utf8_lossy(&out.stdout).contains("nope"),
@@ -1027,8 +1057,12 @@ fn totp_anti_enumeration_valid_and_invalid_user_indistinguishable() {
 
     // (valid user, right password, WRONG second factor)
     let valid_target = format!("testuser@{}", server.addr);
-    let (valid_out, valid_elapsed) =
-        run_client_2fa(&server, &[&valid_target, "echo", "x"], "pw", Some("000000"));
+    let (valid_out, valid_elapsed) = run_client_2fa(
+        &server,
+        &[&valid_target, "echo", "x"],
+        "pw",
+        Some("invalid"),
+    );
 
     // (INVALID user) — never provisioned; must be challenged and denied the same.
     let invalid_target = format!("ghostuser@{}", server.addr);
@@ -1036,7 +1070,7 @@ fn totp_anti_enumeration_valid_and_invalid_user_indistinguishable() {
         &server,
         &[&invalid_target, "echo", "x"],
         "pw",
-        Some("000000"),
+        Some("invalid"),
     );
 
     // Both fail, neither opens a session.

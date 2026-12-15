@@ -365,6 +365,67 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pubkey_totp_hides_first_factor_and_requires_enrollment() {
+        use crate::totp::{Secret, TotpBackend, Verifier, current_code};
+        use crate::{ChallengeResponse, Registry, bearer_header};
+        use tokio::time::{Duration, Instant};
+
+        const SECRET: &[u8] = b"12345678901234567890";
+        let keys = keys_file_with(P384_PUBLIC);
+        let backend = PubkeyBackend::with_resolver(Box::new(move |name| {
+            (name != "unknown").then(|| keys.clone())
+        }));
+        let verifier =
+            Verifier::new(|name| (name == "alice").then(|| Secret::sha1(SECRET.to_vec())));
+        let floor = Duration::from_secs(1);
+        let registry = Registry::new(
+            vec![Box::new(TotpBackend::new(Box::new(backend), verifier))],
+            floor,
+            Default::default(),
+        );
+        let mut shape = None;
+        let live_code = current_code(SECRET);
+        for (user, binding, allowed) in [
+            ("unknown", [7; 32], false),
+            ("unenrolled", [7; 32], false),
+            ("alice", [8; 32], false),
+            ("alice", [7; 32], true),
+            ("alice", [7; 32], false),
+        ] {
+            let header = bearer_header(&build_token(P384_KEY, user, &binding).unwrap());
+            let mut login = conn([7; 32]);
+            let start = Instant::now();
+            let Verdict::Challenge { state, prompts } =
+                registry.authenticate(Some(&header), &login).await
+            else {
+                panic!("expected an opaque challenge for {user}");
+            };
+            assert_eq!(start.elapsed(), floor);
+            assert_eq!(state.token.len(), 32);
+            assert_eq!(shape.get_or_insert_with(|| prompts.clone()), &prompts);
+            let code = if user == "unenrolled" {
+                current_code(&[])
+            } else {
+                live_code
+            };
+            login.challenge = Some(ChallengeResponse::new(state, vec![format!("{code:06}")]));
+            let start = Instant::now();
+            let result = registry.authenticate(Some(&header), &login).await;
+            if allowed {
+                assert_eq!(
+                    result,
+                    Verdict::Allow {
+                        user: "alice".into()
+                    }
+                );
+            } else {
+                assert_eq!(result, Verdict::Deny);
+                assert_eq!(start.elapsed(), floor);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn composite_minimum_and_whole_file_limit() {
         use crate::{Registry, UserPolicy, bearer_header};

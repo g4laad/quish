@@ -18,18 +18,24 @@
 //! pure Rust, no problematic transitive deps. `jsonwebtoken` still parses the
 //! JWKS, decodes the token, and enforces every registered-claim check
 //! (`exp`/`nbf`/`iss`/`aud`); we only supply the Ed25519 signature primitive.
-//! RS256 is a recorded follow-up (needs a gate-passing RSA backend).
+//! Only the configured issuer's pinned Ed25519 keys are eligible. The JWT
+//! header can identify a pin but cannot enable another algorithm or key source.
 //!
 //! Anti-enumeration: every failure path returns a plain [`Verdict::Deny`] with
 //! no distinct error and no claim values in logs; the registry's centralized,
 //! constant-time-floored 401 does the rest.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Once;
 
+use anyhow::{Context, ensure};
 use jsonwebtoken::crypto::{CryptoProvider, JwkUtils, JwtSigner, JwtVerifier};
 use jsonwebtoken::errors::{Error as JwtError, ErrorKind};
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{
+    CommonParameters, EllipticCurve, KeyAlgorithm, KeyOperations, OctetKeyPairParameters,
+    PublicKeyUse,
+};
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Validation, decode, decode_header, get_current_timestamp,
 };
@@ -70,14 +76,16 @@ fn verifier_factory(
     if *alg != Algorithm::EdDSA {
         return Err(JwtError::from(ErrorKind::InvalidAlgorithm));
     }
-    let raw: [u8; 32] = key
+    Ok(Box::new(EdVerifier(verifying_key(key)?)))
+}
+
+fn verifying_key(key: &DecodingKey) -> jsonwebtoken::errors::Result<ed25519_dalek::VerifyingKey> {
+    let raw = key
         .as_bytes()
-        .get(..32)
-        .and_then(|s| <[u8; 32]>::try_from(s).ok())
-        .ok_or_else(|| JwtError::from(ErrorKind::InvalidEddsaKey))?;
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&raw)
+        .try_into()
         .map_err(|_| JwtError::from(ErrorKind::InvalidEddsaKey))?;
-    Ok(Box::new(EdVerifier(vk)))
+    ed25519_dalek::VerifyingKey::from_bytes(raw)
+        .map_err(|_| JwtError::from(ErrorKind::InvalidEddsaKey))
 }
 
 fn signer_factory(
@@ -119,67 +127,135 @@ pub struct OidcConfig {
     /// Claim whose value becomes the local username (verbatim). Default
     /// [`DEFAULT_USER_CLAIM`].
     pub user_claim: String,
-    /// Maximum age in seconds, checked against `iat` when the token carries one.
+    /// Maximum age in seconds, checked against the required `iat` claim.
     /// Default [`DEFAULT_MAX_TOKEN_AGE_SECS`].
     pub max_token_age_secs: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct PinnedJwks {
+    keys: Vec<PinnedKey>,
+}
+
+#[derive(serde::Deserialize)]
+struct PinnedKey {
+    #[serde(flatten)]
+    common: CommonParameters,
+    #[serde(flatten)]
+    okp: OctetKeyPairParameters,
+    // The standard public JWK parser silently ignores private key material.
+    d: Option<serde::de::IgnoredAny>,
+}
+
+impl OidcConfig {
+    /// Check the issuer policy and every pinned public key before serving logins.
+    /// No keys are cached: replacement inventories take effect on the next attempt.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(!self.issuer.trim().is_empty(), "OIDC issuer is blank");
+        ensure!(!self.audience.trim().is_empty(), "OIDC audience is blank");
+        ensure!(
+            !self.user_claim.trim().is_empty(),
+            "OIDC user_claim is blank"
+        );
+        ensure!(
+            self.max_token_age_secs > 0,
+            "OIDC max_token_age_secs is zero"
+        );
+        for key in self.read_keys()?.values() {
+            let vk = verifying_key(key).context("invalid Ed25519 public key in OIDC JWKS")?;
+            ensure!(!vk.is_weak(), "weak Ed25519 public key in OIDC JWKS");
+        }
+        Ok(())
+    }
+
+    fn read_keys(&self) -> anyhow::Result<HashMap<Option<String>, DecodingKey>> {
+        let bytes = std::fs::read(&self.jwks_file).context("cannot read OIDC JWKS")?;
+        let jwks: PinnedJwks = serde_json::from_slice(&bytes).context("invalid OIDC OKP JWKS")?;
+        let count = jwks.keys.len();
+        ensure!(count > 0, "empty OIDC JWKS");
+        let mut keys = HashMap::with_capacity(count);
+        for pin in jwks.keys {
+            ensure!(pin.d.is_none(), "OIDC JWKS contains private key material");
+            ensure!(
+                pin.okp.curve == EllipticCurve::Ed25519,
+                "OIDC JWKS requires Ed25519 keys"
+            );
+            ensure!(
+                matches!(pin.common.key_algorithm, None | Some(KeyAlgorithm::EdDSA))
+                    && matches!(
+                        pin.common.public_key_use,
+                        None | Some(PublicKeyUse::Signature)
+                    )
+                    && matches!(
+                        pin.common.key_operations.as_deref(),
+                        None | Some([KeyOperations::Verify])
+                    ),
+                "OIDC JWKS key metadata must permit only EdDSA verification"
+            );
+            let kid = pin.common.key_id;
+            ensure!(
+                match &kid {
+                    Some(id) => !id.trim().is_empty(),
+                    None => count == 1,
+                },
+                "OIDC JWKS needs a nonblank kid for each key during rotation"
+            );
+            let key = DecodingKey::from_ed_components(&pin.okp.x).context("invalid OIDC JWKS x")?;
+            ensure!(keys.insert(kid, key).is_none(), "duplicate OIDC JWKS kid");
+        }
+        Ok(keys)
+    }
 }
 
 /// Verifies OIDC JWTs against a static JWKS file. See the module docs.
 #[derive(Debug)]
 pub struct OidcBackend {
     cfg: OidcConfig,
+    validation: Validation,
 }
 
 impl OidcBackend {
     pub fn new(cfg: OidcConfig) -> Self {
         ensure_provider();
-        Self { cfg }
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_issuer(&[cfg.issuer.as_str()]);
+        validation.set_audience(&[cfg.audience.as_str()]);
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        Self { cfg, validation }
     }
 
     /// The whole validation pipeline, returning the mapped username on success.
     /// Every rejection is a plain `None` — the caller maps it to `Verdict::Deny`
     /// so no failure cause is ever distinguishable.
     fn verify(&self, token: &str) -> Option<String> {
-        // (1) Read + parse the JWKS file. Any I/O or parse failure -> Deny.
-        let jwks_bytes = std::fs::read(&self.cfg.jwks_file).ok()?;
-        let jwks: JwkSet = serde_json::from_slice(&jwks_bytes).ok()?;
-
-        // (2) Select the signing key: by `kid` when present, else the sole key.
         let header = decode_header(token).ok()?;
-        let jwk = match &header.kid {
-            Some(kid) => jwks.find(kid)?,
-            None if jwks.keys.len() == 1 => &jwks.keys[0],
-            None => return None,
+        if header.alg != Algorithm::EdDSA {
+            return None;
+        }
+        let keys = self.cfg.read_keys().ok()?;
+        let key = if header.kid.is_none() && keys.len() == 1 {
+            keys.values().next()?
+        } else {
+            keys.get(&header.kid)?
         };
-        let key = DecodingKey::from_jwk(jwk).ok()?;
 
-        // (3) Validate signature + registered claims under an EdDSA allowlist.
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
-        validation.set_issuer(&[self.cfg.issuer.as_str()]);
-        validation.set_audience(&[self.cfg.audience.as_str()]);
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
-        // `exp`, `iss`, `aud` are mandatory (a token without `exp` is refused).
-        validation.required_spec_claims = ["exp", "iss", "aud"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let claims = decode::<serde_json::Value>(token, key, &self.validation)
+            .ok()?
+            .claims;
+        // jsonwebtoken also accepts an issuer array; OIDC requires a single issuer.
+        claims.get("iss")?.as_str()?;
 
-        let data = decode::<serde_json::Value>(token, &key, &validation).ok()?;
-        let claims = data.claims;
-
-        // (4) Bound token age against `iat` when present. An IdP JWT is not
-        // channel-bound (unlike a pubkey token), so short lifetimes are the
-        // mitigation; see the README replay caveat.
-        if let Some(iat) = claims.get("iat").and_then(serde_json::Value::as_u64) {
-            let now = get_current_timestamp();
-            if now.saturating_sub(iat) > self.cfg.max_token_age_secs {
-                return None;
-            }
+        // `iat` isn't enforced by jsonwebtoken's required_spec_claims. A missing
+        // or future-dated value must not bypass the bearer-token age bound.
+        let iat = claims.get("iat")?.as_u64()?;
+        let now = get_current_timestamp();
+        if iat > now.saturating_add(self.validation.leeway)
+            || now.saturating_sub(iat) > self.cfg.max_token_age_secs
+        {
+            return None;
         }
 
-        // (5) Map the configured claim to a non-empty local username.
         let user = claims.get(&self.cfg.user_claim)?.as_str()?;
         if user.is_empty() {
             return None;
@@ -238,13 +314,22 @@ mod tests {
         jwks_path: PathBuf,
     }
 
+    fn pin(signing: &SigningKey, kid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kty": "OKP", "crv": "Ed25519", "use": "sig", "alg": "EdDSA",
+            "kid": kid, "x": b64url(signing.verifying_key().as_bytes()),
+        })
+    }
+
+    impl TestIdp {
+        fn publish(&self, keys: &[serde_json::Value]) {
+            let bytes = serde_json::to_vec(&serde_json::json!({ "keys": keys })).unwrap();
+            std::fs::write(&self.jwks_path, bytes).unwrap();
+        }
+    }
+
     fn idp(kid: &str) -> TestIdp {
         let signing = SigningKey::from_bytes(&[7u8; 32]);
-        let pubkey = signing.verifying_key().to_bytes();
-        let jwks = format!(
-            r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","use":"sig","alg":"EdDSA","kid":"{kid}","x":"{}"}}]}}"#,
-            b64url(&pubkey)
-        );
         // Unique per call so a test that rewrites its JWKS (e.g. the garbage-file
         // case) can't race a sibling reading the same path under parallel runs.
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -255,8 +340,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let jwks_path = dir.join("jwks.json");
-        std::fs::write(&jwks_path, jwks).unwrap();
-        TestIdp { signing, jwks_path }
+        let idp = TestIdp { signing, jwks_path };
+        idp.publish(&[pin(&idp.signing, kid)]);
+        idp
     }
 
     fn cfg_for(idp: &TestIdp) -> OidcConfig {
@@ -276,7 +362,15 @@ mod tests {
             Some(k) => serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": k}),
             None => serde_json::json!({"alg": "EdDSA", "typ": "JWT"}),
         };
-        let h = b64url(&serde_json::to_vec(&header).unwrap());
+        sign_token(signing, &header, claims)
+    }
+
+    fn sign_token(
+        signing: &SigningKey,
+        header: &serde_json::Value,
+        claims: &serde_json::Value,
+    ) -> String {
+        let h = b64url(&serde_json::to_vec(header).unwrap());
         let p = b64url(&serde_json::to_vec(claims).unwrap());
         let signing_input = format!("{h}.{p}");
         let sig = signing.sign(signing_input.as_bytes());
@@ -348,6 +442,107 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rotation_requires_unambiguous_kid_and_retires_old_key_live() {
+        let idp = idp("old");
+        let next = SigningKey::from_bytes(&[9u8; 32]);
+        let cfg = cfg_for(&idp);
+        cfg.validate().unwrap();
+        let backend = OidcBackend::new(cfg);
+        let claims = valid_claims();
+        let old = mint(&idp.signing, Some("old"), &claims);
+        let new = mint(&next, Some("next"), &claims);
+        assert_eq!(backend.verify(&old).as_deref(), Some("alice"));
+        assert_eq!(backend.verify(&new), None);
+
+        idp.publish(&[pin(&idp.signing, "old"), pin(&next, "next")]);
+        backend.cfg.validate().unwrap();
+        assert_eq!(backend.verify(&old).as_deref(), Some("alice"));
+        assert_eq!(backend.verify(&new).as_deref(), Some("alice"));
+        assert_eq!(backend.verify(&mint(&next, None, &claims)), None);
+        assert_eq!(backend.verify(&mint(&next, Some("old"), &claims)), None);
+
+        idp.publish(&[pin(&next, "next")]);
+        assert_eq!(backend.verify(&old), None);
+        assert_eq!(backend.verify(&new).as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn duplicate_or_missing_kid_invalidates_inventory_even_if_first_key_matches() {
+        let idp = idp("k1");
+        let backend = OidcBackend::new(cfg_for(&idp));
+        let token = mint(&idp.signing, Some("k1"), &valid_claims());
+        let next = SigningKey::from_bytes(&[9u8; 32]);
+        let mut unnamed = pin(&next, "k2");
+        unnamed.as_object_mut().unwrap().remove("kid");
+        for second in [pin(&next, "k1"), pin(&next, " "), unnamed] {
+            idp.publish(&[pin(&idp.signing, "k1"), second]);
+            assert!(backend.cfg.validate().is_err());
+            assert_eq!(backend.verify(&token), None);
+        }
+    }
+
+    #[test]
+    fn pins_require_public_ed25519_verification_keys() {
+        let idp = idp("k1");
+        let backend = OidcBackend::new(cfg_for(&idp));
+        let token = mint(&idp.signing, Some("k1"), &valid_claims());
+        let mut overlong = idp.signing.verifying_key().to_bytes().to_vec();
+        overlong.push(0);
+        for (field, value) in [
+            ("kty", serde_json::json!("EC")),
+            ("crv", serde_json::json!("P-256")),
+            ("alg", serde_json::json!("RS256")),
+            ("use", serde_json::json!("enc")),
+            ("key_ops", serde_json::json!(["sign"])),
+            ("key_ops", serde_json::json!(["verify", "encrypt"])),
+            ("d", serde_json::json!("private")),
+            ("x", serde_json::json!(b64url(&overlong))),
+            ("x", serde_json::json!(b64url(&[0; 32]))),
+        ] {
+            let mut key = pin(&idp.signing, "k1");
+            key[field] = value;
+            idp.publish(&[key]);
+            assert!(backend.cfg.validate().is_err(), "{field}");
+            assert_eq!(backend.verify(&token), None, "{field}");
+        }
+    }
+
+    #[test]
+    fn sole_pin_accepts_optional_metadata_and_explicit_verify_operation() {
+        let idp = idp("k1");
+        let mut key = pin(&idp.signing, "k1");
+        for field in ["kid", "use", "alg"] {
+            key.as_object_mut().unwrap().remove(field);
+        }
+        key["key_ops"] = serde_json::json!(["verify"]);
+        idp.publish(&[key]);
+        let cfg = cfg_for(&idp);
+        cfg.validate().unwrap();
+        let token = mint(&idp.signing, None, &valid_claims());
+        assert_eq!(
+            OidcBackend::new(cfg).verify(&token).as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_algorithm_denies_even_with_valid_ed25519_signature() {
+        let idp = idp("k1");
+        let header = serde_json::json!({"alg": "HS256", "kid": "k1"});
+        let token = sign_token(&idp.signing, &header, &valid_claims());
+        assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
+    }
+
+    #[tokio::test]
+    async fn multiple_issuers_deny_even_when_one_matches() {
+        let idp = idp("k1");
+        let mut claims = valid_claims();
+        claims["iss"] = serde_json::json!(["https://issuer.example", "https://evil.example"]);
+        let token = mint(&idp.signing, Some("k1"), &claims);
+        assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
+    }
+
     #[tokio::test]
     async fn wrong_issuer_denies() {
         let idp = idp("k1");
@@ -386,6 +581,19 @@ mod tests {
         claims["exp"] = serde_json::json!(now() + 3600);
         let token = mint(&idp.signing, Some("k1"), &claims);
         assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
+    }
+
+    #[test]
+    fn missing_malformed_or_future_iat_cannot_bypass_age_bound() {
+        let idp = idp("k1");
+        let backend = OidcBackend::new(cfg_for(&idp));
+        let mut claims = valid_claims();
+        claims.as_object_mut().unwrap().remove("iat");
+        assert_eq!(backend.verify(&mint(&idp.signing, None, &claims)), None);
+        for iat in [serde_json::json!("bad"), serde_json::json!(now() + 3600)] {
+            claims["iat"] = iat;
+            assert_eq!(backend.verify(&mint(&idp.signing, None, &claims)), None);
+        }
     }
 
     #[tokio::test]

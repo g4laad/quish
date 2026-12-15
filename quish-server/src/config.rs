@@ -42,6 +42,8 @@ pub struct FileConfig {
     /// password first factor. Overridden by the `--totp` CLI flag. No effect in
     /// dev mode (use `--dev-insecure-totp-secret` there).
     pub totp: Option<bool>,
+    /// Require TOTP for every public-key format, independently of PAM.
+    pub pubkey_totp: Option<bool>,
     /// Users permitted to log in. Empty or unset = every authenticated user is
     /// allowed. A non-empty list is an exhaustive allowlist (sshd-like); anyone
     /// not named is refused even after a valid credential. `deny_users` still
@@ -76,6 +78,8 @@ impl FileConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
+    /// Trusted issuer profile. No algorithm negotiation from JWT headers.
+    pub algorithm: Option<String>,
     /// Required `iss` claim value.
     pub issuer: String,
     /// Required `aud` claim value.
@@ -85,14 +89,18 @@ pub struct OidcConfig {
     /// Claim mapped verbatim to the local username. Defaults to
     /// `preferred_username`.
     pub user_claim: Option<String>,
-    /// Max accepted token age (seconds), checked against `iat` when present.
+    /// Max accepted token age (seconds), checked against the required `iat`.
     /// Defaults to 300.
     pub max_token_age_secs: Option<u64>,
 }
 
 impl OidcConfig {
-    pub fn into_backend(self) -> quish_auth::oidc::OidcConfig {
-        quish_auth::oidc::OidcConfig {
+    pub fn into_backend(self) -> Result<quish_auth::oidc::OidcConfig> {
+        anyhow::ensure!(
+            self.algorithm.as_deref().unwrap_or("EdDSA") == "EdDSA",
+            "only EdDSA (Ed25519) is supported for oidc.algorithm"
+        );
+        let config = quish_auth::oidc::OidcConfig {
             issuer: self.issuer,
             audience: self.audience,
             jwks_file: self.jwks_file,
@@ -102,6 +110,8 @@ impl OidcConfig {
             max_token_age_secs: self
                 .max_token_age_secs
                 .unwrap_or(quish_auth::oidc::DEFAULT_MAX_TOKEN_AGE_SECS),
-        }
+        };
+        config.validate()?;
+        Ok(config)
     }
 }

@@ -9,12 +9,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use nix::unistd::User;
 use quish_auth::pubkey::PubkeyBackend;
+use quish_auth::totp::{Secret, TotpBackend, Verifier};
 use quish_auth::{AuthBackend, Registry};
 use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer};
 use tempfile::NamedTempFile;
-use tracing::warn;
 
 pub(crate) fn generate_identity() -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)>
 {
@@ -134,36 +134,29 @@ pub(crate) fn provision(path: &Path) -> Result<String> {
 
 pub(super) fn build_registry(
     totp: bool,
+    pubkey_totp: bool,
     policy: quish_auth::UserPolicy,
     oidc: Option<quish_auth::oidc::OidcConfig>,
 ) -> Result<Arc<Registry>> {
-    let pubkey: Box<dyn AuthBackend> =
+    ensure!(
+        !totp || cfg!(feature = "pam"),
+        "totp requires a build with the pam feature"
+    );
+    let verifier = Verifier::new(per_user_totp_secret);
+    let mut pubkey: Box<dyn AuthBackend> =
         Box::new(PubkeyBackend::with_resolver(Box::new(per_user_keys)));
+    if pubkey_totp {
+        pubkey = Box::new(TotpBackend::new(pubkey, verifier.clone()));
+    }
+    let mut backends = vec![pubkey];
     #[cfg(feature = "pam")]
-    let mut backends = {
-        // With TOTP enabled, wrap PAM as the FIRST factor and require a per-user
-        // TOTP code as the second (always-challenge — a bogus user is challenged
-        // identically). Otherwise PAM stays single-shot. One vec entry either way.
-        let password: Box<dyn AuthBackend> = if totp {
-            Box::new(quish_auth::totp::TotpBackend::new(
-                Box::new(quish_auth::pam::PamBackend),
-                Box::new(per_user_totp_secret),
-            ))
-        } else {
-            Box::new(quish_auth::pam::PamBackend)
-        };
-        vec![pubkey, password]
-    };
-    #[cfg(not(feature = "pam"))]
-    let mut backends = {
+    {
+        let mut password: Box<dyn AuthBackend> = Box::new(quish_auth::pam::PamBackend);
         if totp {
-            warn!(
-                "totp is enabled but this build lacks the `pam` feature; there is \
-                 no password first factor, so the TOTP backend is not wired"
-            );
+            password = Box::new(TotpBackend::new(password, verifier));
         }
-        vec![pubkey]
-    };
+        backends.push(password);
+    }
     if let Some(oidc) = oidc {
         backends.push(Box::new(quish_auth::oidc::OidcBackend::new(oidc)));
     }
@@ -179,15 +172,24 @@ fn per_user_keys(user: &str) -> Option<PathBuf> {
     Some(u.dir.join(".config/quish/authorized_keys"))
 }
 
-/// Resolve a user's TOTP shared secret from `~/.config/quish/totp` (base32,
-/// RFC 4648; root reads any home). `None` if the user/file is absent or the
-/// contents aren't valid base32. Only used under the `pam` feature (the first
-/// factor); gated so a no-PAM build doesn't carry a dead helper.
-#[cfg(feature = "pam")]
-fn per_user_totp_secret(user: &str) -> Option<Vec<u8>> {
+/// Treat a missing, malformed or unsafe enrollment as an authentication failure.
+fn per_user_totp_secret(user: &str) -> Option<Secret> {
     let u = User::from_name(user).ok()??;
-    let text = std::fs::read_to_string(u.dir.join(".config/quish/totp")).ok()?;
-    quish_auth::totp::decode_base32_secret(&text)
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(u.dir.join(".config/quish/totp"))
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || ![0, u.uid.as_raw()].contains(&meta.uid()) {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(1025).read_to_string(&mut text).ok()?;
+    if text.len() > 1024 {
+        return None;
+    }
+    Secret::parse(&text)
 }
 
 #[cfg(test)]
@@ -209,7 +211,16 @@ mod tests {
             require_composite_users: vec!["alice\0alias".into()],
             ..Default::default()
         };
-        assert!(build_registry(false, policy, None).is_err());
+        assert!(build_registry(false, false, policy, None).is_err());
+    }
+
+    #[test]
+    fn public_key_mfa_is_independent_of_pam() {
+        assert!(build_registry(false, true, Default::default(), None).is_ok());
+        assert_eq!(
+            build_registry(true, false, Default::default(), None).is_ok(),
+            cfg!(feature = "pam")
+        );
     }
 
     #[test]

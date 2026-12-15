@@ -60,6 +60,12 @@ max_auth_fails = 6
 # `--dev-insecure-totp-secret <base32>`).
 # totp = false
 
+# Independently require TOTP after all public keys, even without PAM. Test
+# console recovery and enroll every user first (mode 0600; bare Base32 = SHA-1,
+# or use the full sha256:BASE32 value from quish totp generate --algorithm sha256).
+# Remove [oidc] before enabling. Set totp too to cover PAM passwords.
+# pubkey_totp = false                      # --pubkey-totp
+
 # Restrict which authenticated users may log in (sshd-style AllowUsers/DenyUsers).
 # `deny_users` always wins; a non-empty `allow_users` is an exhaustive allowlist
 # (anyone not named is refused). Both empty/unset = every authenticated user is
@@ -78,12 +84,13 @@ max_auth_fails = 6
 # containing a `.`, sent by the client via QUISH_OIDC_TOKEN) validated against a
 # static, operator-provisioned JWKS file — NO network I/O, the monitor never
 # reaches an IdP. A validated token maps `user_claim` verbatim to the local user;
-# every failure is the same floored 401 as a bad credential. EdDSA-only this
-# slice (RS256 is a follow-up). Config-file only (no CLI flags). Both modes.
+# every failure is the same floored 401 as a bad credential. Pin public Ed25519
+# keys only; verify issuer, audience and each kid/x independently. Requires iat.
 # Tokens are not channel-bound: keep lifetimes short and pair with `allow_users`
 # above so a whole IdP tenant can't log in by default. Uncomment the table to
 # enable; issuer/audience/jwks_file are required.
 # [oidc]
+# algorithm = "EdDSA"                     # only accepted profile
 # issuer = "https://issuer.example"        # required `iss` claim value
 # audience = "quish"                       # required `aud` claim value
 # jwks_file = "/etc/quish/jwks.json"       # static JWKS document, re-read per attempt

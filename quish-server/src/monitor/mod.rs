@@ -38,6 +38,7 @@ pub struct Config {
     pub allow_remote_forward: bool,
     pub no_seccomp: bool,
     pub totp: bool,
+    pub pubkey_totp: bool,
     pub policy: quish_auth::UserPolicy,
     pub oidc: Option<quish_auth::oidc::OidcConfig>,
 }
@@ -49,7 +50,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let scheme = identity.signer.scheme();
     let fingerprint = quish_proto::cert_fingerprint(&identity.cert);
     info!(%fingerprint, ?scheme, "host certificate SHA-256");
-    let registry = build_registry(cfg.totp, cfg.policy, cfg.oidc)?;
+    let registry = build_registry(cfg.totp, cfg.pubkey_totp, cfg.policy, cfg.oidc)?;
 
     // Root-only socket dir: a sibling of the chroot dir so it isn't exposed inside
     // the chroot. Created exclusively (fails if it already exists) so a local

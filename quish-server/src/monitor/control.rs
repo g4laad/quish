@@ -142,10 +142,13 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                 // conn_id — the worker never holds it, so it cannot be spoofed
                 // across connections).
                 if let Some(ans) = challenge_answer {
-                    conn.challenge = st
-                        .challenges
-                        .take(conn_id, &ans.token)
-                        .map(|state| ChallengeResponse::new(state, ans.responses));
+                    let Some(state) = st.challenges.take(conn_id, &ans.token) else {
+                        reply(&sock, id, Response::Verdict(false)).await?;
+                        continue;
+                    };
+                    conn.challenge = Some(ChallengeResponse::new(state, ans.responses));
+                } else {
+                    st.challenges.clear(conn_id);
                 }
                 if auth.len() >= ipc::AUTH_LIMIT {
                     reply(&sock, id, Response::Verdict(false)).await?;
@@ -361,7 +364,7 @@ mod tests {
     ) {
         run_sessions(
             connections,
-            build_registry(false, Default::default(), None).unwrap(),
+            build_registry(false, false, Default::default(), None).unwrap(),
             client,
         )
         .await;
@@ -457,6 +460,7 @@ mod tests {
                     state: quish_auth::ChallengeState {
                         token: "round".into(),
                         pending_user: Some("verified".into()),
+                        factor: quish_auth::FirstFactor::Password,
                     },
                     prompts: Vec::new(),
                 };
@@ -477,6 +481,60 @@ mod tests {
             channel_binding: [0; 32],
             challenge_answer: None,
         }
+    }
+
+    #[tokio::test]
+    async fn composite_totp_commits_only_the_final_monitor_identity() {
+        use quish_auth::pubkey::{PubkeyBackend, build_token};
+        use quish_auth::totp::{Secret, TotpBackend, Verifier, current_code};
+        const SECRET: &[u8] = b"12345678901234567890";
+        let keys = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../quish-auth/tests/fixtures/mldsa44-ed25519.pub");
+        let key = include_bytes!("../../../quish-auth/tests/fixtures/mldsa44-ed25519");
+        let header = quish_auth::bearer_header(&build_token(key, "alice", &[1; 32]).unwrap());
+        let registry = Registry::new(
+            vec![
+                Box::new(TotpBackend::new(
+                    Box::new(PubkeyBackend::new(keys)),
+                    Verifier::new(|_| Some(Secret::sha1(SECRET.to_vec()))),
+                )),
+                Box::new(quish_auth::DevInsecureBackend::new("bob".into())),
+            ],
+            Duration::ZERO,
+            quish_auth::UserPolicy {
+                require_composite_users: vec!["alice".into()],
+                ..Default::default()
+            },
+        );
+        let mut state = State::default();
+        let mut conn = ConnInfo {
+            peer_addr: "127.0.0.1:1234".parse().unwrap(),
+            channel_binding: [1; 32],
+            challenge: None,
+        };
+        let first = registry.verdict(Some(&header), &conn).await;
+        let Response::Challenge { challenge } = state.finish_auth(1, first) else {
+            panic!("expected a second factor");
+        };
+        assert!(state.users.is_empty());
+        assert!(state.challenges.take(2, &challenge.token).is_none());
+        let parked = state.challenges.take(1, &challenge.token).unwrap();
+        assert!(state.challenges.take(1, &challenge.token).is_none());
+        conn.challenge = Some(ChallengeResponse::new(
+            parked,
+            vec![format!("{:06}", current_code(SECRET))],
+        ));
+        let switched = quish_auth::basic_header("bob", "pw");
+        assert_eq!(
+            registry.verdict(Some(&switched), &conn).await,
+            Verdict::Deny
+        );
+        let final_verdict = registry.verdict(Some(&header), &conn).await;
+        assert!(matches!(
+            state.finish_auth(1, final_verdict),
+            Response::Verdict(true)
+        ));
+        assert_eq!(state.users[&1], "alice");
     }
 
     #[tokio::test]
@@ -515,7 +573,7 @@ mod tests {
                 );
                 assert!(matches!(challenge, Response::Challenge { .. }));
                 assert!(matches!(accepted, Response::Verdict(true)));
-                assert!(matches!(replay, Response::Challenge { .. }));
+                assert!(matches!(replay, Response::Verdict(false)));
                 gate.release.notify_one();
             };
             let (held, ()) = tokio::join!(call(&client, auth(1)), control);

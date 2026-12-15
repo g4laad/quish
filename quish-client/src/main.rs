@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::Parser;
 use futures_util::{FutureExt, TryStreamExt, stream};
+use quish_auth::totp::{self, Algorithm as TotpAlgorithm};
 use quish_proto::{ChannelMessage, ChannelOpen};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -114,7 +115,13 @@ enum KeyType {
 #[derive(clap::Subcommand, Debug)]
 enum TotpAction {
     /// Generate a fresh secret for USER on HOST (labels the authenticator entry).
-    Generate { user: String, host: String },
+    Generate {
+        user: String,
+        host: String,
+        /// HMAC digest: sha1 or sha256. Check your app supports it before enabling MFA.
+        #[arg(long, default_value = "sha1")]
+        algorithm: TotpAlgorithm,
+    },
 }
 
 /// Parsed connection target.
@@ -443,16 +450,34 @@ fn run_keygen(
     Ok(())
 }
 
-/// Build the `otpauth://` enrollment URI an authenticator app scans. The
-/// `algorithm`/`digits`/`period` values MUST match the server's TOTP constants
-/// in `quish-auth/src/totp.rs:26-28` (`STEP_SECS = 30`, `DIGITS = 6`,
-/// HMAC-SHA1) or generated codes will not verify. The label is emitted as
-/// `quish:<user>@<host>` verbatim (no percent-encoding); callers pass plain
-/// user/host tokens.
-fn otpauth_uri(user: &str, host: &str, b32: &str) -> String {
-    format!(
-        "otpauth://totp/quish:{user}@{host}?secret={b32}&issuer=quish&algorithm=SHA1&digits=6&period=30"
+/// Keep the account label separate from the URI's provisioning parameters.
+fn otpauth_uri(user: &str, host: &str, b32: &str, algorithm: TotpAlgorithm) -> String {
+    use std::fmt::Write;
+
+    let mut uri = String::from("otpauth://totp/quish:");
+    for byte in user
+        .bytes()
+        .chain(std::iter::once(b'@'))
+        .chain(host.bytes())
+    {
+        if byte.is_ascii_alphanumeric() || b"-._~@".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    let digest = match algorithm {
+        TotpAlgorithm::Sha1 => "SHA1",
+        TotpAlgorithm::Sha256 => "SHA256",
+    };
+    write!(
+        uri,
+        "?secret={b32}&issuer=quish&algorithm={digest}&digits={}&period={}",
+        totp::DIGITS,
+        totp::STEP_SECS
     )
+    .expect("writing to a String cannot fail");
+    uri
 }
 
 /// `quish totp generate`: mint a fresh second-factor secret and print it (base32),
@@ -461,27 +486,28 @@ fn otpauth_uri(user: &str, host: &str, b32: &str) -> String {
 /// written to a client-side file. Synchronous — no runtime.
 fn run_totp(action: TotpAction) -> Result<()> {
     match action {
-        TotpAction::Generate { user, host } => {
-            let secret = quish_auth::totp::generate_totp_secret();
-            let b32 = quish_auth::totp::encode_base32_secret(&secret);
-            let uri = otpauth_uri(&user, &host, &b32);
+        TotpAction::Generate {
+            user,
+            host,
+            algorithm,
+        } => {
+            let secret = totp::Secret::generate(algorithm);
+            let b32 = secret.base32();
+            let uri = otpauth_uri(&user, &host, &b32, algorithm);
 
-            println!("secret: {b32}");
+            println!("secret: {}:{b32}", algorithm.tag());
             println!("{uri}");
             let qr = qrcode::QrCode::new(&uri)
                 .map_err(|e| anyhow::anyhow!("building QR code: {e}"))?
                 .render::<qrcode::render::unicode::Dense1x2>()
                 .build();
             println!("{qr}");
-            // Zero-padded to DIGITS (6) so it matches the authenticator display.
-            println!(
-                "current code: {:06}",
-                quish_auth::totp::current_code(&secret)
-            );
+            println!("current code: {:06}", secret.current_code());
             println!();
-            println!("Install server-side: write the base32 secret above to");
+            println!("Check that your app shows the same code. Install the entire");
+            println!("{}:BASE32 value above on the server at", algorithm.tag());
             println!("  ~{user}/.config/quish/totp   (mode 0600)");
-            println!("then enable TOTP on the server (--totp, or `totp = true` in its config).");
+            println!("Verify recovery access before requiring TOTP for the login method.");
             Ok(())
         }
     }
@@ -913,13 +939,31 @@ mod tests {
 
     #[test]
     fn otpauth_uri_formats_exactly() {
-        // The URI must carry the server's fixed TOTP parameters verbatim
-        // (SHA1/6/30) and label the entry `quish:<user>@<host>`.
-        let uri = otpauth_uri("alice", "example.com", "JBSWY3DPEHPK3PXP");
+        let uri = otpauth_uri(
+            "alice",
+            "example.com",
+            "JBSWY3DPEHPK3PXP",
+            TotpAlgorithm::Sha1,
+        );
         assert_eq!(
             uri,
             "otpauth://totp/quish:alice@example.com?secret=JBSWY3DPEHPK3PXP\
              &issuer=quish&algorithm=SHA1&digits=6&period=30"
+        );
+    }
+
+    #[test]
+    fn sha256_uri_keeps_label_delimiters_out_of_provisioning_parameters() {
+        let uri = otpauth_uri(
+            "a b",
+            "host?algorithm=SHA1#x",
+            "JBSWY3DPEHPK3PXP",
+            TotpAlgorithm::Sha256,
+        );
+        assert_eq!(
+            uri,
+            "otpauth://totp/quish:a%20b@host%3Falgorithm%3DSHA1%23x?secret=JBSWY3DPEHPK3PXP\
+             &issuer=quish&algorithm=SHA256&digits=6&period=30"
         );
     }
 

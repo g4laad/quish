@@ -199,7 +199,7 @@ accept a replacement. User keys and account policy are independent of rotation.
 ### Two-factor (TOTP)
 
 quish can require a second factor — a time-based one-time code (TOTP, RFC 6238,
-the standard authenticator-app scheme) — after the password. The login becomes a
+the standard authenticator-app scheme) — after a password or public key. The login becomes a
 two-round HTTP exchange: the first CONNECT returns `401` carrying an opaque,
 per-connection challenge; the client collects the code and answers on a second
 CONNECT. The client prompts for the code interactively, or reads it from
@@ -209,13 +209,29 @@ CONNECT. The client prompts for the code interactively, or reads it from
 QUISH_PASSWORD=… QUISH_TOTP=123456 quish user@host 'echo hi'
 ```
 
-Enroll with `quish totp generate <user> <host>`: it prints the per-user base32
-secret (the same string an authenticator app stores), an `otpauth://` URI, a
-scannable QR code, and the current code to cross-check your app. Install the
-printed secret at the *server-side* `~user/.config/quish/totp` (mode 0600).
-Enable it with the server's `--totp` (privsep, needs `--features pam` for the
-password first factor) or, for local e2e, `--dev-insecure-totp-secret <base32>`
-in dev mode.
+Before enforcement, **test an independent recovery login** (for example a
+management console). Keep it open until a fresh Quish session works for each
+affected account. Never clear a host pin or weaken a composite requirement to
+recover access.
+
+1. Run `quish totp generate <user> <host>` for SHA-1 or add `--algorithm sha256`
+   for an app that supports it. Scan the QR code and compare the current code.
+   Keep the URI, QR and secret private.
+2. Install the complete `secret:` value (not the label) in the server user's
+   `~/.config/quish/totp`, mode 0600. Bare Base32 always means SHA-1. Tagged
+   `sha1:BASE32` and `sha256:BASE32` select the digest explicitly. Re-enroll
+   rather than relabel an old secret. Missing or invalid enrollment denies login.
+3. Enable `pubkey_totp = true` (`--pubkey-totp`) for **all** public keys, with
+   or without PAM. Remove `[oidc]` first. The independent `totp = true`
+   (`--totp`) still protects only passwords and requires a PAM build. Set both
+   when both paths must require MFA. In dev mode use `--dev-insecure-totp-secret`
+   for passwords and add `--pubkey-totp` for keys.
+4. Verify a fresh login before closing recovery access. Challenges expire after
+   60 seconds and are single-use. The monitor rejects reuse of an accepted time
+   step for the same login name across methods and connections. Wait for a new
+   code for another login. To recover, replace the enrollment via the trusted
+   console and test again. TOTP replaces neither host verification nor a
+   post-quantum signature.
 
 **Anti-enumeration is preserved.** Every login reaching the second-factor backend
 gets an identical challenge — a bogus username is challenged exactly like a real
@@ -243,6 +259,7 @@ no CLI flags):
 
 ```toml
 [oidc]
+algorithm = "EdDSA"                     # only supported profile (default)
 issuer = "https://issuer.example"        # required `iss` claim value
 audience = "quish"                       # required `aud` claim value
 jwks_file = "/etc/quish/jwks.json"       # static JWKS, re-read every attempt
@@ -255,7 +272,15 @@ the local login user. Every failure — bad signature, wrong `iss`/`aud`, expire
 stale `iat`, unknown user — returns the same generic, constant-time-floored `401`
 as any other bad credential.
 
-**This slice is EdDSA-only** (Ed25519 / OKP keys); RS256 is a recorded follow-up.
+No issuer or verification key ships enabled. Inventory the single configured
+issuer, audience, claim mapping and every pinned JWKS `kid` and public `x`
+against the issuer's trusted records before enabling it. Only public OKP
+Ed25519 keys are supported; if present, `alg`, `use` and `key_ops` must be
+`EdDSA`, `sig` and `["verify"]`. Use unique key IDs during rotation, test the
+new key, then remove the retired one. A token without `kid` requires a single
+pin. Startup validates the file; invalid replacements fail closed. Tokens need
+`iat` and `exp`. Remove `[oidc]` where bearer authentication is insufficient.
+It cannot meet `require_composite_users` or coexist with `pubkey_totp`.
 
 **Replay caveat:** an OIDC token is not channel-bound; keep lifetimes short. A
 captured token is replayable until it expires, so mint narrow, short-lived tokens

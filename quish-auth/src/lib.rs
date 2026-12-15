@@ -49,6 +49,26 @@ pub enum Credentials {
     Jwt(String),
 }
 
+/// First-factor assurance parked by the monitor, never taken from a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstFactor {
+    Password,
+    PublicKey,
+    Composite,
+    Oidc,
+}
+
+impl Credentials {
+    fn factor(&self) -> FirstFactor {
+        match self {
+            Self::Password { .. } => FirstFactor::Password,
+            Self::Proof(proof) if proof.is_composite() => FirstFactor::Composite,
+            Self::Proof(_) | Self::SignedToken(_) => FirstFactor::PublicKey,
+            Self::Jwt(_) => FirstFactor::Oidc,
+        }
+    }
+}
+
 /// The outcome of an authentication attempt. `Allow` carries the *authenticated*
 /// identity — the server binds this to the connection, never a client-supplied
 /// username.
@@ -82,6 +102,7 @@ pub struct ChallengeState {
     /// otherwise. Never sent to the client — this is what keeps a challenge for a
     /// bogus user indistinguishable from one for a real user.
     pub pending_user: Option<String>,
+    pub factor: FirstFactor,
 }
 
 /// A client's answer to a parked [`ChallengeState`], assembled server-side from
@@ -226,14 +247,16 @@ impl Registry {
         let Some(creds) = parse_authorization(authorization) else {
             return Verdict::Deny;
         };
+        let factor = match &conn.challenge {
+            Some(reply) if reply.state.factor != creds.factor() => return Verdict::Deny,
+            Some(reply) => reply.state.factor,
+            None => creds.factor(),
+        };
         let verdict = self.dispatch(&creds, conn).await;
         let Verdict::Allow { user } = verdict else {
             return verdict;
         };
-        // A challenge reply authorizes the parked identity, not a credential
-        // supplied with the reply. Only a verified single-round proof qualifies.
-        let composite = conn.challenge.is_none()
-            && matches!(creds, Credentials::Proof(proof) if proof.is_composite());
+        let composite = factor == FirstFactor::Composite;
         if !self.policy.permits(&user, composite) {
             tracing::info!(%user, "authenticated but denied by account policy");
             return Verdict::Deny;
@@ -486,7 +509,7 @@ mod tests {
         let reg = Registry::new(
             vec![Box::new(totp::TotpBackend::new(
                 Box::new(DevInsecureBackend::new("alice".into())),
-                Box::new(|_| Some(SECRET.to_vec())),
+                totp::Verifier::new(|_| Some(totp::Secret::sha1(SECRET.to_vec()))),
             ))],
             Duration::ZERO,
             composite_policy(),
@@ -499,13 +522,6 @@ mod tests {
         let code = format!("{:06}", totp::current_code(SECRET));
         conn.challenge = Some(ChallengeResponse::new(state, vec![code]));
         let switched = basic_header("bob", "whatever");
-        assert_eq!(
-            reg.dispatch(&parse_authorization(Some(&switched)).unwrap(), &conn)
-                .await,
-            Verdict::Allow {
-                user: "alice".into()
-            }
-        );
         assert_eq!(reg.verdict(Some(&switched), &conn).await, Verdict::Deny);
     }
 
