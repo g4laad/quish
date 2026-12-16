@@ -1,11 +1,10 @@
-//! A real H3 client for operations the CLI cannot express: multiple execs on
-//! one connection, a request RESET_STREAM, and an explicit connection close.
+//! A real H3 client for login races, reuse, request resets and explicit closes.
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::{BufMut, Bytes, BytesMut};
+use http::{Request, Response, StatusCode};
 use quish_proto::{ChannelMessage, ChannelOpen, Signal, decode, encode, take_frame};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -65,9 +64,9 @@ impl ServerCertVerifier for Pin {
 pub(super) type Channel = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 pub(super) struct Client {
-    conn: quinn::Connection,
+    pub(super) conn: quinn::Connection,
     requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    request: http::Request<()>,
+    request: Request<()>,
 }
 
 fn pinned_endpoint(pin: &str) -> quinn::Endpoint {
@@ -143,8 +142,26 @@ async fn preauth_baseline() {
     );
 }
 
+fn connect_request(addr: SocketAddr, purpose: &str) -> Request<()> {
+    Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://{addr}{}", quish_proto::DEFAULT_PATH))
+        .extension(h3::ext::Protocol::WEB_TRANSPORT)
+        .header(quish_proto::HEADER_VERSION, quish_proto::PROTOCOL_VERSION)
+        .header(quish_proto::HEADER_PURPOSE, purpose)
+        .body(())
+        .unwrap()
+}
+
+async fn empty_response(mut stream: Channel) -> Response<()> {
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    assert!(stream.recv_data().await.unwrap().is_none(), "expected FIN");
+    response
+}
+
 impl Client {
-    pub(super) async fn connect(addr: SocketAddr, pin: &str, user: &str, password: &str) -> Self {
+    pub(super) async fn dial(addr: SocketAddr, pin: &str) -> Self {
         let conn = pinned_endpoint(pin)
             .connect(addr, "localhost")
             .unwrap()
@@ -156,20 +173,75 @@ impl Client {
             .await
             .unwrap();
         tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
-        let basic = BASE64_STANDARD.encode(format!("{user}:{password}"));
-        let request = http::Request::builder()
-            .method(http::Method::CONNECT)
-            .uri(format!("https://{addr}{}", quish_proto::DEFAULT_PATH))
-            .extension(h3::ext::Protocol::WEB_TRANSPORT)
-            .header(quish_proto::HEADER_VERSION, quish_proto::PROTOCOL_VERSION)
-            .header(quish_proto::HEADER_AUTHORIZATION, format!("Basic {basic}"))
-            .body(())
-            .unwrap();
         Self {
             conn,
             requests,
-            request,
+            request: connect_request(addr, quish_proto::PURPOSE_CHANNEL),
         }
+    }
+
+    pub(super) async fn connect(addr: SocketAddr, pin: &str) -> Self {
+        let client = Self::dial(addr, pin).await;
+        client.login(super::lifecycle_auth()).await;
+        client
+    }
+
+    pub(super) fn login_request(&self, authorization: String) -> Request<()> {
+        let mut req = connect_request(self.conn.remote_address(), quish_proto::PURPOSE_LOGIN);
+        req.headers_mut().insert(
+            quish_proto::HEADER_AUTHORIZATION,
+            authorization.try_into().unwrap(),
+        );
+        req
+    }
+
+    pub(super) async fn exchange(&self, request: Request<()>) -> Response<()> {
+        let stream = self.requests.clone().send_request(request).await.unwrap();
+        empty_response(stream).await
+    }
+
+    pub(super) async fn login(&self, authorization: String) -> Duration {
+        let response = self.exchange(self.login_request(authorization)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let lifetimes = response.headers().get_all(quish_proto::HEADER_LIFETIME_MS);
+        let mut values = lifetimes.iter();
+        let value = values
+            .next()
+            .expect("missing admission lifetime")
+            .to_str()
+            .unwrap();
+        assert!(values.next().is_none(), "duplicate admission lifetime");
+        let lifetime = Duration::from_millis(value.parse().unwrap());
+        assert!(!lifetime.is_zero());
+        lifetime
+    }
+
+    pub(super) async fn expect_unauthorized_channel(&self) {
+        let response = self.exchange(self.request.clone()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !response
+                .headers()
+                .contains_key(quish_proto::HEADER_CHALLENGE)
+        );
+    }
+
+    pub(super) async fn expect_drain(&mut self, lifetime: Duration) {
+        let deadline = tokio::time::Instant::now() + lifetime;
+        let (channel, mut gate, _) = self.blocked(":").await;
+        // Allow for millisecond truncation in the lifetime header.
+        tokio::time::sleep_until(deadline + Duration::from_millis(2)).await;
+        let response = self.exchange(self.request.clone()).await;
+        assert_eq!(response.status(), StatusCode::GONE);
+        gate.write_all(b"go\n").await.unwrap();
+        expect_exit(channel, b"", 37).await;
+        self.conn.closed().await;
+        assert!(
+            self.requests
+                .send_request(self.request.clone())
+                .await
+                .is_err()
+        );
     }
 
     pub(super) async fn open(&mut self, open: ChannelOpen) -> Channel {
@@ -268,8 +340,151 @@ pub(super) async fn bounded(test: impl Future<Output = ()>) {
 
 #[tokio::test]
 #[ignore]
+async fn purposes_are_explicit_and_checked_after_path_and_version() {
+    use quish_proto::{HEADER_PURPOSE, HEADER_VERSION, PURPOSE_LOGIN};
+
+    bounded(async {
+        let server = lifecycle_server();
+        let client = Client::dial(server.addr, &server.fingerprint).await;
+        let mut req = client.login_request(super::lifecycle_auth());
+        req.headers_mut().remove(HEADER_PURPOSE);
+        assert_eq!(
+            client.exchange(req.clone()).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        req.headers_mut()
+            .insert(HEADER_VERSION, "2".parse().unwrap());
+        assert_eq!(
+            client.exchange(req.clone()).await.status(),
+            StatusCode::UPGRADE_REQUIRED
+        );
+        *req.uri_mut() = format!("https://{}/wrong", server.addr).parse().unwrap();
+        assert_eq!(client.exchange(req).await.status(), StatusCode::NOT_FOUND);
+
+        let unknown = connect_request(server.addr, "other");
+        assert_eq!(
+            client.exchange(unknown).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        for purpose in [PURPOSE_LOGIN, quish_proto::PURPOSE_CHANNEL] {
+            let mut req = client.login_request(super::lifecycle_auth());
+            req.headers_mut()
+                .append(HEADER_PURPOSE, purpose.parse().unwrap());
+            assert_eq!(client.exchange(req).await.status(), StatusCode::BAD_REQUEST);
+        }
+        client.expect_unauthorized_channel().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn authenticated_channels_reject_credentials_and_relogin() {
+    bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        for (header, value) in [
+            (quish_proto::HEADER_AUTHORIZATION, super::lifecycle_auth()),
+            (quish_proto::HEADER_CHALLENGE, "challenge".into()),
+            (quish_proto::HEADER_CHALLENGE_RESPONSE, "answer".into()),
+        ] {
+            let mut request = client.request.clone();
+            request
+                .headers_mut()
+                .insert(header, value.try_into().unwrap());
+            assert_eq!(
+                client.exchange(request).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{header}"
+            );
+        }
+        let relogin = client.login_request(super::lifecycle_auth());
+        assert_eq!(
+            client.exchange(relogin).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        client.sibling().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn failed_login_does_not_admit_channels() {
+    bounded(async {
+        let server = lifecycle_server();
+        let client = Client::dial(server.addr, &server.fingerprint).await;
+        let request = client.login_request(quish_auth::basic_header("nonexistent", "wrong"));
+        assert_eq!(
+            client.exchange(request).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        client.expect_unauthorized_channel().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn login_rejects_an_opening_frame_without_committing() {
+    bounded(async {
+        let server = lifecycle_server();
+        let mut client = Client::dial(server.addr, &server.fingerprint).await;
+        let request = client.login_request(super::lifecycle_auth());
+        let mut stream = client.requests.send_request(request).await.unwrap();
+        let open = ChannelOpen::Exec {
+            command: "true".into(),
+        };
+        stream
+            .send_data(encode(&open).unwrap().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            empty_response(stream).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        client.expect_unauthorized_channel().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn channel_cannot_race_an_unfinished_login() {
+    bounded(async {
+        let server = lifecycle_server();
+        let mut client = Client::dial(server.addr, &server.fingerprint).await;
+        let request = client.login_request(super::lifecycle_auth());
+        let pending = client.requests.send_request(request).await.unwrap();
+        // Keep FIN back: valid headers alone must not commit the login, and
+        // the competing CONNECT must not queue behind it and inherit success.
+        client.expect_unauthorized_channel().await;
+        assert_eq!(empty_response(pending).await.status(), StatusCode::OK);
+        client.sibling().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn expired_login_drains_existing_command_then_closes() {
+    bounded(async {
+        let server = super::lifecycle_server_with_args(&["--admission-lifetime-secs", "1"]);
+        let mut client = Client::dial(server.addr, &server.fingerprint).await;
+        let lifetime = client.login(super::lifecycle_auth()).await;
+        assert!(
+            lifetime <= Duration::from_secs(1),
+            "advertised {lifetime:?}"
+        );
+        client.expect_drain(lifetime).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn remote_forward_is_connection_scoped_and_releases_unpaired_sockets() {
-    let server = super::forwarding_server();
+    let server = super::lifecycle_server_with_args(&["--allow-remote-forward"]);
     bounded(async {
         let mut owner = server.lifecycle_client().await;
         let mut stranger = server.lifecycle_client().await;

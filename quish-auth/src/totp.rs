@@ -1,7 +1,7 @@
 //! quish-native TOTP (RFC 6238) second factor — the first challenge / multi-round
 //! auth slice.
 //!
-//! [`TotpBackend`] wraps a password or public-key backend.
+//! [`TotpBackend`] wraps a password, public-key or OIDC backend.
 //! Round one runs the wrapped backend and then ALWAYS returns
 //! [`Verdict::Challenge`] — with identical wording, and floored to a uniform time
 //! by the registry — so it never reveals whether the first factor was accepted.
@@ -190,7 +190,7 @@ fn new_token() -> Option<String> {
 
 type SecretResolver = dyn Fn(&str) -> Option<Secret> + Send + Sync;
 
-/// One replay cache per monitor, shared across password and key logins.
+/// One replay cache per monitor, shared across login methods.
 pub struct Verifier {
     secret_for: Box<SecretResolver>,
     last_step: std::sync::Mutex<std::collections::HashMap<String, u64>>,
@@ -224,6 +224,11 @@ impl Verifier {
         else {
             return Verdict::Deny;
         };
+        // Do not consume a valid code for an expired first factor.
+        let expires_at = resp.state.expires_at;
+        if expires_at.is_some_and(|expiry| expiry <= SystemTime::now()) {
+            return Verdict::Deny;
+        }
         let mut used = self.last_step.lock().expect("TOTP cache poisoned");
         let oldest = (now / STEP_SECS).saturating_sub(SKEW_STEPS);
         used.retain(|_, last| *last >= oldest);
@@ -233,7 +238,10 @@ impl Verifier {
         used.insert(user.clone(), step);
         drop(used);
         tracing::debug!(totp_digest = secret.algorithm.tag(), "TOTP factor verified");
-        Verdict::Allow { user: user.clone() }
+        Verdict::Allow {
+            user: user.clone(),
+            expires_at,
+        }
     }
 }
 
@@ -248,7 +256,11 @@ impl TotpBackend {
         Self { inner, verifier }
     }
 
-    fn open_challenge(&self, pending_user: Option<String>, factor: crate::FirstFactor) -> Verdict {
+    fn open_challenge(first: Verdict, factor: crate::FirstFactor) -> Verdict {
+        let (pending_user, expires_at) = match first {
+            Verdict::Allow { user, expires_at } => (Some(user), expires_at),
+            _ => (None, None),
+        };
         let Some(token) = new_token() else {
             return Verdict::Deny;
         };
@@ -256,6 +268,7 @@ impl TotpBackend {
             state: ChallengeState {
                 token,
                 pending_user,
+                expires_at,
                 factor,
             },
             prompts: vec![Prompt {
@@ -288,11 +301,7 @@ impl AuthBackend for TotpBackend {
         // Round one: run the first factor, then ALWAYS challenge. The outcome of
         // the first factor is hidden in the (server-side) `pending_user`; the
         // client sees an identical challenge either way.
-        let pending_user = match self.inner.authenticate(conn, creds).await {
-            Verdict::Allow { user } => Some(user),
-            _ => None,
-        };
-        self.open_challenge(pending_user, creds.factor())
+        Self::open_challenge(self.inner.authenticate(conn, creds).await, creds.factor())
     }
 }
 
@@ -441,6 +450,7 @@ mod tests {
         let state = ChallengeState {
             token: "t".into(),
             factor: crate::FirstFactor::Password,
+            expires_at: None,
             pending_user: Some("alice".into()),
         };
         let v = backend()
@@ -449,7 +459,8 @@ mod tests {
         assert_eq!(
             v,
             Verdict::Allow {
-                user: "alice".into()
+                user: "alice".into(),
+                expires_at: None,
             }
         );
     }
@@ -459,6 +470,7 @@ mod tests {
         let state = ChallengeState {
             token: "t".into(),
             factor: crate::FirstFactor::Password,
+            expires_at: None,
             pending_user: Some("alice".into()),
         };
         let v = backend()
@@ -475,6 +487,7 @@ mod tests {
         let state = ChallengeState {
             token: "t".into(),
             factor: crate::FirstFactor::Password,
+            expires_at: None,
             pending_user: None,
         };
         let v = backend()

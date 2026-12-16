@@ -527,14 +527,17 @@ fn lifecycle_server() -> PrivsepServer {
     PrivsepServer::start()
 }
 
-fn forwarding_server() -> PrivsepServer {
-    PrivsepServer::start_with_args(&["--allow-remote-forward"])
+fn lifecycle_server_with_args(args: &[&str]) -> PrivsepServer {
+    PrivsepServer::start_with_args(args)
+}
+
+fn lifecycle_auth() -> String {
+    quish_auth::basic_header(&test_user(), &test_password())
 }
 
 impl PrivsepServer {
     async fn lifecycle_client(&self) -> lifecycle::Client {
-        lifecycle::Client::connect(self.addr, &self.fingerprint, &test_user(), &test_password())
-            .await
+        lifecycle::Client::connect(self.addr, &self.fingerprint).await
     }
 
     // Before any sessions are opened the monitor has exactly one child.
@@ -551,6 +554,33 @@ impl PrivsepServer {
         std::fs::read_to_string(format!("/run/quish-pam-{}", self.child.id()))
             .expect("missing test PAM session trace")
     }
+}
+
+#[tokio::test]
+#[ignore]
+async fn lifecycle_concurrent_logins_commit_only_the_winning_identity() {
+    use http::StatusCode;
+
+    lifecycle::bounded(async {
+        let server = lifecycle_server();
+        let mut client = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        let user = client.login_request(lifecycle_auth());
+        let root = client.login_request(quish_auth::basic_header("root", &root_password()));
+        let (user, root) = tokio::join!(client.exchange(user), client.exchange(root));
+        let winner = match (user.status(), root.status()) {
+            (StatusCode::OK, StatusCode::UNAUTHORIZED) => test_user(),
+            (StatusCode::UNAUTHORIZED, StatusCode::OK) => "root".into(),
+            statuses => panic!("expected exactly one successful login, got {statuses:?}"),
+        };
+        let mut stream = client
+            .open(quish_proto::ChannelOpen::Exec {
+                command: "id -un".into(),
+            })
+            .await;
+        stream.finish().await.unwrap();
+        lifecycle::expect_exit(stream, format!("{winner}\n").as_bytes(), 0).await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1517,16 +1547,29 @@ async fn lifecycle_pam_session_registers_and_logs_out_an_exec_privsep() {
         let user = test_user();
         let open_before = count_open_login_records(&user);
         let mut client = server.lifecycle_client().await;
+        let trace = format!("/run/quish-pam-{}", server.child.id());
+        assert!(
+            !std::fs::exists(trace).unwrap(),
+            "login opened a PAM session"
+        );
         let (channel, mut gate, _) = client.blocked("exec 1>&- 2>&-").await;
         assert!(
             count_open_login_records(&user) > open_before,
             "no wtmp login"
         );
         assert_eq!(server.pam_events(), "open_session\n");
+        client.sibling().await;
+        assert_eq!(
+            server.pam_events(),
+            "open_session\nopen_session\nclose_session\n"
+        );
         gate.write_all(b"go\n").await.unwrap();
         lifecycle::expect_exit(channel, b"", 37).await;
-        // Collection must close the PAM session, not wait for QUIC teardown.
-        assert_eq!(server.pam_events(), "open_session\nclose_session\n");
+        // Collection must close each PAM session, not wait for QUIC teardown.
+        assert_eq!(
+            server.pam_events(),
+            "open_session\nopen_session\nclose_session\nclose_session\n"
+        );
     })
     .await;
 }

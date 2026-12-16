@@ -1553,6 +1553,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

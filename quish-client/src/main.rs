@@ -1,9 +1,7 @@
 //! `quish` — the client CLI.
 //!
-//! Milestone 4: parse an ssh-style target, open a QUIC+H3 connection with
-//! pinned or Web PKI server verification, authenticate Extended CONNECT (password
-//! Basic or channel-bound pubkey Bearer), then open a shell (interactive PTY) or
-//! exec channel and pump it to completion, exiting with the remote status.
+//! Verify the server over QUIC, log in once, then use independent HTTP/3
+//! Extended CONNECT channels for shell, exec, forwarding and file transfers.
 
 mod config;
 mod connect;
@@ -17,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::Parser;
-use futures_util::{FutureExt, TryStreamExt, stream};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use quish_auth::totp::{self, Algorithm as TotpAlgorithm};
 use quish_proto::{ChannelMessage, ChannelOpen};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -655,8 +653,12 @@ async fn run_forwarding(
         listeners.push(remote_forward_listen(conn, spec).right_future());
     }
     tokio::select! {
-        result = listeners.try_collect::<()>() => result.map(|()| 0),
-        _ = conn.closed() => bail!("connection closed while forwarding"),
+        result = listeners.try_collect::<()>() => {
+            result?;
+            // Listeners end cleanly only when admission stops and their bridges drain.
+            bail!("login expired");
+        }
+        _ = conn.closed() => bail!(conn.admission_error("connection closed while forwarding")),
         signal = tokio::signal::ctrl_c() => {
             signal.context("waiting for SIGINT")?;
             Ok(130)
@@ -674,7 +676,11 @@ async fn remote_forward_listen(
         bind: spec.bind.to_string(),
         port: spec.rport,
     };
-    let (_control, recv, _) = conn.open_channel(&open).await?;
+    let (control, recv, _) = match conn.open_channel(&open).await {
+        // Other listeners may already have active data bridges to drain.
+        Err(_) if conn.is_expired() => return Ok(()),
+        result => result?,
+    };
     info!(
         bind = %spec.bind, rport = spec.rport, lhost = %spec.lhost, lport = spec.lport,
         "remote forward requested"
@@ -690,6 +696,11 @@ async fn remote_forward_listen(
             quish_proto::decode::<quish_proto::AcceptedSignal>(&body)
                 .context("decoding remote-forward accept signal")?;
         Ok(Some((conn_ref, reader)))
+    })
+    .take_until(async {
+        conn.expired().await;
+        // Release the remote port even while an accepted bridge drains.
+        drop(control);
     })
     .try_for_each_concurrent(None, |conn_ref| async move {
         if let Err(e) = remote_forward_data(conn, lhost, spec.lport, conn_ref).await {
@@ -707,9 +718,12 @@ async fn remote_forward_data(
     lport: u16,
     conn_ref: u64,
 ) -> Result<()> {
-    let tcp = TcpStream::connect((lhost, lport))
-        .await
-        .with_context(|| format!("remote-forward: local dial to {lhost}:{lport} failed"))?;
+    let tcp = tokio::select! {
+        biased;
+        _ = conn.expired() => return Ok(()),
+        result = TcpStream::connect((lhost, lport)) => result
+            .with_context(|| format!("remote-forward: local dial to {lhost}:{lport} failed"))?,
+    };
     bridge(conn, tcp, &ChannelOpen::RemoteForwardData { conn_ref }).await
 }
 
@@ -728,6 +742,7 @@ async fn accept_loop(
         info!(%peer, "forward connection accepted");
         Ok(Some((tcp, listener)))
     })
+    .take_until(conn.expired())
     .try_for_each_concurrent(None, |tcp| async {
         if let Err(e) = bridge(conn, tcp, &open).await {
             warn!(error = %e, "forward connection ended");

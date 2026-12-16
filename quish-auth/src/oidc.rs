@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Once;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, ensure};
 use jsonwebtoken::crypto::{CryptoProvider, JwkUtils, JwtSigner, JwtVerifier};
@@ -225,10 +226,10 @@ impl OidcBackend {
         Self { cfg, validation }
     }
 
-    /// The whole validation pipeline, returning the mapped username on success.
+    /// Return the mapped username and exclusive expiry from the verified JWT.
     /// Every rejection is a plain `None` — the caller maps it to `Verdict::Deny`
     /// so no failure cause is ever distinguishable.
-    fn verify(&self, token: &str) -> Option<String> {
+    fn verify(&self, token: &str) -> Option<(String, SystemTime)> {
         let header = decode_header(token).ok()?;
         if header.alg != Algorithm::EdDSA {
             return None;
@@ -240,27 +241,32 @@ impl OidcBackend {
             keys.get(&header.kid)?
         };
 
-        let claims = decode::<serde_json::Value>(token, key, &self.validation)
+        let mut claims = decode::<serde_json::Value>(token, key, &self.validation)
             .ok()?
             .claims;
         // jsonwebtoken also accepts an issuer array; OIDC requires a single issuer.
         claims.get("iss")?.as_str()?;
 
-        // `iat` isn't enforced by jsonwebtoken's required_spec_claims. A missing
-        // or future-dated value must not bypass the bearer-token age bound.
+        // `exp` is a hard limit even within jsonwebtoken's clock-skew leeway.
+        // `iat` is a separate freshness check at login, not a reuse deadline.
+        let exp = claims.get("exp")?.as_u64()?;
         let iat = claims.get("iat")?.as_u64()?;
         let now = get_current_timestamp();
-        if iat > now.saturating_add(self.validation.leeway)
+        if exp <= now
+            || iat > now.saturating_add(self.validation.leeway)
             || now.saturating_sub(iat) > self.cfg.max_token_age_secs
         {
             return None;
         }
 
-        let user = claims.get(&self.cfg.user_claim)?.as_str()?;
+        let expires_at = UNIX_EPOCH.checked_add(Duration::from_secs(exp))?;
+        let serde_json::Value::String(user) = claims.get_mut(&self.cfg.user_claim)?.take() else {
+            return None;
+        };
         if user.is_empty() {
             return None;
         }
-        Some(user.to_string())
+        Some((user, expires_at))
     }
 }
 
@@ -279,7 +285,10 @@ impl AuthBackend for OidcBackend {
             return Verdict::Deny;
         };
         match self.verify(token) {
-            Some(user) => Verdict::Allow { user },
+            Some((user, expires_at)) => Verdict::Allow {
+                user,
+                expires_at: Some(expires_at),
+            },
             None => Verdict::Deny,
         }
     }
@@ -388,6 +397,10 @@ mod tests {
         })
     }
 
+    fn expiry(claims: &serde_json::Value) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(claims["exp"].as_u64().unwrap())
+    }
+
     async fn verdict(cfg: OidcConfig, token: &str) -> Verdict {
         OidcBackend::new(cfg)
             .authenticate(&conn(), &Credentials::Jwt(token.to_string()))
@@ -395,13 +408,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn happy_path_allows_mapped_user() {
+    async fn registry_returns_mapped_user_and_verified_expiry() {
         let idp = idp("k1");
-        let token = mint(&idp.signing, Some("k1"), &valid_claims());
+        let mut claims = valid_claims();
+        claims["exp"] = serde_json::json!(now() + 3600);
+        let token = mint(&idp.signing, Some("k1"), &claims);
+        let registry = crate::Registry::new(
+            vec![Box::new(OidcBackend::new(cfg_for(&idp)))],
+            Duration::ZERO,
+            Default::default(),
+        );
+        let header = crate::bearer_header(&token);
         assert_eq!(
-            verdict(cfg_for(&idp), &token).await,
+            registry.verdict(Some(&header), &conn()).await,
             Verdict::Allow {
-                user: "alice".into()
+                user: "alice".into(),
+                expires_at: Some(expiry(&claims)),
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn totp_cannot_refresh_or_outlive_the_verified_token() {
+        use crate::totp::{Secret, TotpBackend, Verifier, current_code};
+        use crate::{ChallengeResponse, Registry, bearer_header};
+
+        const SECRET: &[u8] = b"12345678901234567890";
+        let idp = idp("k1");
+        let registry = Registry::new(
+            vec![Box::new(TotpBackend::new(
+                Box::new(OidcBackend::new(cfg_for(&idp))),
+                Verifier::new(|_| Some(Secret::sha1(SECRET.to_vec()))),
+            ))],
+            Duration::from_millis(500),
+            Default::default(),
+        );
+        let claims = valid_claims();
+        let initial = bearer_header(&mint(&idp.signing, None, &claims));
+        let mut later = valid_claims();
+        later["exp"] = serde_json::json!(now() + 3600);
+        later["preferred_username"] = serde_json::json!("bob");
+        let replacement = bearer_header(&mint(&idp.signing, None, &later));
+        let mut login = conn();
+        let Verdict::Challenge { state, .. } = registry.verdict(Some(&initial), &login).await
+        else {
+            panic!("expected TOTP challenge");
+        };
+
+        // Simulate expiry while the user was answering the prompt. A later JWT
+        // on the follow-up must neither revive the login nor burn the code.
+        let code = format!("{:06}", current_code(SECRET));
+        let mut expired = state.clone();
+        expired.expires_at = Some(UNIX_EPOCH);
+        login.challenge = Some(ChallengeResponse::new(expired, vec![code.clone()]));
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            registry.authenticate(Some(&replacement), &login).await,
+            Verdict::Deny
+        );
+        assert_eq!(start.elapsed(), registry.fail_delay());
+
+        login.challenge = Some(ChallengeResponse::new(state, vec![code]));
+        assert_eq!(
+            registry.verdict(Some(&replacement), &login).await,
+            Verdict::Allow {
+                user: "alice".into(),
+                expires_at: Some(expiry(&claims)),
             }
         );
     }
@@ -429,11 +501,13 @@ mod tests {
     async fn no_kid_single_key_allows() {
         let idp = idp("k1");
         // Header carries no `kid`; the sole JWKS key must still be selected.
-        let token = mint(&idp.signing, None, &valid_claims());
+        let claims = valid_claims();
+        let token = mint(&idp.signing, None, &claims);
         assert_eq!(
             verdict(cfg_for(&idp), &token).await,
             Verdict::Allow {
-                user: "alice".into()
+                user: "alice".into(),
+                expires_at: Some(expiry(&claims)),
             }
         );
     }
@@ -446,21 +520,22 @@ mod tests {
         cfg.validate().unwrap();
         let backend = OidcBackend::new(cfg);
         let claims = valid_claims();
+        let expected = Some(("alice".into(), expiry(&claims)));
         let old = mint(&idp.signing, Some("old"), &claims);
         let new = mint(&next, Some("next"), &claims);
-        assert_eq!(backend.verify(&old).as_deref(), Some("alice"));
+        assert_eq!(backend.verify(&old), expected);
         assert_eq!(backend.verify(&new), None);
 
         idp.publish(&[pin(&idp.signing, "old"), pin(&next, "next")]);
         backend.cfg.validate().unwrap();
-        assert_eq!(backend.verify(&old).as_deref(), Some("alice"));
-        assert_eq!(backend.verify(&new).as_deref(), Some("alice"));
+        assert_eq!(backend.verify(&old), expected);
+        assert_eq!(backend.verify(&new), expected);
         assert_eq!(backend.verify(&mint(&next, None, &claims)), None);
         assert_eq!(backend.verify(&mint(&next, Some("old"), &claims)), None);
 
         idp.publish(&[pin(&next, "next")]);
         assert_eq!(backend.verify(&old), None);
-        assert_eq!(backend.verify(&new).as_deref(), Some("alice"));
+        assert_eq!(backend.verify(&new), expected);
     }
 
     #[test]
@@ -515,10 +590,11 @@ mod tests {
         idp.publish(&[key]);
         let cfg = cfg_for(&idp);
         cfg.validate().unwrap();
-        let token = mint(&idp.signing, None, &valid_claims());
+        let claims = valid_claims();
+        let token = mint(&idp.signing, None, &claims);
         assert_eq!(
-            OidcBackend::new(cfg).verify(&token).as_deref(),
-            Some("alice")
+            OidcBackend::new(cfg).verify(&token),
+            Some(("alice".into(), expiry(&claims)))
         );
     }
 
@@ -558,14 +634,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_denies() {
+    async fn expiry_is_exclusive_without_leeway_and_must_be_representable() {
         let idp = idp("k1");
         let mut claims = valid_claims();
-        // Well beyond the default 60s validation leeway.
-        claims["iat"] = serde_json::json!(now() - 7200);
-        claims["exp"] = serde_json::json!(now() - 3600);
-        let token = mint(&idp.signing, Some("k1"), &claims);
-        assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
+        claims["iat"] = serde_json::json!(now() - 120);
+        for exp in [now(), now() - 1, now() - 90, u64::MAX] {
+            claims["exp"] = serde_json::json!(exp);
+            let token = mint(&idp.signing, Some("k1"), &claims);
+            assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny, "{exp}");
+        }
     }
 
     #[tokio::test]

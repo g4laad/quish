@@ -55,6 +55,7 @@ impl AuthBackend for PamBackend {
             match creds {
                 Credentials::Password { username, .. } => Verdict::Allow {
                     user: username.clone(),
+                    expires_at: None,
                 },
                 _ => unreachable!(),
             }

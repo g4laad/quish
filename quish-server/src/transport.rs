@@ -4,9 +4,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -14,7 +13,8 @@ use h3::ext::Protocol;
 use http::{Method, Response, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
-use tokio::time::{Instant, timeout};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{info, warn};
 
 use crate::channel::{self, ForwardManager, FullStream as ReqStream};
@@ -26,8 +26,8 @@ pub(crate) mod tls_tests;
 
 /// Outcome of one authentication attempt as the transport presents it.
 pub(crate) enum AuthOutcome {
-    /// Authenticated: bind identity and serve the channel.
-    Allow,
+    /// Absolute deadline for opening new channels.
+    Allow(Instant),
     /// Terminal failure: an identical `401`, floored to the constant-time delay.
     Deny,
     /// A further factor is needed: reply `401` + challenge header and keep the
@@ -71,12 +71,13 @@ impl ChallengeStore {
         Some(state)
     }
 
-    /// Drop any parked challenge for a gone connection.
-    pub(crate) fn clear(&self, conn_id: u64) {
+    /// Discard a pending round on disconnect or a missing answer.
+    pub(crate) fn clear(&self, conn_id: u64) -> bool {
         self.inner
             .lock()
             .expect("challenge store poisoned")
-            .remove(&conn_id);
+            .remove(&conn_id)
+            .is_some()
     }
 }
 
@@ -98,40 +99,50 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 /// via config file / `--max-auth-fails`; this is the built-in fallback.
 pub(crate) const DEFAULT_MAX_AUTH_FAILS: u32 = 6;
 
-/// Reserve a potential failure before starting verification. Parallel CONNECTs
-/// must not all spend the last attempt, nor lose valid channels to a temporary
-/// shortage of slots while earlier successful requests are still in flight.
-struct AuthBudget {
-    remaining: AtomicU32,
-    slots: tokio::sync::Semaphore,
+/// Convert the verified wall-clock cap once. Keep-alives and subsequent
+/// changes to the system clock cannot extend a login.
+pub(crate) fn admission_deadline(
+    lifetime: Duration,
+    expires_at: Option<SystemTime>,
+) -> Option<Instant> {
+    let now = Instant::now();
+    let remaining = match expires_at {
+        Some(expiry) => lifetime.min(expiry.duration_since(SystemTime::now()).ok()?),
+        None => lifetime,
+    };
+    (remaining >= Duration::from_millis(1)).then(|| now + remaining)
 }
 
-impl AuthBudget {
-    fn new(limit: u32) -> Self {
-        let slots = tokio::sync::Semaphore::new(limit.min(MAX_CHANNELS_PER_CONN) as usize);
-        if limit == 0 {
-            slots.close();
-        }
-        Self {
-            remaining: AtomicU32::new(limit),
-            slots,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Allowed,
+    Denied,
+    Expired,
+}
 
-    async fn attempt(&self, verify: impl Future<Output = AuthOutcome>) -> Option<AuthOutcome> {
-        let permit = self.slots.acquire().await.ok()?;
-        let outcome = verify.await;
-        if matches!(outcome, AuthOutcome::Deny) {
-            let before = self.remaining.fetch_sub(1, Ordering::Relaxed);
-            if before <= MAX_CHANNELS_PER_CONN {
-                permit.forget();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Login {
+    Pending { attempts: u32 },
+    Verifying,
+    Ready(Instant),
+    Closed,
+}
+
+/// A stream accepted before commitment must not gain admission by stalling
+/// its headers or waiting behind another RPC. Reserve a round without queuing.
+fn begin_login(login: &watch::Sender<Login>, accepted: Login) -> Option<u32> {
+    let Login::Pending { attempts } = accepted else {
+        return None;
+    };
+    (attempts > 0
+        && login.send_if_modified(|state| {
+            if *state != accepted {
+                return false;
             }
-            if before == 1 {
-                self.slots.close();
-            }
-        }
-        Some(outcome)
-    }
+            *state = Login::Verifying;
+            true
+        }))
+    .then_some(attempts)
 }
 
 fn h3_server() -> h3::server::Builder {
@@ -156,15 +167,30 @@ pub enum Backend {
     Dev {
         registry: Arc<Registry>,
         challenges: ChallengeStore,
+        admission_lifetime: Duration,
     },
     /// Privsep worker: everything goes to the monitor over RPC.
     Privsep { client: Arc<MonitorClient> },
 }
 
 impl Backend {
-    /// Returns whether the connection is authenticated. Both paths present an
-    /// identical outcome; the anti-enumeration floor is applied here for privsep
-    /// (the monitor returns a raw verdict) and inside the registry for dev.
+    fn fail_delay(&self) -> Duration {
+        match self {
+            Self::Dev { registry, .. } => registry.fail_delay(),
+            Self::Privsep { client } => client.fail_delay,
+        }
+    }
+
+    async fn admit(&self, conn_id: u64, deadline: Instant) -> Result<Admission> {
+        if Instant::now() >= deadline {
+            return Ok(Admission::Expired);
+        }
+        match self {
+            Self::Dev { .. } => Ok(Admission::Allowed),
+            Self::Privsep { client } => client.admit(conn_id).await,
+        }
+    }
+
     async fn authenticate(
         &self,
         conn_id: u64,
@@ -176,6 +202,7 @@ impl Backend {
             Backend::Dev {
                 registry,
                 challenges,
+                admission_lifetime,
             } => {
                 let mut conn = conn.clone();
                 // Resume a parked challenge if this request answers one.
@@ -184,12 +211,16 @@ impl Backend {
                         .take(conn_id, &ans.token)
                         .map(|state| ChallengeResponse::new(state, ans.responses.clone()));
                     authorization.filter(|_| conn.challenge.is_some())
+                } else if challenges.clear(conn_id) {
+                    None
                 } else {
-                    challenges.clear(conn_id);
                     authorization
                 };
                 match registry.authenticate(authorization, &conn).await {
-                    Verdict::Allow { .. } => AuthOutcome::Allow,
+                    Verdict::Allow { expires_at, .. } => {
+                        admission_deadline(*admission_lifetime, expires_at)
+                            .map_or(AuthOutcome::Deny, AuthOutcome::Allow)
+                    }
                     Verdict::Challenge { state, prompts } => {
                         let token = state.token.clone();
                         challenges.insert(conn_id, state);
@@ -198,29 +229,21 @@ impl Backend {
                     Verdict::Deny => AuthOutcome::Deny,
                 }
             }
-            Backend::Privsep { client } => {
-                let started = Instant::now();
-                let outcome = client
-                    .authenticate(conn_id, authorization, answer, conn)
-                    .await
-                    .inspect_err(|_| {
-                        tracing::debug!(failure_category = "monitor", "authentication denied")
-                    })
-                    .unwrap_or(AuthOutcome::Deny);
-                // The monitor returns a raw verdict; floor every non-success here
-                // (terminal Deny AND the intermediate Challenge) so a slow first
-                // factor never leaks account existence through response timing.
-                if !matches!(outcome, AuthOutcome::Allow) {
-                    tokio::time::sleep_until(started + client.fail_delay).await;
-                }
-                outcome
-            }
+            Backend::Privsep { client } => client
+                .authenticate(conn_id, authorization, answer, conn)
+                .await
+                .inspect_err(|_| {
+                    tracing::debug!(failure_category = "monitor", "authentication denied")
+                })
+                .unwrap_or(AuthOutcome::Deny),
         }
     }
 
     async fn close(&self, conn_id: u64) {
         match self {
-            Backend::Dev { challenges, .. } => challenges.clear(conn_id),
+            Backend::Dev { challenges, .. } => {
+                challenges.clear(conn_id);
+            }
             Backend::Privsep { client } => client.close(conn_id).await,
         }
     }
@@ -324,167 +347,281 @@ async fn handle_connection(
     };
 
     let mut h3conn = h3_server()
-        .build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(conn))
+        .build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(conn.clone()))
         .await
         .context("h3 handshake")?;
 
-    let budget = Arc::new(AuthBudget::new(max_auth_fails));
+    let (login, mut changes) = watch::channel(Login::Pending {
+        attempts: max_auth_fails,
+    });
+    let context = Arc::new(Connection {
+        path,
+        backend,
+        limiter,
+        conn_info,
+        conn_id,
+        login,
+        forwards,
+    });
+    // Only admitted channels hold subscriptions after this observer goes away.
+    // Malformed or incomplete requests cannot keep a drained login alive.
+    let drained = async {
+        let state = *changes
+            .wait_for(|s| matches!(s, Login::Ready(_) | Login::Closed))
+            .await
+            .expect("connection owns the sender");
+        drop(changes);
+        if let Login::Ready(deadline) = state {
+            sleep_until(deadline).await;
+            context.login.closed().await;
+        }
+    };
+    tokio::pin!(drained);
     let mut first = true;
-    // Dropping the connection cancels even quiet, half-closed channels.
     let mut requests = tokio::task::JoinSet::new();
-    loop {
-        // Reap connect-and-idle: the first request must arrive promptly.
-        let accepted = if first {
-            match timeout(FIRST_REQUEST_DEADLINE, h3conn.accept()).await {
-                Ok(r) => r,
-                Err(_) => return Ok(()), // no request in time: drop quietly
+    let result = loop {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut drained => {
+                // Give the final channel's DATA and FIN a chance to arrive
+                // before dropping H3 (which closes QUIC immediately).
+                let grace = conn.rtt() * 3 + Duration::from_millis(50);
+                let _ = timeout(grace, async {
+                    let _ = h3conn.shutdown(0).await;
+                    conn.closed().await
+                }).await;
+                break Ok(());
             }
-        } else {
-            h3conn.accept().await
+            result = h3conn.accept() => result,
+            () = tokio::time::sleep(FIRST_REQUEST_DEADLINE), if first => break Ok(()),
         };
         first = false;
-
         match accepted {
             Ok(Some(resolver)) => {
-                let path = path.clone();
-                let backend = backend.clone();
-                let limiter = limiter.clone();
-                let conn_info = conn_info.clone();
-                let budget = budget.clone();
-                let forwards = forwards.clone();
+                let accepted = *context.login.borrow();
                 while requests.try_join_next().is_some() {}
-                // Resets can free QUIC stream credit before auth tasks finish.
-                anyhow::ensure!(
-                    requests.len() < MAX_CHANNELS_PER_CONN as usize,
-                    "too many outstanding requests"
-                );
+                if requests.len() >= MAX_CHANNELS_PER_CONN as usize {
+                    break Err(anyhow::anyhow!("too many outstanding requests"));
+                }
+                let context = context.clone();
                 requests.spawn(async move {
-                    if let Err(e) = handle_request(
-                        resolver, path, backend, limiter, conn_info, conn_id, budget, forwards,
-                    )
-                    .await
-                    {
+                    if let Err(e) = context.handle_request(resolver, accepted).await {
                         warn!(error = %e, "request ended with error");
                     }
                 });
             }
-            Ok(None) => return Ok(()),
-            Err(e) if e.is_h3_no_error() => return Ok(()),
-            Err(e) => return Err(anyhow::anyhow!("h3 accept: {e}")),
+            Ok(None) => break Ok(()),
+            Err(e) if e.is_h3_no_error() => break Ok(()),
+            Err(e) => break Err(anyhow::anyhow!("h3 accept: {e}")),
         }
-    }
+    };
+    // No late task may enqueue Authenticate after Close or re-park a challenge.
+    requests.shutdown().await;
+    result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_request(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+struct Connection {
     path: String,
     backend: Arc<Backend>,
     limiter: Arc<RateLimiter>,
     conn_info: ConnInfo,
     conn_id: u64,
-    budget: Arc<AuthBudget>,
+    login: watch::Sender<Login>,
     forwards: Arc<ForwardManager>,
-) -> Result<()> {
-    let (req, mut stream) = timeout(FIRST_REQUEST_DEADLINE, resolver.resolve_request())
-        .await
-        .context("request headers timed out")?
-        .context("resolving request")?;
+}
 
-    let is_quish = req.method() == Method::CONNECT
-        && req.extensions().get::<Protocol>().is_some()
-        && req.uri().path() == path;
-    if !is_quish {
-        respond(&mut stream, StatusCode::NOT_FOUND).await?;
-        return stream.finish().await.map_err(Into::into);
-    }
+fn single<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
 
-    // Documented discriminator: reject an unsupported protocol version with a
-    // clear status, before any auth work. Placed AFTER the secret-path check so
-    // a wrong path still gets the generic 404 (path stays unguessable).
-    let version = req
-        .headers()
-        .get(quish_proto::HEADER_VERSION)
-        .and_then(|v| v.to_str().ok());
-    if !quish_proto::version_supported(version) {
-        warn!(
-            %conn_id,
-            failure_category = "protocol",
-            "unsupported quish-version"
-        );
-        respond(&mut stream, StatusCode::UPGRADE_REQUIRED).await?;
-        return stream.finish().await.map_err(Into::into);
-    }
-
-    let ip = conn_info.peer_addr.ip();
-
-    // A connection that keeps failing auth gets cheap 401s (no monitor round-trip)
-    // once over the cap — bounds spam without dropping the connection.
-    let outcome = budget
-        .attempt(async {
-            tokio::time::sleep(limiter.backoff(ip)).await;
-            let authorization = req
-                .headers()
-                .get(quish_proto::HEADER_AUTHORIZATION)
-                .and_then(|v| v.to_str().ok());
-            let response = req.headers().get(quish_proto::HEADER_CHALLENGE_RESPONSE);
-            let answer = response
-                .and_then(|v| v.to_str().ok())
-                .and_then(quish_proto::decode_challenge_answer);
-            // A malformed answer must consume the challenge, not start a new login.
-            let authorization = authorization.filter(|_| response.is_none() || answer.is_some());
-            timeout(
-                AUTH_DEADLINE,
-                backend.authenticate(conn_id, authorization, answer.as_ref(), &conn_info),
-            )
+impl Connection {
+    async fn handle_request(
+        &self,
+        resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+        accepted: Login,
+    ) -> Result<()> {
+        let (req, stream) = timeout(FIRST_REQUEST_DEADLINE, resolver.resolve_request())
             .await
-            .inspect_err(|_| tracing::debug!(failure_category = "timeout", "authentication denied"))
-            .unwrap_or(AuthOutcome::Deny)
+            .context("request headers timed out")?
+            .context("resolving request")?;
+        if req.method() != Method::CONNECT
+            || req.extensions().get::<Protocol>() != Some(&Protocol::WEB_TRANSPORT)
+            || req.uri().path() != self.path
+        {
+            return reject(stream, StatusCode::NOT_FOUND).await;
+        }
+        let headers = req.headers();
+        if !quish_proto::version_supported(single(headers, quish_proto::HEADER_VERSION)) {
+            return reject(stream, StatusCode::UPGRADE_REQUIRED).await;
+        }
+        match single(headers, quish_proto::HEADER_PURPOSE) {
+            Some(quish_proto::PURPOSE_LOGIN) => self.login(stream, headers, accepted).await,
+            Some(quish_proto::PURPOSE_CHANNEL) => {
+                if [
+                    quish_proto::HEADER_AUTHORIZATION,
+                    quish_proto::HEADER_CHALLENGE,
+                    quish_proto::HEADER_CHALLENGE_RESPONSE,
+                ]
+                .iter()
+                .any(|name| headers.contains_key(*name))
+                {
+                    return reject(stream, StatusCode::BAD_REQUEST).await;
+                }
+                let caps = quish_proto::Capabilities::parse(
+                    headers
+                        .get_all(quish_proto::HEADER_CAPABILITIES)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok()),
+                );
+                self.channel(stream, accepted, caps).await
+            }
+            _ => reject(stream, StatusCode::BAD_REQUEST).await,
+        }
+    }
+
+    async fn deny(&self, stream: ReqStream) -> Result<()> {
+        tokio::time::sleep(self.backend.fail_delay()).await;
+        reject(stream, StatusCode::UNAUTHORIZED).await
+    }
+
+    async fn login(
+        &self,
+        mut stream: ReqStream,
+        headers: &http::HeaderMap,
+        accepted: Login,
+    ) -> Result<()> {
+        let Some(attempts) = begin_login(&self.login, accepted) else {
+            return self.deny(stream).await;
+        };
+        // A login has no body. Require FIN before starting a potentially
+        // expensive verification, and never let this stream become a channel.
+        let fin = timeout(FIRST_REQUEST_DEADLINE, async {
+            // recv_data also returns None on HEADERS; trailers are not FIN.
+            matches!(stream.recv_data().await, Ok(None))
+                && matches!(stream.recv_trailers().await, Ok(None))
         })
         .await;
-    let Some(outcome) = outcome else {
-        tracing::debug!(failure_category = "attempt_limit", "authentication denied");
-        respond(&mut stream, StatusCode::UNAUTHORIZED).await?;
-        return stream.finish().await.map_err(Into::into);
-    };
-
-    match outcome {
-        AuthOutcome::Deny => {
-            limiter.record_failure(ip);
-            info!(%conn_id, peer = %conn_info.peer_addr, "auth failed");
-            respond(&mut stream, StatusCode::UNAUTHORIZED).await?;
-            stream.finish().await.map_err(Into::into)
+        if !matches!(fin, Ok(true)) {
+            self.login.send_replace(accepted);
+            return reject(stream, StatusCode::BAD_REQUEST).await;
         }
-        AuthOutcome::Challenge(challenge) => {
-            // Not a failure: leave conn_fails/limiter untouched. Reply 401 + the
-            // challenge header and finish this stream; the client answers on a
-            // fresh CONNECT (challenge state is parked server-side, keyed by
-            // conn_id). The attempt budget above still guards terminal
-            // failures, and the per-IP backoff already ran before this attempt.
-            info!(%conn_id, "auth challenge issued");
-            respond_challenge(&mut stream, &challenge).await?;
-            stream.finish().await.map_err(Into::into)
+        let ip = self.conn_info.peer_addr.ip();
+        tokio::time::sleep(self.limiter.backoff(ip)).await;
+        let started = Instant::now();
+        let answer = single(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
+            .and_then(quish_proto::decode_challenge_answer);
+        let authorization = single(headers, quish_proto::HEADER_AUTHORIZATION)
+            .filter(|_| !headers.contains_key(quish_proto::HEADER_CHALLENGE))
+            .filter(|_| {
+                !headers.contains_key(quish_proto::HEADER_CHALLENGE_RESPONSE) || answer.is_some()
+            });
+        let outcome = timeout(
+            AUTH_DEADLINE,
+            self.backend.authenticate(
+                self.conn_id,
+                authorization,
+                answer.as_ref(),
+                &self.conn_info,
+            ),
+        )
+        .await;
+        if !matches!(outcome, Ok(AuthOutcome::Allow(_))) {
+            sleep_until(started + self.backend.fail_delay()).await;
         }
-        AuthOutcome::Allow => {
-            limiter.record_success(ip);
-            info!(%conn_id, "quish session authenticated");
-            let caps = quish_proto::Capabilities::parse(
-                req.headers()
-                    .get_all(quish_proto::HEADER_CAPABILITIES)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok()),
-            );
-            let mut response = Response::builder().status(StatusCode::OK);
-            if let Some(value) = caps.header() {
-                response = response.header(quish_proto::HEADER_CAPABILITIES, value);
+        match outcome {
+            Err(_) => {
+                // The monitor may still commit. Never reuse an ambiguous login.
+                let result = reject(stream, StatusCode::UNAUTHORIZED).await;
+                self.login.send_replace(Login::Closed);
+                result
             }
-            stream
-                .send_response(response.body(())?)
-                .await
-                .context("send response")?;
-            channel::serve(stream, &backend, conn_id, &forwards, caps).await
+            Ok(AuthOutcome::Deny) => {
+                self.limiter.record_failure(ip);
+                self.login.send_replace(Login::Pending {
+                    attempts: attempts - 1,
+                });
+                reject(stream, StatusCode::UNAUTHORIZED).await
+            }
+            Ok(AuthOutcome::Challenge(challenge)) => {
+                self.login.send_replace(accepted);
+                respond_challenge(&mut stream, &challenge).await?;
+                stream.finish().await.map_err(Into::into)
+            }
+            Ok(AuthOutcome::Allow(deadline)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.as_millis() == 0 {
+                    let result = self.deny(stream).await;
+                    self.login.send_replace(Login::Closed);
+                    return result;
+                }
+                let result = async {
+                    let response = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            quish_proto::HEADER_LIFETIME_MS,
+                            remaining.as_millis().to_string(),
+                        )
+                        .body(())?;
+                    stream.send_response(response).await?;
+                    stream.finish().await?;
+                    Ok(())
+                }
+                .await;
+                if result.is_ok() {
+                    self.limiter.record_success(ip);
+                    info!(conn_id = self.conn_id, "quish session authenticated");
+                    self.login.send_replace(Login::Ready(deadline));
+                } else {
+                    self.login.send_replace(Login::Closed);
+                }
+                result
+            }
         }
     }
+
+    async fn channel(
+        &self,
+        mut stream: ReqStream,
+        accepted: Login,
+        caps: quish_proto::Capabilities,
+    ) -> Result<()> {
+        let Login::Ready(deadline) = accepted else {
+            return self.deny(stream).await;
+        };
+        match self.backend.admit(self.conn_id, deadline).await? {
+            Admission::Denied => return self.deny(stream).await,
+            Admission::Expired => return reject(stream, StatusCode::GONE).await,
+            Admission::Allowed => {}
+        }
+        let _active = self.login.subscribe();
+        if Instant::now() >= deadline {
+            return reject(stream, StatusCode::GONE).await;
+        }
+        let mut response = Response::builder().status(StatusCode::OK);
+        if let Some(value) = caps.header() {
+            response = response.header(quish_proto::HEADER_CAPABILITIES, value);
+        }
+        stream
+            .send_response(response.body(())?)
+            .await
+            .context("send response")?;
+        channel::serve(
+            stream,
+            &self.backend,
+            self.conn_id,
+            &self.forwards,
+            caps,
+            deadline,
+        )
+        .await
+    }
+}
+
+async fn reject(mut stream: ReqStream, status: StatusCode) -> Result<()> {
+    respond(&mut stream, status).await?;
+    stream.finish().await.map_err(Into::into)
 }
 
 async fn respond(stream: &mut ReqStream, status: StatusCode) -> Result<()> {

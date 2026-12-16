@@ -159,6 +159,7 @@ async fn connect_field_budget_counts_pseudo_fields_and_rejects_truncation() {
             (":path", "/quish"),
             (":protocol", "webtransport"),
             (HEADER_VERSION, &version),
+            (quish_proto::HEADER_PURPOSE, quish_proto::PURPOSE_LOGIN),
             (HEADER_AUTHORIZATION, &auth),
             ("x-padding", ""),
         ]
@@ -172,6 +173,7 @@ async fn connect_field_budget_counts_pseudo_fields_and_rejects_truncation() {
                 .uri("https://localhost/quish")
                 .extension(h3::ext::Protocol::WEB_TRANSPORT)
                 .header(HEADER_VERSION, version.as_str())
+                .header(quish_proto::HEADER_PURPOSE, quish_proto::PURPOSE_LOGIN)
                 .header(HEADER_AUTHORIZATION, auth.as_str())
                 .header("x-padding", "p".repeat(cap as usize - fixed + extra))
                 .body(())
@@ -209,6 +211,7 @@ fn expired_or_incorrect_challenge_tokens_consume_the_round() {
     let state = quish_auth::ChallengeState {
         token: "fresh".into(),
         pending_user: Some("alice".into()),
+        expires_at: None,
         factor: quish_auth::FirstFactor::P384,
     };
     store.insert(1, state.clone());
@@ -225,71 +228,39 @@ fn expired_or_incorrect_challenge_tokens_consume_the_round() {
 
 #[tokio::test]
 async fn concurrent_failures_cannot_spend_the_same_attempt() {
-    use super::{AuthBudget, AuthOutcome, Backend, MAX_CHANNELS_PER_CONN};
-    use quish_auth::{ConnInfo, Registry, pubkey::PubkeyBackend};
-
-    let keys = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../quish-auth/tests/fixtures/mldsa44-ed25519.pub");
-    let backend = Arc::new(Backend::Dev {
-        registry: Arc::new(Registry::new(
-            vec![Box::new(PubkeyBackend::new(keys))],
-            Duration::ZERO,
-            Default::default(),
-        )),
-        challenges: Default::default(),
-    });
-    let auth = Arc::new(composite_header());
-    let mut conn = ConnInfo {
-        peer_addr: "127.0.0.1:1234".parse().unwrap(),
-        channel_binding: [42; 32],
-        challenge: None,
-    };
-    assert!(matches!(
-        backend.authenticate(1, Some(&auth), None, &conn).await,
-        AuthOutcome::Allow
-    ));
-    conn.channel_binding[0] ^= 1;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for limit in [
-            0,
-            1,
-            super::DEFAULT_MAX_AUTH_FAILS,
-            MAX_CHANNELS_PER_CONN + 1,
-        ] {
-            let budget = Arc::new(AuthBudget::new(limit));
-            let mut attempts = tokio::task::JoinSet::new();
-            for _ in 0..MAX_CHANNELS_PER_CONN * 2 {
-                let budget = budget.clone();
-                let backend = backend.clone();
-                let auth = auth.clone();
-                let conn = conn.clone();
-                attempts.spawn(async move {
-                    budget
-                        .attempt(backend.authenticate(2, Some(&auth), None, &conn))
-                        .await
-                });
-            }
-            let mut checked = 0;
-            while let Some(outcome) = attempts.join_next().await {
-                if let Some(AuthOutcome::Deny) = outcome.unwrap() {
-                    checked += 1;
-                }
-            }
-            assert_eq!(checked, limit);
+    use super::{Login, MAX_CHANNELS_PER_CONN, begin_login};
+    let pending = Login::Pending { attempts: 1 };
+    let (login, _) = tokio::sync::watch::channel(pending);
+    let mut attempts = tokio::task::JoinSet::new();
+    for _ in 0..MAX_CHANNELS_PER_CONN {
+        let login = login.clone();
+        attempts.spawn(async move { begin_login(&login, pending) });
+    }
+    let mut granted = 0;
+    while let Some(attempt) = attempts.join_next().await {
+        if let Some(remaining) = attempt.unwrap() {
+            granted += 1;
+            login.send_replace(Login::Pending {
+                attempts: remaining - 1,
+            });
         }
-        let budget = AuthBudget::new(1);
-        let (first, next) = tokio::join!(
-            budget.attempt(async {
-                tokio::task::yield_now().await;
-                AuthOutcome::Allow
-            }),
-            budget.attempt(async { AuthOutcome::Deny })
-        );
-        assert!(matches!(first, Some(AuthOutcome::Allow)));
-        assert!(matches!(next, Some(AuthOutcome::Deny)));
-    })
-    .await
-    .expect("attempts did not unblock after the last verdict");
+    }
+    assert_eq!(granted, 1);
+    let exhausted = *login.borrow();
+    assert_eq!(begin_login(&login, exhausted), None);
+}
+
+#[test]
+fn verified_expiry_only_shortens_the_admission_window() {
+    use super::{Instant, SystemTime, admission_deadline};
+    let lifetime = Duration::from_secs(3600);
+    assert!(admission_deadline(lifetime, Some(SystemTime::UNIX_EPOCH)).is_none());
+    let short = Duration::from_secs(60);
+    let before = Instant::now();
+    let deadline = admission_deadline(lifetime, Some(SystemTime::now() + short)).unwrap();
+    assert!(deadline > before && deadline <= Instant::now() + short);
+    let deadline = admission_deadline(short, Some(SystemTime::now() + lifetime)).unwrap();
+    assert!(deadline >= before + short && deadline <= Instant::now() + short);
 }
 
 #[tokio::test]

@@ -91,6 +91,10 @@ struct Args {
     #[arg(long)]
     max_auth_fails: Option<u32>,
 
+    /// Absolute time for opening new channels after login, in seconds [default: 3600].
+    #[arg(long)]
+    admission_lifetime_secs: Option<std::num::NonZeroU32>,
+
     /// Enable local (`-L`) TCP port forwarding (loopback-only). OFF by default;
     /// this flag or `allow_forward = true` in the config file turns it on.
     #[arg(long)]
@@ -176,6 +180,11 @@ fn main() -> anyhow::Result<()> {
         .max_auth_fails
         .or(file.max_auth_fails)
         .unwrap_or(transport::DEFAULT_MAX_AUTH_FAILS);
+    let admission_lifetime = Duration::from_secs(
+        args.admission_lifetime_secs
+            .or(file.admission_lifetime_secs)
+            .map_or(3600, |secs| u64::from(secs.get())),
+    );
     let allow_forward = args.allow_forward || file.allow_forward.unwrap_or(false);
     let allow_remote_forward =
         args.allow_remote_forward || file.allow_remote_forward.unwrap_or(false);
@@ -220,6 +229,7 @@ fn main() -> anyhow::Result<()> {
             args.dev_insecure_totp_secret,
             pubkey_totp,
             max_auth_fails,
+            admission_lifetime,
             allow_forward,
             allow_remote_forward,
             policy,
@@ -239,6 +249,7 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| "quish".to_string()),
         host_key: host_key.context("production requires --host-key or host_key in config; provision a new identity separately with --provision-host-key")?,
         max_auth_fails,
+        admission_lifetime,
         allow_forward,
         allow_remote_forward,
         no_seccomp,
@@ -258,6 +269,7 @@ fn run_dev(
     dev_totp_secret: Option<String>,
     pubkey_totp: bool,
     max_auth_fails: u32,
+    admission_lifetime: Duration,
     allow_forward: bool,
     allow_remote_forward: bool,
     policy: quish_auth::UserPolicy,
@@ -287,6 +299,7 @@ fn run_dev(
     let backend = Arc::new(transport::Backend::Dev {
         registry,
         challenges: transport::ChallengeStore::default(),
+        admission_lifetime,
     });
     let forwards = channel::ForwardManager::new(allow_forward, allow_remote_forward);
 

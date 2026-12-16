@@ -263,6 +263,8 @@ impl AuthBackend for PubkeyBackend {
         if valid {
             Verdict::Allow {
                 user: username.clone(),
+                // The proof timestamp limits login, not the resulting connection.
+                expires_at: None,
             }
         } else {
             Verdict::Deny
@@ -427,7 +429,8 @@ mod tests {
                 assert_eq!(
                     result,
                     Verdict::Allow {
-                        user: "alice".into()
+                        user: "alice".into(),
+                        expires_at: None,
                     }
                 );
             } else {
@@ -461,6 +464,7 @@ mod tests {
         let login = conn(binding);
         let allowed = Verdict::Allow {
             user: "alice".into(),
+            expires_at: None,
         };
         for token in [
             sign_token(&ed, "alice", &binding, now_secs()),
@@ -555,7 +559,8 @@ mod tests {
         assert_eq!(
             reg.authenticate(Some(&header), &conn(binding)).await,
             Verdict::Allow {
-                user: "alice".into()
+                user: "alice".into(),
+                expires_at: None,
             }
         );
         let denied = registry(UserPolicy {
@@ -616,7 +621,7 @@ mod tests {
         let creds = Credentials::SignedToken(parse_token(&b64).unwrap());
         assert!(matches!(
             backend.authenticate(&conn(binding), &creds).await,
-            Verdict::Allow { user } if user == "alice"
+            Verdict::Allow { user, expires_at: None } if user == "alice"
         ));
     }
 
@@ -675,7 +680,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
         let creds = Credentials::SignedToken(parse_token(&b64).unwrap());
         assert!(matches!(
             backend.authenticate(&conn(binding), &creds).await,
-            Verdict::Allow { user } if user == "dave"
+            Verdict::Allow { user, .. } if user == "dave"
         ));
     }
 
@@ -696,7 +701,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
         let creds = Credentials::SignedToken(parse_token(&b64).unwrap());
         assert!(matches!(
             backend.authenticate(&conn(binding), &creds).await,
-            Verdict::Allow { user } if user == "dave"
+            Verdict::Allow { user, .. } if user == "dave"
         ));
     }
 
@@ -763,7 +768,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
         let backend_real = PubkeyBackend::new(real);
         assert!(matches!(
             backend_real.authenticate(&conn(binding), &creds).await,
-            Verdict::Allow { user } if user == "frank"
+            Verdict::Allow { user, .. } if user == "frank"
         ));
     }
 
@@ -794,7 +799,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
         let backend_small = PubkeyBackend::new(keys_file_with(&key_line));
         assert!(matches!(
             backend_small.authenticate(&conn(binding), &creds).await,
-            Verdict::Allow { user } if user == "grace"
+            Verdict::Allow { user, .. } if user == "grace"
         ));
     }
 }

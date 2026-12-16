@@ -15,7 +15,7 @@ ssh3 implementation. Linux only, both sides.
 key exchange. Classical-only peers fail at transport setup, before login; there
 is no fallback, session resumption or 0-RTT. Keep the existing host key, DER
 certificate and SHA-256 pins. This is **hybrid key exchange with classical
-host authentication**; the application protocol is still v2. Only ECDSA
+host authentication**; application protocol v3 requires a matching peer. Only ECDSA
 P-256/SHA-256 and P-384/SHA-384 are offered for TLS `CertificateVerify`.
 Web PKI separately verifies the certificate path and hostname. A pinned
 certificate instead relies on its independently verified digest.
@@ -32,12 +32,21 @@ and any interactive trust decision, so pre-pin before measuring. On the daemon,
 and `mfa` for approved logins and local `failure_category` fields. A verified
 `totp_digest` alone does not establish that account policy allowed a login.
 
-A session is an HTTP/3 **Extended CONNECT** to a configurable secret path (default
-`/quish`; any other path returns a generic 404 before any quish logic runs).
-Credentials ride the `Authorization` header — Basic for a PAM password, Bearer for
-a signed, channel-bound public-key token. Each shell/exec channel is its own
-Extended CONNECT on the authenticated connection; channel frames tunnel over H3
-DATA (length-prefixed postcard, 64 KiB cap).
+Each connection logs in once over HTTP/3 **Extended CONNECT** on a configurable
+secret path (default `/quish`; other paths return 404). Protocol v3 requires
+`quish-purpose: login` with `Authorization` (password, channel-bound public-key
+proof or OIDC token). Challenge rounds use fresh login streams. Success ends
+the login stream without starting a session. Each shell, command, file or forward
+then opens a separate `quish-purpose: channel` CONNECT without credentials.
+Channel frames use H3 DATA (length-prefixed postcard, 64 KiB cap).
+
+The server accepts new channels for one hour from login by default. Set
+`admission_lifetime_secs` in server TOML or `--admission-lifetime-secs` to a
+positive number of seconds. Verified OIDC token expiry can shorten this window;
+keep-alives cannot extend it. Existing channels finish normally, then the
+connection closes. A recursive copy or forward that needs another channel
+after expiry can fail (HTTP 410 while draining). Nothing is replayed: start
+a fresh invocation to log in again.
 
 For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
 piped input ends when both peers support `exec-stdin-eof`. With an older peer,
@@ -132,13 +141,13 @@ work — the worker binds while still root, then drops privileges.
   failed enrollment; don't roll back to a server that ignores the minimum.
   This changes user authentication only; host authentication remains classical.
 
-### User proof format (protocol v2)
+### User proof format
 
 `Authorization: Bearer qpk~` followed immediately by padded RFC 4648 standard
 Base64 of `body || signature`. The `qpk~` prefix takes precedence over JWT
 routing, even on malformed input. Older servers reject it: no dots, and `~`
-is outside the legacy Ed25519 postcard token's Base64 alphabet. No fallback
-or protocol version change. Existing Ed25519 credentials are unchanged.
+is outside the legacy Ed25519 postcard token's Base64 alphabet. Existing
+Ed25519 credentials are unchanged.
 
 - `body` = `01 01` (hex: proof version 1, algorithm 1 = `ecdsa-sha2-nistp384`)
   || one unsigned byte username length || 1–255 UTF-8 bytes without NUL

@@ -32,6 +32,10 @@ host_key = "/var/lib/quishd/host_key.der"
 # constant-time anti-enumeration floor still applies.
 max_auth_fails = 6
 
+# Absolute limit from successful login for opening new channels (positive seconds).
+# OIDC token expiry may shorten this. Existing channels drain normally.
+admission_lifetime_secs = 3600
+
 # Enable local (`-L`) TCP port forwarding. Forwarding is OFF by default; when
 # enabled it is loopback-only — the server will only connect to `127.0.0.0/8` /
 # `::1`, so a forward channel cannot pivot to other hosts. Leave unset (or false)

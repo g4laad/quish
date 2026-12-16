@@ -7,7 +7,11 @@
 //! backend that `supports()` the credential, and forces every failure through an
 //! identical, constant-time-floored `Deny` so nothing can be enumerated.
 
-use std::{collections::HashSet, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    time::{Duration, SystemTime},
+};
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use tokio::time::Instant;
@@ -90,6 +94,9 @@ impl Credentials {
 pub enum Verdict {
     Allow {
         user: String,
+        /// Exclusive deadline for new channels from the verified credential.
+        /// `None` leaves only the server's admission lifetime in effect.
+        expires_at: Option<SystemTime>,
     },
     /// A further factor is required before a terminal verdict. `state` is parked
     /// server-side (keyed by connection) and `prompts` is sent to the client,
@@ -116,6 +123,8 @@ pub struct ChallengeState {
     /// otherwise. Never sent to the client — this is what keeps a challenge for a
     /// bogus user indistinguishable from one for a real user.
     pub pending_user: Option<String>,
+    /// Original verified expiry, never refreshed from a challenge response.
+    pub expires_at: Option<SystemTime>,
     pub factor: FirstFactor,
 }
 
@@ -271,21 +280,25 @@ impl Registry {
         let Some(backend) = self.backends.iter().find(|b| b.supports(&creds)) else {
             return denied("unsupported");
         };
-        let user = match backend.authenticate(conn, &creds).await {
-            Verdict::Allow { user } => user,
+        let (user, expires_at) = match backend.authenticate(conn, &creds).await {
+            Verdict::Allow { user, expires_at } => (user, expires_at),
             challenge @ Verdict::Challenge { .. } => return challenge,
             Verdict::Deny => return denied("verification"),
         };
         let Some(user) = self.authorize(user, factor == FirstFactor::Composite).await else {
             return denied("policy");
         };
+        // Account lookup may have blocked past the verified expiry.
+        if expires_at.is_some_and(|expiry| expiry <= SystemTime::now()) {
+            return denied("expired");
+        }
         tracing::debug!(
             auth_algorithm = factor.algorithm(),
             backend = backend.name(),
             mfa = conn.challenge.is_some(),
             "authentication accepted"
         );
-        Verdict::Allow { user }
+        Verdict::Allow { user, expires_at }
     }
 
     async fn authorize(&self, user: String, composite: bool) -> Option<String> {
@@ -347,8 +360,17 @@ fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
 
 /// Build an `Authorization: Basic ...` value (client side).
 pub fn basic_header(username: &str, password: &str) -> String {
-    let b64 = BASE64_STANDARD.encode(format!("{username}:{password}"));
-    format!("Basic {b64}")
+    const PREFIX: &str = "Basic ";
+    // Size both buffers up front so growth cannot leave discarded secret copies.
+    let mut plain = Zeroizing::new(String::with_capacity(username.len() + 1 + password.len()));
+    plain.push_str(username);
+    plain.push(':');
+    plain.push_str(password);
+
+    let mut header = String::with_capacity(PREFIX.len() + plain.len().div_ceil(3) * 4);
+    header.push_str(PREFIX);
+    BASE64_STANDARD.encode_string(plain.as_bytes(), &mut header);
+    header
 }
 
 /// Build an `Authorization: Bearer ...` value from a token blob (client side).
@@ -383,6 +405,7 @@ impl AuthBackend for DevInsecureBackend {
         match creds {
             Credentials::Password { username, .. } if *username == self.user => Verdict::Allow {
                 user: self.user.clone(),
+                expires_at: None,
             },
             _ => Verdict::Deny,
         }
@@ -446,7 +469,8 @@ mod tests {
         assert_eq!(
             reg.authenticate(Some(&h), &conn()).await,
             Verdict::Allow {
-                user: "alice".into()
+                user: "alice".into(),
+                expires_at: None,
             }
         );
         let wrong = basic_header("mallory", "whatever");
@@ -564,7 +588,13 @@ mod tests {
         for (name, expected) in [
             ("alias", Verdict::Deny),
             ("unknown", Verdict::Deny),
-            ("bob", Verdict::Allow { user: "bob".into() }),
+            (
+                "bob",
+                Verdict::Allow {
+                    user: "bob".into(),
+                    expires_at: None,
+                },
+            ),
         ] {
             let reg = Registry::new(
                 vec![Box::new(DevInsecureBackend::new(name.into()))],

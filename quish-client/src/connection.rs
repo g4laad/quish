@@ -1,22 +1,29 @@
-//! One QUIC connection, its HTTP/3 driver and the credentials bound to it.
+//! One QUIC connection and its HTTP/3 driver. Only login handles credentials.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use h3::ext::Protocol;
 use http::{HeaderValue, Request, StatusCode};
 use quish_proto::{Capabilities, ChannelOpen};
+use tokio::{sync::watch, time::Instant};
 use tracing::info;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{ChannelWriter, RecvHalf, Target, connect, known_hosts::Host};
 
-/// Borrowed by each operation. Only an in-flight CONNECT needs a request clone.
+type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+/// Only constructed after login. The template contains no credentials.
 pub(crate) struct Connection {
     transport: quinn::Connection,
-    host: Arc<Host>,
-    requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    requests: Requests,
     request: Request<()>,
+    // A 410 can arrive before our local timer. Wake all forward listeners
+    // without cancelling the bridges they have already opened.
+    deadline: watch::Sender<Instant>,
+    earliest_expiry: Instant,
 }
 
 /// Resolve and connect once, then run all channels within the driver's lifetime.
@@ -56,39 +63,40 @@ pub(crate) async fn run(
     }
     info!(%addr, "connected");
 
-    let mut binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
-    transport
-        .export_keying_material(&mut binding, quish_proto::CHANNEL_BINDING_LABEL, &[])
-        .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
-    let authorization = build_authorization(&target.user, identity, &binding)?;
-    let request = build_connect_request(uri, authorization)?;
-    run_h3(transport, host, request, operation).await
+    let request = build_connect_request(uri)?;
+    let authorization = build_authorization(&target.user, identity, &transport)?;
+    run_h3(transport, host, request, authorization, operation).await
 }
 
 async fn run_h3(
     transport: quinn::Connection,
     host: Arc<Host>,
     request: Request<()>,
+    authorization: HeaderValue,
     operation: impl AsyncFnOnce(&Connection) -> Result<i32>,
 ) -> Result<i32> {
-    let (mut driver, requests) = h3::client::builder()
+    let (mut driver, mut requests) = h3::client::builder()
         .enable_extended_connect(true)
         .build::<_, _, Bytes>(h3_quinn::Connection::new(transport.clone()))
         .await
         .context("h3 handshake")?;
-    let connection = Connection {
-        transport,
-        host,
-        requests,
-        request,
-    };
     // Dropping the last SendRequest wakes wait_idle with H3_NO_ERROR. Move the
     // owner into the operation branch so even an early `?` releases it before
     // the join. Cancelling the scope drops both futures; no task can detach.
     let (closed, result) = tokio::join!(
         biased;
         driver.wait_idle(),
-        async move { operation(&connection).await },
+        async move {
+            let (earliest_expiry, deadline) = login(&mut requests, &host, &request, authorization).await?;
+            let connection = Connection {
+                transport,
+                requests,
+                request,
+                deadline: watch::Sender::new(deadline),
+                earliest_expiry,
+            };
+            operation(&connection).await
+        },
     );
     let status = result?;
     if status == 0 && !closed.is_h3_no_error() {
@@ -97,14 +105,118 @@ async fn run_h3(
     Ok(status)
 }
 
+/// The server measured the remaining lifetime sometime between sending the
+/// final login request and receiving its reply. Stop opening at the upper
+/// bound; use the lower bound only to explain a racing transport shutdown.
+async fn login(
+    requests: &mut Requests,
+    host: &Host,
+    base: &Request<()>,
+    authorization: HeaderValue,
+) -> Result<(Instant, Instant)> {
+    let mut answer = None;
+    for round in 0..=MAX_CHALLENGE_ROUNDS {
+        let req = login_request(base, &authorization, answer.take());
+        // A password or challenge prompt may outlast the rotation window.
+        let pending = host.before_login()?;
+        let sent = Instant::now();
+        let mut stream = requests
+            .send_request(req)
+            .await
+            .context("transport interrupted while sending login CONNECT")?;
+        stream.finish().await.context("finishing login request")?;
+        let resp = stream
+            .recv_response()
+            .await
+            .context("transport interrupted awaiting login response")?;
+        let received = Instant::now();
+        if matches!(resp.status(), StatusCode::OK | StatusCode::UNAUTHORIZED) {
+            ensure!(
+                stream.recv_data().await?.is_none(),
+                "unexpected login response body"
+            );
+            ensure!(
+                stream.recv_trailers().await?.is_none(),
+                "unexpected login trailers"
+            );
+        }
+        match resp.status() {
+            StatusCode::OK => {
+                let lifetime = login_lifetime(resp.headers())?;
+                let deadline = received
+                    .checked_add(lifetime)
+                    .context("login lifetime overflow")?;
+                if let Some(login) = pending {
+                    login.confirm()?;
+                }
+                info!(challenge_rounds = round, "session authenticated");
+                return Ok((sent + lifetime, deadline));
+            }
+            StatusCode::UNAUTHORIZED if round < MAX_CHALLENGE_ROUNDS => {
+                let challenge = single_header(resp.headers(), quish_proto::HEADER_CHALLENGE)
+                    .and_then(quish_proto::decode_challenge)
+                    .ok_or_else(authentication_failed)?;
+                answer = Some(build_challenge_answer(challenge, read_prompt)?);
+            }
+            StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
+            StatusCode::UPGRADE_REQUIRED => bail!(
+                "server rejected our protocol version (quish-version {}); client/server mismatch",
+                quish_proto::PROTOCOL_VERSION
+            ),
+            StatusCode::GONE => bail!("login expired"),
+            s => bail!("server rejected login: HTTP {s}"),
+        }
+    }
+    Err(authentication_failed())
+}
+
+fn single_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn login_lifetime(headers: &http::HeaderMap) -> Result<Duration> {
+    single_header(headers, quish_proto::HEADER_LIFETIME_MS)
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_millis)
+        .context("missing or invalid login lifetime")
+}
+
 impl Connection {
     /// Idle local listeners have no stream on which to observe disconnection.
     pub(crate) async fn closed(&self) {
         self.transport.closed().await;
     }
 
-    /// Authenticate and negotiate before sending the opening frame. In
-    /// particular, older peers may truncate a file as soon as they see WriteFile.
+    pub(crate) fn is_expired(&self) -> bool {
+        Instant::now() >= *self.deadline.borrow()
+    }
+
+    /// Stop accepting new forwards on expiry, not the existing data pumps.
+    pub(crate) async fn expired(&self) {
+        let mut changes = self.deadline.subscribe();
+        let deadline = *changes.borrow_and_update();
+        if Instant::now() < deadline {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {},
+                _ = changes.changed() => {},
+            }
+        }
+    }
+
+    pub(crate) fn admission_error(&self, interrupted: &'static str) -> &'static str {
+        let now = Instant::now();
+        if now >= self.earliest_expiry || now >= *self.deadline.borrow() {
+            "login expired"
+        } else {
+            interrupted
+        }
+    }
+
+    /// Negotiate before sending the opening frame. In particular, a peer
+    /// without transactional uploads could truncate on seeing WriteFile.
     pub(crate) async fn open_channel(
         &self,
         open: &ChannelOpen,
@@ -113,51 +225,32 @@ impl Connection {
             upload_end: matches!(open, ChannelOpen::WriteFile { .. }),
             exec_stdin_eof: matches!(open, ChannelOpen::Exec { .. }),
         };
-        let mut requests = self.requests.clone();
-        let mut answer = None;
-        for round in 0..=MAX_CHALLENGE_ROUNDS {
-            let req = channel_request(&self.request, answer.take(), requested);
-            // A password or challenge prompt may outlast the rotation window.
-            let pending = self.host.before_login()?;
-            let mut stream = requests
-                .send_request(req)
-                .await
-                .context("transport interrupted while sending CONNECT")?;
-            let resp = stream
-                .recv_response()
-                .await
-                .context("transport interrupted awaiting CONNECT response")?;
-            match resp.status() {
-                StatusCode::OK => {
-                    let caps = negotiate(requested, resp.headers())?;
-                    if let Some(login) = pending {
-                        login.confirm()?;
-                    }
-                    info!(challenge_rounds = round, "session authenticated");
-                    let (send, recv) = stream.split();
-                    let mut writer = ChannelWriter::new(send);
-                    writer.send(open).await.context("sending ChannelOpen")?;
-                    return Ok((writer, recv, caps));
-                }
-                StatusCode::UNAUTHORIZED if round < MAX_CHALLENGE_ROUNDS => {
-                    let challenge = resp
-                        .headers()
-                        .get(quish_proto::HEADER_CHALLENGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(quish_proto::decode_challenge)
-                        .ok_or_else(authentication_failed)?;
-                    let response = build_challenge_answer(challenge, read_prompt)?;
-                    answer = Some(sensitive(quish_proto::encode_challenge_answer(&response))?);
-                }
-                StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
-                StatusCode::UPGRADE_REQUIRED => bail!(
-                    "server rejected our protocol version (quish-version {}); client/server mismatch",
-                    quish_proto::PROTOCOL_VERSION
-                ),
-                s => bail!("server rejected session: HTTP {s}"),
+        ensure!(!self.is_expired(), "login expired");
+        let req = channel_request(&self.request, requested);
+        let mut stream = self
+            .requests
+            .clone()
+            .send_request(req)
+            .await
+            .with_context(|| {
+                self.admission_error("transport interrupted while sending channel CONNECT")
+            })?;
+        let resp = stream.recv_response().await.with_context(|| {
+            self.admission_error("transport interrupted awaiting channel response")
+        })?;
+        match resp.status() {
+            StatusCode::OK => {}
+            StatusCode::GONE => {
+                self.deadline.send_replace(Instant::now());
+                bail!("login expired");
             }
+            s => bail!("server rejected channel: HTTP {s}"),
         }
-        Err(authentication_failed())
+        let caps = negotiate(requested, resp.headers())?;
+        let (send, recv) = stream.split();
+        let mut writer = ChannelWriter::new(send);
+        writer.send(open).await.context("sending ChannelOpen")?;
+        Ok((writer, recv, caps))
     }
 }
 
@@ -175,19 +268,29 @@ fn socket_target(host: &str, port: u16) -> String {
     }
 }
 
-fn build_authorization(user: &str, identity: Option<&Path>, binding: &[u8; 32]) -> Result<String> {
+fn build_authorization(
+    user: &str,
+    identity: Option<&Path>,
+    transport: &quinn::Connection,
+) -> Result<HeaderValue> {
     // An OIDC bearer token takes precedence over pubkey and password auth.
     if let Ok(token) = std::env::var("QUISH_OIDC_TOKEN")
         && !token.is_empty()
     {
-        return Ok(quish_auth::bearer_header(&token));
+        return sensitive(quish_auth::bearer_header(&Zeroizing::new(token)));
     }
     match identity {
         Some(path) => {
-            let key = std::fs::read(path)
-                .with_context(|| format!("reading identity {}", path.display()))?;
-            let token = quish_auth::pubkey::build_token(&key, user, binding)?;
-            Ok(quish_auth::bearer_header(&token))
+            let mut binding = Zeroizing::new([0u8; quish_proto::CHANNEL_BINDING_LEN]);
+            transport
+                .export_keying_material(&mut binding[..], quish_proto::CHANNEL_BINDING_LABEL, &[])
+                .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
+            let key = Zeroizing::new(
+                std::fs::read(path)
+                    .with_context(|| format!("reading identity {}", path.display()))?,
+            );
+            let token = Zeroizing::new(quish_auth::pubkey::build_token(&key, user, &binding)?);
+            sensitive(quish_auth::bearer_header(&token))
         }
         None => {
             let password = match std::env::var("QUISH_PASSWORD") {
@@ -195,44 +298,56 @@ fn build_authorization(user: &str, identity: Option<&Path>, binding: &[u8; 32]) 
                 Err(_) => rpassword::prompt_password(format!("{user}'s password: "))
                     .context("reading password")?,
             };
-            Ok(quish_auth::basic_header(user, &password))
+            sensitive(quish_auth::basic_header(user, &Zeroizing::new(password)))
         }
     }
 }
 
 fn sensitive(value: String) -> Result<HeaderValue> {
-    let mut header = HeaderValue::try_from(value).context("invalid credential header")?;
+    // Challenge rounds share this allocation; wipe it with the last header.
+    let bytes = Bytes::from_owner(Zeroizing::new(value.into_bytes()));
+    let mut header = HeaderValue::from_maybe_shared(bytes).context("invalid credential header")?;
     header.set_sensitive(true);
     Ok(header)
 }
 
 /// h3's Protocol enum is closed. The secret path and version header identify
 /// quish within Extended CONNECT using WEB_TRANSPORT.
-fn build_connect_request(uri: String, authorization: String) -> Result<Request<()>> {
+fn build_connect_request(uri: String) -> Result<Request<()>> {
     Request::builder()
         .method(http::Method::CONNECT)
         .uri(uri)
-        .header(
-            quish_proto::HEADER_VERSION,
-            quish_proto::PROTOCOL_VERSION.to_string(),
-        )
-        .header(quish_proto::HEADER_AUTHORIZATION, sensitive(authorization)?)
+        .header(quish_proto::HEADER_VERSION, quish_proto::PROTOCOL_VERSION)
         .extension(Protocol::WEB_TRANSPORT)
         .body(())
         .context("building CONNECT request")
 }
 
-/// Repeat requested capabilities on every CONNECT, including challenge answers.
-fn channel_request(
+fn login_request(
     base: &Request<()>,
+    authorization: &HeaderValue,
     answer: Option<HeaderValue>,
-    requested: Capabilities,
 ) -> Request<()> {
     let mut req = base.clone();
+    req.headers_mut().insert(
+        quish_proto::HEADER_PURPOSE,
+        HeaderValue::from_static(quish_proto::PURPOSE_LOGIN),
+    );
+    req.headers_mut()
+        .insert(quish_proto::HEADER_AUTHORIZATION, authorization.clone());
     if let Some(answer) = answer {
         req.headers_mut()
             .insert(quish_proto::HEADER_CHALLENGE_RESPONSE, answer);
     }
+    req
+}
+
+fn channel_request(base: &Request<()>, requested: Capabilities) -> Request<()> {
+    let mut req = base.clone();
+    req.headers_mut().insert(
+        quish_proto::HEADER_PURPOSE,
+        HeaderValue::from_static(quish_proto::PURPOSE_CHANNEL),
+    );
     if let Some(value) = requested.header() {
         req.headers_mut().insert(
             quish_proto::HEADER_CAPABILITIES,
@@ -265,17 +380,20 @@ const MAX_CHALLENGE_ROUNDS: usize = 3;
 
 fn build_challenge_answer(
     challenge: quish_proto::Challenge,
-    read: impl FnMut(&quish_proto::Prompt) -> Result<String>,
-) -> Result<quish_proto::ChallengeAnswer> {
-    let responses = challenge
+    mut read: impl FnMut(&quish_proto::Prompt) -> Result<String>,
+) -> Result<HeaderValue> {
+    let mut answer = quish_proto::ChallengeAnswer {
+        token: challenge.token,
+        responses: Vec::with_capacity(challenge.prompts.len()),
+    };
+    let encoded = challenge
         .prompts
         .iter()
-        .map(read)
-        .collect::<Result<Vec<_>>>()?;
-    Ok(quish_proto::ChallengeAnswer {
-        token: challenge.token,
-        responses,
-    })
+        .try_for_each(|prompt| read(prompt).map(|response| answer.responses.push(response)))
+        .map(|()| quish_proto::encode_challenge_answer(&answer));
+    answer.token.zeroize();
+    answer.responses.zeroize();
+    sensitive(encoded?)
 }
 
 fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
@@ -292,7 +410,8 @@ fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
         std::io::stdin()
             .read_line(&mut line)
             .context("reading challenge response")?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        line.truncate(line.trim_end_matches(['\r', '\n']).len());
+        Ok(line)
     } else {
         rpassword::prompt_password(&prompt.message).context("reading challenge response")
     }

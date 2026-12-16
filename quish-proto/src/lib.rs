@@ -11,20 +11,22 @@ use serde::{Serialize, de::DeserializeOwned};
 
 /// Bumped on any incompatible wire change. Sent in the `quish-version` header.
 ///
-/// Stays **2** across the plan 023 challenge / multi-round (2FA) addition: it is
-/// purely additive. The `quish-challenge` (response) and `quish-challenge-response`
-/// (request) headers are optional — a server that issues no challenge behaves
-/// exactly as before, an old client that never sends the answer header simply sees
-/// a challenge `401` as a generic auth failure, and a new client against an old
-/// server never observes a challenge header, so its round loop degrades to the
-/// original single CONNECT. No existing frame or pseudo-header changed shape.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Version 3 separates connection login from credential-free channel opens.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// ALPN for the QUIC/TLS handshake. quish speaks HTTP/3, so this is `h3`.
 pub const ALPN: &[u8] = b"h3";
 
 /// Header carrying [`PROTOCOL_VERSION`] as a decimal string.
 pub const HEADER_VERSION: &str = "quish-version";
+
+/// Exactly one purpose is required on every CONNECT.
+pub const HEADER_PURPOSE: &str = "quish-purpose";
+pub const PURPOSE_LOGIN: &str = "login";
+pub const PURPOSE_CHANNEL: &str = "channel";
+
+/// Successful login response: remaining channel admission time in milliseconds.
+pub const HEADER_LIFETIME_MS: &str = "quish-lifetime-ms";
 
 /// Comma-separated tokens requested on CONNECT and echoed only on success.
 pub const HEADER_CAPABILITIES: &str = "quish-capabilities";
@@ -65,7 +67,7 @@ impl Capabilities {
 /// speaks. `None` (header absent) and any unparseable/mismatched value are
 /// unsupported. Kept here so server and client agree on the rule.
 pub fn version_supported(header: Option<&str>) -> bool {
-    matches!(header.and_then(|s| s.trim().parse::<u32>().ok()), Some(v) if v == PROTOCOL_VERSION)
+    header == Some("3")
 }
 
 /// Default secret path; anything else gets a generic 404 before quish logic runs.
@@ -198,7 +200,7 @@ pub enum ChannelMessage {
 /// data plane, and control signaling rides its own type on its own (control)
 /// channel — no data-plane consumer has to handle a control-only variant. The
 /// client replies by opening a [`ChannelOpen::RemoteForwardData`] channel naming
-/// this `conn_ref`. Additive; `PROTOCOL_VERSION` stays 2.
+/// this `conn_ref`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct AcceptedSignal {
     pub conn_ref: u64,
@@ -581,13 +583,10 @@ mod tests {
     #[test]
     fn version_supported_accepts_current_rejects_others() {
         assert!(version_supported(Some(&PROTOCOL_VERSION.to_string())));
-        // Literal "2" tracks PROTOCOL_VERSION == 2; update if the version is bumped.
-        assert!(version_supported(Some("2")));
         assert!(!version_supported(None));
-        assert!(!version_supported(Some("1")));
-        assert!(!version_supported(Some("3")));
-        assert!(!version_supported(Some("abc")));
-        assert!(!version_supported(Some("")));
+        for invalid in ["1", "2", "4", "03", "+3", "3, 3", "abc", ""] {
+            assert!(!version_supported(Some(invalid)));
+        }
     }
 
     #[test]

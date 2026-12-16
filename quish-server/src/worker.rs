@@ -1,13 +1,12 @@
 //! The worker: unprivileged, chrooted child. Terminates QUIC/H3/TLS and does all
 //! untrusted parsing. It never holds the host key (signs via the monitor proxy)
 //! and never spawns sessions itself — it RPCs the monitor and pumps the returned
-//! fds. Auth verdicts are the monitor's; the worker only sees allow/deny.
+//! fds. The monitor owns login identities and authorizes each channel.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -219,10 +218,21 @@ impl MonitorClient {
             challenge_answer: answer.cloned(),
         };
         match self.exchange(req, permit).await?.0 {
-            Response::Verdict(true) => Ok(AuthOutcome::Allow),
-            Response::Verdict(false) => Ok(AuthOutcome::Deny),
+            Response::Authenticated(remaining) => {
+                Ok(AuthOutcome::Allow(tokio::time::Instant::now() + remaining))
+            }
             Response::Challenge { challenge } => Ok(AuthOutcome::Challenge(challenge)),
             _ => Ok(AuthOutcome::Deny),
+        }
+    }
+
+    pub(crate) async fn admit(&self, conn_id: u64) -> Result<crate::transport::Admission> {
+        use crate::transport::Admission;
+        match self.call(Request::Admit { conn_id }).await?.0 {
+            Response::Admitted => Ok(Admission::Allowed),
+            Response::Denied => Ok(Admission::Denied),
+            Response::Expired => Ok(Admission::Expired),
+            _ => bail!("invalid channel admission response"),
         }
     }
 
@@ -236,8 +246,10 @@ impl MonitorClient {
         // vanishes during spawn, dropping the undelivered result cancels it.
         tokio::spawn(async move {
             let (response, fds) = client.exchange(request, permit).await?;
-            let Response::Spawned { session_id } = response else {
-                bail!("monitor refused session");
+            let session_id = match response {
+                Response::Spawned { session_id } => session_id,
+                Response::Expired => bail!("login expired"),
+                _ => bail!("monitor refused session"),
             };
             let (signals, rx) = mpsc::channel(8);
             let (collect, ready) = oneshot::channel();
@@ -332,12 +344,12 @@ mod tests {
                 let (id, req) = receive(&monitor).await;
                 let bytes = postcard::to_stdvec(&(id, req)).unwrap();
                 assert_eq!(bytes.len(), ipc::IPC_CAP);
-                ipc::ctrl_send(&monitor, &(id, Response::Verdict(false)), &[])
+                ipc::ctrl_send(&monitor, &(id, Response::Denied), &[])
                     .await
                     .unwrap();
             };
             let (reply, ()) = tokio::join!(client.call(request(size)), serve);
-            assert!(matches!(reply.unwrap().0, Response::Verdict(false)));
+            assert!(matches!(reply.unwrap().0, Response::Denied));
         })
         .await
         .expect("oversized auth wedged the control channel");
@@ -378,17 +390,17 @@ mod tests {
                 ipc::ctrl_send(&monitor, &(id, Response::Closed), &[])
                     .await
                     .unwrap();
-                ipc::ctrl_send(&monitor, &(first.unwrap(), Response::Verdict(false)), &[])
+                ipc::ctrl_send(&monitor, &(first.unwrap(), Response::Denied), &[])
                     .await
                     .unwrap();
                 let (id, req) = receive(&monitor).await;
                 assert!(matches!(req, Request::Authenticate { conn_id: 42, .. }));
-                ipc::ctrl_send(&monitor, &(id, Response::Verdict(false)), &[])
+                ipc::ctrl_send(&monitor, &(id, Response::Denied), &[])
                     .await
                     .unwrap();
             };
             let (reply, (), ()) = tokio::join!(biased; next, client.close(1), serve);
-            assert!(matches!(reply.unwrap().0, Response::Verdict(false)));
+            assert!(matches!(reply.unwrap().0, Response::Denied));
         })
         .await
         .expect("cancelled auth blocked unrelated control work");

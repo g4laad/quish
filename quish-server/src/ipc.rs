@@ -161,7 +161,7 @@ pub(crate) const WAIT_LIMIT: usize = 128;
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub enum Request {
     /// Verify a connection's `Authorization`. The monitor binds the resulting
-    /// identity to `conn_id`; the worker only learns allow/deny.
+    /// identity to `conn_id`; the worker learns the remaining lifetime, not the user.
     Authenticate {
         conn_id: u64,
         authorization: Option<String>,
@@ -173,6 +173,8 @@ pub enum Request {
         /// worker to hold it.
         challenge_answer: Option<quish_proto::ChallengeAnswer>,
     },
+    /// Check membership for every channel, including forwards without a helper.
+    Admit { conn_id: u64 },
     /// Open a PTY shell for `conn_id`'s authed user (response passes the master fd).
     SpawnShell { conn_id: u64, term: String },
     /// Run a command for `conn_id`'s authed user (response passes stdin/out/err fds).
@@ -212,8 +214,14 @@ pub enum Request {
 /// Control-channel response (monitor → worker).
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub enum Response {
-    /// Auth verdict; `true` = allowed (identity kept monitor-side).
-    Verdict(bool),
+    /// Login committed; remaining time for admitting new channels.
+    Authenticated(std::time::Duration),
+    /// The connection may open a channel.
+    Admitted,
+    /// Authentication failed or no login has been committed.
+    Denied,
+    /// The connection's committed login no longer admits channels.
+    Expired,
     /// A further factor is required: the worker relays this to the client as a
     /// `401` + challenge header. The monitor keeps the matching state parked.
     Challenge { challenge: quish_proto::Challenge },

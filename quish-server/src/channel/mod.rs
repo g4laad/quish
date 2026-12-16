@@ -57,6 +57,7 @@ pub(crate) async fn serve(
     conn_id: u64,
     forwards: &ForwardManager,
     caps: quish_proto::Capabilities,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
     use crate::transport::Backend;
     let resources = match backend {
@@ -66,11 +67,16 @@ pub(crate) async fn serve(
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
 
-    let Some(body) = reader.next_frame().await? else {
+    // A CONNECT is not a reservation to start work after admission expires.
+    let Some(body) = tokio::time::timeout_at(deadline, reader.next_frame()).await?? else {
         // Client opened the channel then said nothing; nothing to do.
         return Ok(());
     };
     let open = quish_proto::decode::<ChannelOpen>(&body).context("decoding ChannelOpen")?;
+    anyhow::ensure!(
+        tokio::time::Instant::now() < deadline,
+        "channel admission expired"
+    );
     let arg = match &open {
         ChannelOpen::Shell { term, .. } => term,
         ChannelOpen::Exec { command } => command,
@@ -84,6 +90,16 @@ pub(crate) async fn serve(
     if !spawn_arg_ok(arg.len()) {
         warn!(%conn_id, len = arg.len(), "rejecting over-length channel argument");
         return Ok(());
+    }
+    if matches!(
+        open,
+        ChannelOpen::Forward { .. }
+            | ChannelOpen::RemoteForwardListen { .. }
+            | ChannelOpen::RemoteForwardData { .. }
+    ) && let Resources::Monitor { client, conn_id } = &resources
+        && client.admit(*conn_id).await? != crate::transport::Admission::Allowed
+    {
+        anyhow::bail!("forward admission expired");
     }
     let mut send = send;
     let code = match open {

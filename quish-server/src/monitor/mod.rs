@@ -34,6 +34,7 @@ pub struct Config {
     pub worker_user: String,
     pub host_key: PathBuf,
     pub max_auth_fails: u32,
+    pub admission_lifetime: std::time::Duration,
     pub allow_forward: bool,
     pub allow_remote_forward: bool,
     pub no_seccomp: bool,
@@ -105,6 +106,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 ctrl_listener,
                 registry,
                 process::Pid::from_child(&worker),
+                cfg.admission_lifetime,
             ))
             .await;
         let _ = worker.kill();

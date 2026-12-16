@@ -1,9 +1,10 @@
 //! Worker control requests and connection-owned authentication and session state.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::Child;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nix::unistd::Pid;
@@ -11,6 +12,7 @@ use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
 use rustix::process;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
+use tokio::time::Instant;
 use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
 use tracing::{info, warn};
 
@@ -19,6 +21,7 @@ use super::sessions::{
     supervise_child,
 };
 use crate::ipc::{self, Request, Response};
+use crate::transport::admission_deadline;
 
 /// The control loop owns the session until collection or disconnect; its
 /// supervisor owns all process operations and closes PAM before publishing exit.
@@ -28,10 +31,17 @@ struct Session {
     exit: Option<oneshot::Receiver<i32>>,
 }
 
+struct Login {
+    user: String,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct State {
-    /// conn_id → authenticated username (identity is monitor-owned).
-    users: HashMap<u64, String>,
+    logins: HashMap<u64, Login>,
+    /// Inclusive ranges of closed IDs. IDs are allocated consecutively, so
+    /// only still-live connections can leave gaps in this history.
+    closed: BTreeMap<u64, u64>,
     sessions: HashMap<u64, Session>,
     challenges: crate::transport::ChallengeStore,
     next_session: u64,
@@ -41,6 +51,7 @@ pub(super) async fn serve_control(
     mut listener: UnixSeqpacketListener,
     registry: Arc<Registry>,
     worker: process::Pid,
+    lifetime: Duration,
 ) -> Result<()> {
     // A worker that dies before connecting will never produce a socket EOF.
     let sock = tokio::select! {
@@ -50,78 +61,56 @@ pub(super) async fn serve_control(
             anyhow::bail!("worker exited before opening control channel");
         }
     };
-    control_loop(sock, registry, State::default()).await
-}
-
-struct Authenticating {
-    task: Id,
-    queued: VecDeque<ipc::Packet<Request>>,
+    control_loop(sock, registry, State::default(), lifetime).await
 }
 
 async fn reply(sock: &UnixSeqpacket, id: u64, response: Response) -> Result<()> {
     ipc::ctrl_send(sock, &(id, response), &[]).await
 }
 
-async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: State) -> Result<()> {
+async fn control_loop(
+    sock: UnixSeqpacket,
+    registry: Arc<Registry>,
+    mut st: State,
+    lifetime: Duration,
+) -> Result<()> {
     let mut auth = JoinSet::<(u64, u64, Verdict)>::new();
-    let mut active = HashMap::<u64, Authenticating>::new();
+    let mut active = HashMap::<u64, Id>::new();
     let mut waits = JoinSet::new();
-    let mut ready = VecDeque::new();
     // Keep one receive alive across completions. Never cancel a partial read.
     let mut read = std::pin::pin!(ipc::ctrl_recv::<ipc::Packet<Request>>(&sock));
     loop {
-        let (id, req) = if let Some(packet) = ready.pop_front() {
-            packet
-        } else {
-            tokio::select! {
-                Some(result) = auth.join_next_with_id() => {
-                    let (task, (id, conn_id, verdict)) = result?;
-                    // Close invalidates the task, even if the ID has since been reused.
-                    let response = if active.get(&conn_id).is_some_and(|job| job.task == task) {
-                        ready = active.remove(&conn_id).unwrap().queued;
-                        st.finish_auth(conn_id, verdict)
-                    } else {
-                        Response::Verdict(false)
-                    };
-                    reply(&sock, id, response).await?;
-                    continue;
-                }
-                Some(result) = waits.join_next() => {
-                    let (id, session_id, code) = result?;
-                    let response = match (st.sessions.remove(&session_id), code) {
-                        (Some(_), Ok(code)) => Response::Exited(code),
-                        _ => Response::Failed,
-                    };
-                    reply(&sock, id, response).await?;
-                    continue;
-                }
-                packet = &mut read => {
-                    read.set(ipc::ctrl_recv(&sock));
-                    match packet? {
-                        ipc::Recv::Closed => break,
-                        ipc::Recv::Bad => continue,
-                        ipc::Recv::Msg(packet, _) => packet,
-                    }
+        let (id, req) = tokio::select! {
+            Some(result) = auth.join_next_with_id() => {
+                let (task, (id, conn_id, verdict)) = result?;
+                // Close withdraws the right to commit, including for a verdict
+                // already ready but not yet collected from the JoinSet.
+                let response = if active.remove(&conn_id) == Some(task) {
+                    st.finish_auth(conn_id, verdict, lifetime)
+                } else {
+                    Response::Denied
+                };
+                reply(&sock, id, response).await?;
+                continue;
+            }
+            Some(result) = waits.join_next() => {
+                let (id, session_id, code) = result?;
+                let response = match (st.sessions.remove(&session_id), code) {
+                    (Some(_), Ok(code)) => Response::Exited(code),
+                    _ => Response::Failed,
+                };
+                reply(&sock, id, response).await?;
+                continue;
+            }
+            packet = &mut read => {
+                read.set(ipc::ctrl_recv(&sock));
+                match packet? {
+                    ipc::Recv::Closed => break,
+                    ipc::Recv::Bad => continue,
+                    ipc::Recv::Msg(packet, _) => packet,
                 }
             }
         };
-        // Only identity-dependent work waits behind an earlier auth round.
-        // Control operations always bypass this queue.
-        if let Request::Authenticate { conn_id, .. }
-        | Request::SpawnShell { conn_id, .. }
-        | Request::SpawnExec { conn_id, .. }
-        | Request::SpawnTransfer { conn_id, .. }
-        | Request::SpawnTransferWrite { conn_id, .. }
-        | Request::SpawnMkdir { conn_id, .. } = &req
-            && let Some(job) = active.get_mut(conn_id)
-        {
-            if job.queued.len() < ipc::AUTH_LIMIT + ipc::SPAWN_LIMIT {
-                job.queued.push_back((id, req));
-            } else {
-                reply(&sock, id, Response::Failed).await?;
-            }
-            continue;
-        }
         match req {
             Request::Authenticate {
                 conn_id,
@@ -130,6 +119,15 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                 channel_binding,
                 challenge_answer,
             } => {
+                // Never queue a login or a spawn behind authentication. The
+                // latter must see the membership that exists at dispatch.
+                if active.contains_key(&conn_id)
+                    || st.logins.contains_key(&conn_id)
+                    || st.is_closed(conn_id)
+                {
+                    reply(&sock, id, Response::Denied).await?;
+                    continue;
+                }
                 let mut conn = ConnInfo {
                     peer_addr: peer
                         .parse()
@@ -144,16 +142,17 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                 if let Some(ans) = challenge_answer {
                     let Some(state) = st.challenges.take(conn_id, &ans.token) else {
                         tracing::debug!(failure_category = "challenge", "authentication denied");
-                        reply(&sock, id, Response::Verdict(false)).await?;
+                        reply(&sock, id, Response::Denied).await?;
                         continue;
                     };
                     conn.challenge = Some(ChallengeResponse::new(state, ans.responses));
-                } else {
-                    st.challenges.clear(conn_id);
+                } else if st.challenges.clear(conn_id) {
+                    reply(&sock, id, Response::Denied).await?;
+                    continue;
                 }
                 if auth.len() >= ipc::AUTH_LIMIT {
                     tracing::debug!(failure_category = "capacity", "authentication denied");
-                    reply(&sock, id, Response::Verdict(false)).await?;
+                    reply(&sock, id, Response::Denied).await?;
                     continue;
                 }
                 let registry = registry.clone();
@@ -161,15 +160,15 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                     let verdict = registry.verdict(authorization.as_deref(), &conn).await;
                     (id, conn_id, verdict)
                 });
-                active.insert(
-                    conn_id,
-                    Authenticating {
-                        task: task.id(),
-                        queued: VecDeque::new(),
-                    },
-                );
+                active.insert(conn_id, task.id());
             }
-
+            Request::Admit { conn_id } => {
+                let response = match st.login(conn_id) {
+                    Ok(_) => Response::Admitted,
+                    Err(denial) => denial,
+                };
+                reply(&sock, id, response).await?;
+            }
             Request::SpawnShell { conn_id, term } => {
                 st.spawn(&sock, id, conn_id, true, |user, env| {
                     spawn_shell(user, &term, env)
@@ -222,14 +221,8 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                 reply(&sock, id, Response::Closed).await?;
             }
             Request::Close { conn_id } => {
-                if let Some(job) = active.remove(&conn_id) {
-                    for (queued, _) in job.queued {
-                        reply(&sock, queued, Response::Failed).await?;
-                    }
-                }
-                st.users.remove(&conn_id);
-                st.challenges.clear(conn_id);
-                st.sessions.retain(|_, session| session.conn_id != conn_id);
+                active.remove(&conn_id);
+                st.close(conn_id);
                 reply(&sock, id, Response::Closed).await?;
             }
             Request::Signal { session_id, signal } => {
@@ -246,6 +239,38 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
 }
 
 impl State {
+    fn is_closed(&self, conn_id: u64) -> bool {
+        self.closed
+            .range(..=conn_id)
+            .next_back()
+            .is_some_and(|(_, &end)| conn_id <= end)
+    }
+
+    fn close(&mut self, conn_id: u64) {
+        let start = match self.closed.range(..=conn_id).next_back() {
+            Some((_, &end)) if conn_id <= end => return,
+            Some((&start, &end)) if end + 1 == conn_id => start,
+            _ => conn_id,
+        };
+        let end = conn_id
+            .checked_add(1)
+            .and_then(|next| self.closed.remove(&next))
+            .unwrap_or(conn_id);
+        self.closed.insert(start, end);
+        self.logins.remove(&conn_id);
+        self.challenges.clear(conn_id);
+        self.sessions
+            .retain(|_, session| session.conn_id != conn_id);
+    }
+
+    fn login(&self, conn_id: u64) -> Result<&Login, Response> {
+        let login = self.logins.get(&conn_id).ok_or(Response::Denied)?;
+        if Instant::now() >= login.deadline {
+            return Err(Response::Expired);
+        }
+        Ok(login)
+    }
+
     async fn spawn<const N: usize>(
         &mut self,
         sock: &UnixSeqpacket,
@@ -254,9 +279,11 @@ impl State {
         _login: bool,
         spawn: impl FnOnce(&str, Option<&str>) -> Result<(Child, [OwnedFd; N])>,
     ) -> Result<()> {
-        let Some(user) = self.users.get(&conn_id) else {
-            return reply(sock, id, Response::Failed).await;
+        let login = match self.login(conn_id) {
+            Ok(login) => login,
+            Err(denial) => return reply(sock, id, denial).await,
         };
+        let user = &login.user;
         // Open only after authentication, before spawning, so login modules
         // can set limits and environment. Session failures remain fail-soft.
         #[cfg(feature = "pam")]
@@ -278,6 +305,11 @@ impl State {
         #[cfg(not(feature = "pam"))]
         let env: Option<String> = None;
 
+        // PAM may have blocked past the admission deadline.
+        #[cfg(feature = "pam")]
+        if _login && Instant::now() >= login.deadline {
+            return reply(sock, id, Response::Expired).await;
+        }
         let (child, fds) = match spawn(user, env.as_deref()) {
             Ok(result) => result,
             Err(e) => {
@@ -317,12 +349,18 @@ impl State {
         .await
     }
 
-    fn finish_auth(&mut self, conn_id: u64, verdict: Verdict) -> Response {
+    fn finish_auth(&mut self, conn_id: u64, verdict: Verdict, lifetime: Duration) -> Response {
+        let Entry::Vacant(slot) = self.logins.entry(conn_id) else {
+            return Response::Denied;
+        };
         match verdict {
-            Verdict::Allow { user } => {
+            Verdict::Allow { user, expires_at } => {
+                let Some(deadline) = admission_deadline(lifetime, expires_at) else {
+                    return Response::Denied;
+                };
+                slot.insert(Login { user, deadline });
                 info!(%conn_id, "authenticated");
-                self.users.insert(conn_id, user);
-                Response::Verdict(true)
+                Response::Authenticated(deadline.saturating_duration_since(Instant::now()))
             }
             Verdict::Challenge { state, prompts } => {
                 let token = state.token.clone();
@@ -331,7 +369,7 @@ impl State {
                     challenge: quish_proto::Challenge { token, prompts },
                 }
             }
-            Verdict::Deny => Response::Verdict(false),
+            Verdict::Deny => Response::Denied,
         }
     }
 }
@@ -344,14 +382,16 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
-    use std::time::Duration;
 
     use rustix::io::Errno;
     use rustix::process::{WaitId, WaitIdOptions};
 
     use crate::monitor::identity::build_registry;
 
+    use crate::transport::{Admission, AuthOutcome};
     use crate::worker::MonitorClient;
+
+    const LIFETIME: Duration = Duration::from_secs(3600);
 
     async fn call(worker: &MonitorClient, request: Request) -> Response {
         worker.call(request).await.unwrap().0
@@ -399,7 +439,10 @@ mod tests {
                 .unwrap();
             ready.read_exact(&mut [0]).unwrap();
             children.push((process::Pid::from_child(&child), ready));
-            st.users.entry(conn_id).or_default();
+            st.logins.entry(conn_id).or_insert_with(|| Login {
+                user: String::new(),
+                deadline: Instant::now() + LIFETIME,
+            });
             local
                 .run_until(st.spawn(&monitor, 0, conn_id, false, |_, _| Ok((child, []))))
                 .await
@@ -416,7 +459,7 @@ mod tests {
 
         let serve = async move {
             local
-                .run_until(control_loop(monitor, registry, st))
+                .run_until(control_loop(monitor, registry, st, LIFETIME))
                 .await
                 .unwrap();
             local.await;
@@ -455,6 +498,7 @@ mod tests {
             if conn.challenge.is_some() {
                 return Verdict::Allow {
                     user: "verified".into(),
+                    expires_at: None,
                 };
             }
             if conn.channel_binding[0] == 1 {
@@ -463,6 +507,7 @@ mod tests {
                         token: "round".into(),
                         pending_user: Some("verified".into()),
                         factor: quish_auth::FirstFactor::Password,
+                        expires_at: None,
                     },
                     prompts: Vec::new(),
                 };
@@ -471,6 +516,7 @@ mod tests {
             self.0.release.notified().await;
             Verdict::Allow {
                 user: "late".into(),
+                expires_at: None,
             }
         }
     }
@@ -515,10 +561,10 @@ mod tests {
             challenge: None,
         };
         let first = registry.verdict(Some(&header), &conn).await;
-        let Response::Challenge { challenge } = state.finish_auth(1, first) else {
+        let Response::Challenge { challenge } = state.finish_auth(1, first, LIFETIME) else {
             panic!("expected a second factor");
         };
-        assert!(state.users.is_empty());
+        assert!(matches!(state.login(1), Err(Response::Denied)));
         assert!(state.challenges.take(2, &challenge.token).is_none());
         let parked = state.challenges.take(1, &challenge.token).unwrap();
         assert!(state.challenges.take(1, &challenge.token).is_none());
@@ -533,10 +579,24 @@ mod tests {
         );
         let final_verdict = registry.verdict(Some(&header), &conn).await;
         assert!(matches!(
-            state.finish_auth(1, final_verdict),
-            Response::Verdict(true)
+            state.finish_auth(1, final_verdict, LIFETIME),
+            Response::Authenticated(_)
         ));
-        assert_eq!(state.users[&1], "alice");
+        let relogin = registry
+            .verdict(
+                Some(&switched),
+                &ConnInfo {
+                    challenge: None,
+                    ..conn
+                },
+            )
+            .await;
+        assert!(matches!(relogin, Verdict::Allow { .. }));
+        assert!(matches!(
+            state.finish_auth(1, relogin, LIFETIME),
+            Response::Denied
+        ));
+        assert_eq!(state.login(1).unwrap().user, "alice");
     }
 
     #[tokio::test]
@@ -568,24 +628,67 @@ mod tests {
             };
             let control = async {
                 gate.entered.notified().await;
-                let (challenge, accepted, replay) = tokio::join!(biased;
-                    call(&client, round(false)),
-                    call(&client, round(true)),
-                    call(&client, round(true))
-                );
-                assert!(matches!(challenge, Response::Challenge { .. }));
-                assert!(matches!(accepted, Response::Verdict(true)));
-                assert!(matches!(replay, Response::Verdict(false)));
+                assert!(matches!(
+                    call(&client, round(false)).await,
+                    Response::Challenge { .. }
+                ));
+                assert!(matches!(client.admit(2).await.unwrap(), Admission::Denied));
+                assert!(matches!(
+                    call(&client, round(true)).await,
+                    Response::Authenticated(_)
+                ));
+                assert!(matches!(call(&client, round(true)).await, Response::Denied));
+                assert!(matches!(client.admit(2).await.unwrap(), Admission::Allowed));
                 gate.release.notify_one();
             };
             let (held, ()) = tokio::join!(call(&client, auth(1)), control);
-            assert!(matches!(held, Response::Verdict(true)));
+            assert!(matches!(held, Response::Authenticated(_)));
         })
         .await;
     }
 
     #[tokio::test]
-    async fn close_invalidates_active_and_queued_auth() {
+    async fn racing_login_and_opens_do_not_wait_for_commit() {
+        let gate = Arc::new(Gate::default());
+        let registry = Arc::new(Registry::new(
+            vec![Box::new(Delayed(gate.clone()))],
+            Duration::ZERO,
+            Default::default(),
+        ));
+        run_sessions([], registry, async |client, []| {
+            let conn = ConnInfo {
+                peer_addr: "127.0.0.1:1234".parse().unwrap(),
+                channel_binding: [0; 32],
+                challenge: None,
+            };
+            assert!(matches!(client.admit(1).await.unwrap(), Admission::Denied));
+            let race = async {
+                gate.entered.notified().await;
+                assert!(matches!(call(&client, auth(1)).await, Response::Denied));
+                assert!(matches!(client.admit(1).await.unwrap(), Admission::Denied));
+                let spawn = Request::SpawnExec {
+                    conn_id: 1,
+                    command: "true".into(),
+                };
+                assert!(matches!(call(&client, spawn).await, Response::Denied));
+                gate.release.notify_one();
+            };
+            let (login, ()) = tokio::join!(
+                client.authenticate(1, Some("Basic dTpw"), None, &conn),
+                race
+            );
+            assert!(matches!(login.unwrap(), AuthOutcome::Allow(deadline)
+                if deadline > Instant::now() && deadline <= Instant::now() + LIFETIME));
+            assert!(matches!(call(&client, auth(1)).await, Response::Denied));
+            assert!(matches!(client.admit(1).await.unwrap(), Admission::Allowed));
+            client.close(1).await;
+            assert!(matches!(client.admit(1).await.unwrap(), Admission::Denied));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn close_invalidates_late_verdict_and_prevents_reopening() {
         let gate = Arc::new(Gate::default());
         let registry = Arc::new(Registry::new(
             vec![Box::new(Delayed(gate.clone()))],
@@ -598,12 +701,61 @@ mod tests {
                 client.close(3).await;
                 gate.release.notify_one();
             };
-            let (first, queued, ()) =
-                tokio::join!(biased; call(&client, auth(3)), call(&client, auth(3)), cancel);
-            assert!(matches!(first, Response::Verdict(false)));
-            assert!(matches!(queued, Response::Failed));
+            let (first, ()) = tokio::join!(call(&client, auth(3)), cancel);
+            assert!(matches!(first, Response::Denied));
+            assert!(matches!(client.admit(3).await.unwrap(), Admission::Denied));
+            assert!(matches!(call(&client, auth(3)).await, Response::Denied));
         })
         .await;
+    }
+
+    #[test]
+    fn out_of_order_closes_preserve_live_connections_and_coalesce() {
+        let mut st = State::default();
+        for id in [2, 4, 5, 1, 2] {
+            st.close(id);
+        }
+        assert!(!st.is_closed(3));
+        st.close(3);
+        assert!((1..=5).all(|id| st.is_closed(id)));
+        assert!(!st.is_closed(6));
+        assert_eq!(st.closed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verified_expiry_caps_reuse_and_blocks_admission_and_spawn() {
+        use std::time::SystemTime;
+        let mut st = State::default();
+        let allow = |expires_at| Verdict::Allow {
+            user: "alice".into(),
+            expires_at: Some(expires_at),
+        };
+        assert!(matches!(
+            st.finish_auth(1, allow(SystemTime::UNIX_EPOCH), LIFETIME),
+            Response::Denied
+        ));
+        assert!(matches!(st.login(1), Err(Response::Denied)));
+        let cap = Duration::from_secs(60);
+        let verdict = allow(SystemTime::now() + cap);
+        assert!(matches!(
+            st.finish_auth(1, verdict, LIFETIME),
+            Response::Authenticated(remaining) if !remaining.is_zero() && remaining <= cap
+        ));
+        st.logins.get_mut(&1).unwrap().deadline = Instant::now();
+        let (monitor, worker) = UnixSeqpacket::pair().unwrap();
+        let registry = build_registry(false, false, Default::default(), None).unwrap();
+        let test = async move {
+            let client = MonitorClient::new(worker);
+            assert!(matches!(client.admit(1).await.unwrap(), Admission::Expired));
+            let spawn = Request::SpawnTransfer {
+                conn_id: 1,
+                path: "file".into(),
+            };
+            assert!(matches!(call(&client, spawn).await, Response::Expired));
+            assert!(matches!(call(&client, auth(1)).await, Response::Denied));
+        };
+        let (result, ()) = tokio::join!(control_loop(monitor, registry, st, LIFETIME), test);
+        result.unwrap();
     }
 
     #[tokio::test]

@@ -167,13 +167,17 @@ fn lifecycle_server() -> DevServer {
     DevServer::start("testuser")
 }
 
-fn forwarding_server() -> DevServer {
-    DevServer::start_with_args("testuser", &["--allow-remote-forward"])
+fn lifecycle_server_with_args(args: &[&str]) -> DevServer {
+    DevServer::start_with_args("testuser", args)
+}
+
+fn lifecycle_auth() -> String {
+    quish_auth::basic_header("testuser", "anything")
 }
 
 impl DevServer {
     async fn lifecycle_client(&self) -> lifecycle::Client {
-        lifecycle::Client::connect(self.addr, &self.fingerprint, "testuser", "anything").await
+        lifecycle::Client::connect(self.addr, &self.fingerprint).await
     }
 
     fn worker_pid(&self) -> u32 {
@@ -670,6 +674,75 @@ fn assert_pubkey_login(server: &DevServer, key: &Path) {
     assert_eq!(out.stdout, b"hi\n", "unexpected stdout: {out:?}");
 }
 
+#[tokio::test]
+#[ignore]
+async fn lifecycle_key_login_outlives_the_proof_for_exec_and_copy() {
+    use base64::prelude::{BASE64_STANDARD, Engine};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    lifecycle::bounded(async {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/quish");
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+        blob.extend_from_slice(key.verifying_key().as_bytes());
+        let authorized = dir.join("authorized_keys");
+        std::fs::write(
+            &authorized,
+            format!("ssh-ed25519 {}\n", BASE64_STANDARD.encode(blob)),
+        )
+        .unwrap();
+
+        let server = DevServer::start_with_home("testuser", home.path());
+        let mut client = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        // Sign close to the inclusive 600s limit rather than sleeping ten minutes.
+        let issued = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 599;
+        let proof = |client: &lifecycle::Client| {
+            let mut binding = [0; quish_proto::CHANNEL_BINDING_LEN];
+            client
+                .conn
+                .export_keying_material(&mut binding, quish_proto::CHANNEL_BINDING_LABEL, &[])
+                .unwrap();
+            quish_auth::bearer_header(&quish_auth::pubkey::sign_token(
+                &key, "testuser", &binding, issued,
+            ))
+        };
+        client.login(proof(&client)).await;
+        client.sibling().await;
+        let stale_at = UNIX_EPOCH + Duration::from_secs(issued + 601);
+        if let Ok(remaining) = stale_at.duration_since(SystemTime::now()) {
+            tokio::time::sleep(remaining).await;
+        }
+        // Re-sign for the new exporter so only the stale timestamp causes denial.
+        let fresh = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        let stale = fresh.login_request(proof(&fresh));
+        assert_eq!(
+            fresh.exchange(stale).await.status(),
+            http::StatusCode::UNAUTHORIZED
+        );
+        std::fs::remove_file(authorized).unwrap();
+
+        let path = home.path().join("source");
+        std::fs::write(&path, b"still authorized").unwrap();
+        for _ in 0..2 {
+            client.sibling().await;
+            let mut read = client
+                .open(quish_proto::ChannelOpen::ReadFile {
+                    path: path.to_str().unwrap().into(),
+                })
+                .await;
+            read.finish().await.unwrap();
+            lifecycle::expect_exit(read, b"still authorized", 0).await;
+        }
+    })
+    .await;
+}
+
 #[test]
 #[ignore]
 fn keygen_rotates_ed25519_to_p384_on_fresh_logins() {
@@ -1012,6 +1085,48 @@ fn totp_composite_login_requires_both_factors() {
     let (good, _) = run_client_2fa(&server, &args, "pw", Some(&code));
     assert!(good.status.success(), "{good:?}");
     assert_eq!(good.stdout, b"verified\n");
+}
+
+#[tokio::test]
+#[ignore]
+async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
+    use http::StatusCode;
+    use quish_proto::{ChallengeAnswer, HEADER_CHALLENGE, HEADER_CHALLENGE_RESPONSE};
+
+    lifecycle::bounded(async {
+        let (secret, raw) = totp_secret();
+        let server = lifecycle_server_with_args(&["--dev-insecure-totp-secret", &secret]);
+        let mut owner = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        let stranger = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        let mut login = owner.login_request(lifecycle_auth());
+        let response = owner.exchange(login.clone()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let challenge =
+            quish_proto::decode_challenge(response.headers()[HEADER_CHALLENGE].to_str().unwrap())
+                .unwrap();
+        owner.expect_unauthorized_channel().await;
+
+        let answer = ChallengeAnswer {
+            token: challenge.token,
+            responses: vec![format!("{:06}", quish_auth::totp::current_code(&raw))],
+        };
+        login.headers_mut().insert(
+            HEADER_CHALLENGE_RESPONSE,
+            quish_proto::encode_challenge_answer(&answer)
+                .try_into()
+                .unwrap(),
+        );
+        let foreign = stranger.exchange(login.clone()).await;
+        assert_eq!(foreign.status(), StatusCode::UNAUTHORIZED);
+        assert!(!foreign.headers().contains_key(HEADER_CHALLENGE));
+        stranger.expect_unauthorized_channel().await;
+        assert_eq!(owner.exchange(login.clone()).await.status(), StatusCode::OK);
+        let replay = owner.exchange(login).await;
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        assert!(!replay.headers().contains_key(HEADER_CHALLENGE));
+        owner.sibling().await;
+    })
+    .await;
 }
 
 /// A full two-round login (password + correct TOTP) authenticates and runs the
@@ -1426,6 +1541,54 @@ fn oidc_login_succeeds() {
         String::from_utf8_lossy(&out.stdout).contains("hi"),
         "remote command output missing after OIDC login: {out:?}"
     );
+}
+
+#[tokio::test]
+#[ignore]
+async fn lifecycle_oidc_expiry_caps_admission_and_drains_existing_work() {
+    lifecycle::bounded(async {
+        let user = std::env::var("USER").expect("USER env set");
+        let (cfg, signing) = oidc_setup();
+        let server = DevServer::start_with_args(
+            &user,
+            &[
+                "--config",
+                cfg.to_str().unwrap(),
+                "--admission-lifetime-secs",
+                "3600",
+            ],
+        );
+        let mut client = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        let now = oidc_now();
+        let token = mint_jwt(
+            &signing,
+            OIDC_KID,
+            &serde_json::json!({
+                "iss": OIDC_ISS,
+                "aud": OIDC_AUD,
+                "sub": "abc",
+                "preferred_username": user,
+                "iat": now,
+                "exp": now + 2,
+            }),
+        );
+        let expires_at = std::time::UNIX_EPOCH + Duration::from_secs(now + 2);
+        let remaining = || {
+            expires_at
+                .duration_since(std::time::SystemTime::now())
+                .unwrap()
+        };
+        let before = remaining();
+        let lifetime = client.login(quish_auth::bearer_header(&token)).await;
+        let after = remaining();
+        assert!(
+            lifetime <= before + Duration::from_millis(1)
+                && lifetime + Duration::from_millis(1) >= after,
+            "advertised {lifetime:?}; token had {after:?}..={before:?} remaining at login"
+        );
+        client.expect_drain(lifetime).await;
+    })
+    .await;
 }
 
 /// A bad bearer token fails exactly like a bad credential: the same generic

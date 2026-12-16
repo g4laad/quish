@@ -16,6 +16,7 @@ pub struct FileConfig {
     pub privsep_dir: Option<String>,
     pub host_key: Option<PathBuf>,
     pub max_auth_fails: Option<u32>,
+    pub admission_lifetime_secs: Option<std::num::NonZeroU32>,
     /// Enable local (`-L`) TCP port forwarding. OFF by default; set `true` to
     /// allow it. When enabled, forwarding is loopback-only — the server connects
     /// only to `127.0.0.0/8` / `::1`, so a forward channel cannot pivot to other
