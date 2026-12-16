@@ -70,13 +70,83 @@ pub(super) struct Client {
     request: http::Request<()>,
 }
 
+fn pinned_endpoint(pin: &str) -> quinn::Endpoint {
+    let tls = quish_tls::client(Arc::new(Pin(pin.into()))).unwrap();
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    endpoint
+}
+
+// Linux process totals include all reactor threads. Fields after the final
+// ')' start at field 3 (state); utime and stime are fields 14 and 15.
+fn cpu_ticks(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let mut fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+    let user: u64 = fields.nth(11).unwrap().parse().unwrap();
+    user + fields.next().unwrap().parse::<u64>().unwrap()
+}
+
+fn peak_kib(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Fresh server, no HTTP requests or credentials. Keep the sample within
+/// both the signing burst and per-IP limits, even if closes are still draining.
+#[tokio::test]
+#[ignore]
+async fn preauth_baseline() {
+    let server = lifecycle_server();
+    let worker = server.worker_pid();
+    let parent = server.child.id();
+    let endpoint = pinned_endpoint(&server.fingerprint);
+    let monitor_pid = (parent != worker).then_some(parent);
+    let ticks = || cpu_ticks(worker) + monitor_pid.map_or(0, cpu_ticks);
+    let before = ticks();
+    let mut latency = [0; 32];
+    let (mut tx, mut rx) = (0, 0);
+    bounded(async {
+        for sample in &mut latency {
+            let start = std::time::Instant::now();
+            let conn = endpoint
+                .connect(server.addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            *sample = start.elapsed().as_micros();
+            let stats = conn.stats();
+            tx += stats.udp_tx.bytes;
+            rx += stats.udp_rx.bytes;
+            conn.close(0u32.into(), b"");
+        }
+        endpoint.wait_idle().await;
+    })
+    .await;
+    let cpu = ticks() - before;
+    latency.sort_unstable();
+    let monitor = monitor_pid.map_or(0, peak_kib);
+    println!(
+        "preauth samples={} tx_bytes={tx} rx_bytes={rx} p50_us={} p95_us={} cpu_ticks={cpu} worker_peak_kib={} monitor_peak_kib={monitor}",
+        latency.len(),
+        latency[15],
+        latency[30],
+        peak_kib(worker),
+    );
+}
+
 impl Client {
     pub(super) async fn connect(addr: SocketAddr, pin: &str, user: &str, password: &str) -> Self {
-        let tls = quish_tls::client(Arc::new(Pin(pin.into()))).unwrap();
-        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        let conn = endpoint
-            .connect_with(quinn::ClientConfig::new(Arc::new(quic)), addr, "localhost")
+        let conn = pinned_endpoint(pin)
+            .connect(addr, "localhost")
             .unwrap()
             .await
             .unwrap();

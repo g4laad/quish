@@ -53,9 +53,22 @@ pub enum Credentials {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstFactor {
     Password,
-    PublicKey,
+    Ed25519,
+    P384,
     Composite,
     Oidc,
+}
+
+impl FirstFactor {
+    fn algorithm(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Ed25519 => "ssh-ed25519",
+            Self::P384 => "ecdsa-sha2-nistp384",
+            Self::Composite => "ssh-mldsa44-ed25519",
+            Self::Oidc => "oidc-ed25519",
+        }
+    }
 }
 
 impl Credentials {
@@ -63,7 +76,8 @@ impl Credentials {
         match self {
             Self::Password { .. } => FirstFactor::Password,
             Self::Proof(proof) if proof.is_composite() => FirstFactor::Composite,
-            Self::Proof(_) | Self::SignedToken(_) => FirstFactor::PublicKey,
+            Self::Proof(_) => FirstFactor::P384,
+            Self::SignedToken(_) => FirstFactor::Ed25519,
             Self::Jwt(_) => FirstFactor::Oidc,
         }
     }
@@ -245,21 +259,38 @@ impl Registry {
     /// outcome — the caller maps every `Deny` to the same 401.
     pub async fn verdict(&self, authorization: Option<&str>, conn: &ConnInfo) -> Verdict {
         let Some(creds) = parse_authorization(authorization) else {
-            return Verdict::Deny;
+            return denied("malformed");
         };
-        let factor = match &conn.challenge {
-            Some(reply) if reply.state.factor != creds.factor() => return Verdict::Deny,
-            Some(reply) => reply.state.factor,
-            None => creds.factor(),
+        // A follow-up cannot change the algorithm credited to round one.
+        let factor = creds.factor();
+        if let Some(reply) = &conn.challenge
+            && reply.state.factor != factor
+        {
+            return denied("challenge");
+        }
+        let Some(backend) = self.backends.iter().find(|b| b.supports(&creds)) else {
+            return denied("unsupported");
         };
-        let verdict = self.dispatch(&creds, conn).await;
-        let Verdict::Allow { user } = verdict else {
-            return verdict;
+        let user = match backend.authenticate(conn, &creds).await {
+            Verdict::Allow { user } => user,
+            challenge @ Verdict::Challenge { .. } => return challenge,
+            Verdict::Deny => return denied("verification"),
         };
-        let composite = factor == FirstFactor::Composite;
+        let Some(user) = self.authorize(user, factor == FirstFactor::Composite).await else {
+            return denied("policy");
+        };
+        tracing::debug!(
+            auth_algorithm = factor.algorithm(),
+            backend = backend.name(),
+            mfa = conn.challenge.is_some(),
+            "authentication accepted"
+        );
+        Verdict::Allow { user }
+    }
+
+    async fn authorize(&self, user: String, composite: bool) -> Option<String> {
         if !self.policy.permits(&user, composite) {
-            tracing::info!(%user, "authenticated but denied by account policy");
-            return Verdict::Deny;
+            return None;
         }
         if !composite && let Some(accounts) = &self.composite_accounts {
             // NSS may block. Do not admit unresolved names: we cannot rule out
@@ -268,26 +299,22 @@ impl Registry {
             let resolved =
                 tokio::task::spawn_blocking(move || lookup(&user).map(|uid| (user, uid))).await;
             return match resolved {
-                Ok(Ok((user, uid))) if !accounts.uids.contains(&uid) => Verdict::Allow { user },
-                _ => Verdict::Deny,
+                Ok(Ok((user, uid))) if !accounts.uids.contains(&uid) => Some(user),
+                _ => None,
             };
         }
-        Verdict::Allow { user }
+        Some(user)
     }
 
     /// The constant-time failure floor (for callers applying it themselves).
     pub fn fail_delay(&self) -> Duration {
         self.fail_delay
     }
+}
 
-    async fn dispatch(&self, creds: &Credentials, conn: &ConnInfo) -> Verdict {
-        for backend in &self.backends {
-            if backend.supports(creds) {
-                return backend.authenticate(conn, creds).await;
-            }
-        }
-        Verdict::Deny
-    }
+fn denied(failure_category: &'static str) -> Verdict {
+    tracing::debug!(failure_category, "authentication denied");
+    Verdict::Deny
 }
 
 /// Parse an `Authorization` header value into structured [`Credentials`].

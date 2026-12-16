@@ -209,7 +209,7 @@ fn expired_or_incorrect_challenge_tokens_consume_the_round() {
     let state = quish_auth::ChallengeState {
         token: "fresh".into(),
         pending_user: Some("alice".into()),
-        factor: quish_auth::FirstFactor::PublicKey,
+        factor: quish_auth::FirstFactor::P384,
     };
     store.insert(1, state.clone());
     assert!(store.take(1, "wrong").is_none());

@@ -5,6 +5,12 @@
 # binds while still root, then drops privileges.
 listen = "[::]:443"
 
+# Matched-client canary: use a separate restricted UDP listener, e.g.
+# listen = "127.0.0.1:4443" instead of the address above. Preserve host_key,
+# pin the canary host:port separately, and restrict allow_users to testers.
+# Apply existing deny lists, MFA and composite minima on EVERY reachable route.
+# Do not leave an older endpoint accessible to migrated accounts.
+
 # Secret request path. Any other path returns a generic 404 before quish logic
 # runs, so an unknown scanner just sees an ordinary web server.
 path = "/quish"
@@ -45,8 +51,8 @@ max_auth_fails = 6
 # Disable the network-facing worker's seccomp-bpf syscall filter. The filter is
 # ENFORCING by default (this key defaults to false): after dropping privileges
 # the worker may make only its ~50 legitimate syscalls; anything else kills it.
-# Set true only as an escape hatch if a kernel/glibc/tokio upgrade makes the
-# allowlist SIGSYS-kill the worker — the real fix is re-auditing the allowlist.
+# Treat SIGSYS as a rollout failure. Investigate the blocked syscall before
+# proceeding; never disable the filter to pass a canary or release check.
 # Privsep mode only (dev mode installs no filter). Overridden by `--no-seccomp`.
 # no_seccomp = false
 

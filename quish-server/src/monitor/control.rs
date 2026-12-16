@@ -143,6 +143,7 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                 // across connections).
                 if let Some(ans) = challenge_answer {
                     let Some(state) = st.challenges.take(conn_id, &ans.token) else {
+                        tracing::debug!(failure_category = "challenge", "authentication denied");
                         reply(&sock, id, Response::Verdict(false)).await?;
                         continue;
                     };
@@ -151,6 +152,7 @@ async fn control_loop(sock: UnixSeqpacket, registry: Arc<Registry>, mut st: Stat
                     st.challenges.clear(conn_id);
                 }
                 if auth.len() >= ipc::AUTH_LIMIT {
+                    tracing::debug!(failure_category = "capacity", "authentication denied");
                     reply(&sock, id, Response::Verdict(false)).await?;
                     continue;
                 }
@@ -318,7 +320,7 @@ impl State {
     fn finish_auth(&mut self, conn_id: u64, verdict: Verdict) -> Response {
         match verdict {
             Verdict::Allow { user } => {
-                info!(%conn_id, %user, "authenticated");
+                info!(%conn_id, "authenticated");
                 self.users.insert(conn_id, user);
                 Response::Verdict(true)
             }

@@ -34,13 +34,27 @@ pub(crate) async fn run(
     let uri = format!("https://{host_key}{}", target.path);
     let host = Arc::new(Host::for_target(&host_key)?);
     let endpoint = connect::endpoint(host.clone())?;
+    let started = std::time::Instant::now();
     let transport = endpoint
         .connect(addr, &target.host)
         .context("starting connection")?
         .await
+        .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
         .with_context(|| format!("transport connection to {addr} failed"))?;
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        // Snapshot Quinn before H3 starts. These are UDP payload counters,
+        // including retransmissions, not a count of TLS message bytes.
+        let elapsed = started.elapsed();
+        let stats = transport.stats();
+        tracing::debug!(
+            required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(),
+            handshake_us = elapsed.as_micros(),
+            udp_tx_bytes = stats.udp_tx.bytes,
+            udp_rx_bytes = stats.udp_rx.bytes,
+            "TLS policy satisfied"
+        );
+    }
     info!(%addr, "connected");
-    tracing::debug!(required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
 
     let mut binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
     transport
@@ -119,7 +133,7 @@ impl Connection {
                     if let Some(login) = pending {
                         login.confirm()?;
                     }
-                    info!("session authenticated");
+                    info!(challenge_rounds = round, "session authenticated");
                     let (send, recv) = stream.split();
                     let mut writer = ChannelWriter::new(send);
                     writer.send(open).await.context("sending ChannelOpen")?;
@@ -131,11 +145,11 @@ impl Connection {
                         .get(quish_proto::HEADER_CHALLENGE)
                         .and_then(|v| v.to_str().ok())
                         .and_then(quish_proto::decode_challenge)
-                        .context("authentication failed")?;
+                        .ok_or_else(authentication_failed)?;
                     let response = build_challenge_answer(challenge, read_prompt)?;
                     answer = Some(sensitive(quish_proto::encode_challenge_answer(&response))?);
                 }
-                StatusCode::UNAUTHORIZED => bail!("authentication failed"),
+                StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
                 StatusCode::UPGRADE_REQUIRED => bail!(
                     "server rejected our protocol version (quish-version {}); client/server mismatch",
                     quish_proto::PROTOCOL_VERSION
@@ -143,8 +157,13 @@ impl Connection {
                 s => bail!("server rejected session: HTTP {s}"),
             }
         }
-        bail!("authentication failed")
+        Err(authentication_failed())
     }
+}
+
+fn authentication_failed() -> anyhow::Error {
+    tracing::debug!(failure_category = "authentication", "session rejected");
+    anyhow::anyhow!("authentication failed")
 }
 
 /// The resolver, TOFU pin key and CONNECT authority must agree on IPv6 brackets.

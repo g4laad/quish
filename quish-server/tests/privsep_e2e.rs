@@ -507,6 +507,21 @@ fn socket_dir_is_root_only_privsep() {
 
 #[path = "common/lifecycle.rs"]
 mod lifecycle;
+#[path = "common/network.rs"]
+mod network;
+
+#[tokio::test]
+#[ignore]
+async fn reconnect_with_loss_and_1200_byte_udp_payloads_privsep() {
+    let server = PrivsepServer::start();
+    network::reconnect(
+        server.addr,
+        &server.fingerprint,
+        &test_user(),
+        &test_password(),
+    )
+    .await;
+}
 
 fn lifecycle_server() -> PrivsepServer {
     PrivsepServer::start()

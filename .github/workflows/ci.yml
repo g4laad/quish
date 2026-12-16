@@ -47,9 +47,9 @@ jobs:
       - name: Install AWS-LC build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake
       - name: Build workspace (both binaries)
-        run: cargo build --workspace
+        run: cargo build --locked --release --workspace
       - name: Dev-mode e2e
-        run: cargo test -p quish-server --test e2e -- --ignored --nocapture
+        run: cargo test --locked --release -p quish-server --test e2e -- --ignored --nocapture
 
   # Real privilege-separated path (root monitor + chrooted worker + PAM + PTY)
   # exercised in a rootful podman container. Rootful is the reliable path for
@@ -111,11 +111,12 @@ jobs:
   # to match before tagging.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, check, e2e, privsep-e2e, audit, dependencies]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -126,8 +127,19 @@ jobs:
         # level deeper to match files, not the directories.
         run: >
           gh release create "$GITHUB_REF_NAME"
-          --repo "$GITHUB_REPOSITORY" --generate-notes
+          --repo "$GITHUB_REPOSITORY" --generate-notes --notes-file dist/release-notes.md
           artifacts/quish-linux-x86_64/* artifacts/quish-packages/*/*
+
+  dependencies:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev
+      - run: cargo install --locked cargo-udeps cargo-outdated
+      - run: cargo +nightly udeps --workspace --all-targets --all-features
+      - run: cargo outdated --workspace
 
   audit:
     runs-on: ubuntu-latest

@@ -38,12 +38,9 @@ ENV QUISH_TEST_ROOT_PASSWORD=quishroottestpw
 # PAM bindgen hints (see AGENTS.md) are NOT needed here: apt installed real
 # clang + libclang-dev + libpam headers, so bindgen finds everything.
 
-# Build once at image-build time so `podman run` is fast and hermetic.
-RUN cargo build --workspace --features quish-server/pam
+# Cache both profiles. Cargo selects the matching quishd when each test runs.
+RUN cargo build --locked --release --workspace && \
+    cargo test --locked --release -p quish-server --test privsep_e2e --no-run && \
+    cargo test --locked --release -p quish-server --features pam --test privsep_e2e --no-run
 
-# --test-threads=1: each scenario spawns a real root monitor with a global
-# /run/quishd.sock.d-<pid> socket dir and drives timing-sensitive session
-# teardown; serialize so socket_dir_is_root_only sees exactly one dir and the
-# wtmp checks aren't perturbed by concurrent daemons.
-CMD ["cargo", "test", "-p", "quish-server", "--features", "pam", \
-     "--test", "privsep_e2e", "--", "--ignored", "--nocapture", "--test-threads=1"]
+CMD ["bash", "dist/test/privsep-matrix.sh"]

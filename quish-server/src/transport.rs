@@ -203,6 +203,9 @@ impl Backend {
                 let outcome = client
                     .authenticate(conn_id, authorization, answer, conn)
                     .await
+                    .inspect_err(|_| {
+                        tracing::debug!(failure_category = "monitor", "authentication denied")
+                    })
                     .unwrap_or(AuthOutcome::Deny);
                 // The monitor returns a raw verdict; floor every non-success here
                 // (terminal Deny AND the intermediate Challenge) so a slow first
@@ -299,7 +302,10 @@ async fn handle_connection(
     max_auth_fails: u32,
     forwards: Arc<ForwardManager>,
 ) -> Result<()> {
-    let conn = incoming.await.context("QUIC handshake")?;
+    let conn = incoming
+        .await
+        .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
+        .context("QUIC handshake")?;
     let peer_addr = conn.remote_address();
     info!(%conn_id, peer = %peer_addr, "connection established");
     tracing::debug!(%conn_id, required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
@@ -401,7 +407,11 @@ async fn handle_request(
         .get(quish_proto::HEADER_VERSION)
         .and_then(|v| v.to_str().ok());
     if !quish_proto::version_supported(version) {
-        warn!(%conn_id, ?version, "unsupported quish-version");
+        warn!(
+            %conn_id,
+            failure_category = "protocol",
+            "unsupported quish-version"
+        );
         respond(&mut stream, StatusCode::UPGRADE_REQUIRED).await?;
         return stream.finish().await.map_err(Into::into);
     }
@@ -428,10 +438,12 @@ async fn handle_request(
                 backend.authenticate(conn_id, authorization, answer.as_ref(), &conn_info),
             )
             .await
+            .inspect_err(|_| tracing::debug!(failure_category = "timeout", "authentication denied"))
             .unwrap_or(AuthOutcome::Deny)
         })
         .await;
     let Some(outcome) = outcome else {
+        tracing::debug!(failure_category = "attempt_limit", "authentication denied");
         respond(&mut stream, StatusCode::UNAUTHORIZED).await?;
         return stream.finish().await.map_err(Into::into);
     };

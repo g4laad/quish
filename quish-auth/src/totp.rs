@@ -231,6 +231,8 @@ impl Verifier {
             return Verdict::Deny;
         }
         used.insert(user.clone(), step);
+        drop(used);
+        tracing::debug!(totp_digest = secret.algorithm.tag(), "TOTP factor verified");
         Verdict::Allow { user: user.clone() }
     }
 }

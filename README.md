@@ -25,6 +25,12 @@ still a draft and is tested only, not enabled by composite user keys.
 Use `RUST_LOG=quish=debug` on the client to see the verified host signature
 scheme and required key exchange after connection. Quinn does not expose the
 negotiated group in its normal handshake metadata.
+`handshake_us`, `udp_tx_bytes` and `udp_rx_bytes` are client-side observations
+at Quinn connection completion, before HTTP/3. They include retransmissions
+and any interactive trust decision, so pre-pin before measuring. On the daemon,
+`RUST_LOG=quishd=debug,quish_auth=debug` exposes `auth_algorithm`, `backend`
+and `mfa` for approved logins and local `failure_category` fields. A verified
+`totp_digest` alone does not establish that account policy allowed a login.
 
 A session is an HTTP/3 **Extended CONNECT** to a configurable secret path (default
 `/quish`; any other path returns a generic 404 before any quish logic runs).
@@ -61,7 +67,7 @@ A fully compromised worker still can't read the host key, forge an identity, or
 ## Build
 
 ```sh
-cargo build --release                       # dev mode only (no PAM)
+cargo build --release                       # no PAM; production supports public keys
 cargo build --release --features pam -p quish-server   # + PAM (needs clang + libpam-dev)
 ```
 
@@ -402,6 +408,86 @@ quish -R 8080:127.0.0.1:3000 user@host      # server started with --allow-remote
 `dist/` ships a systemd unit, `pam.d/quish` (`pam_unix` auth/account plus the
 `--features pam` session stack: `pam_limits`/`pam_loginuid`/`pam_env`/`pam_lastlog`),
 and a `sysusers.d` entry for the `quish` account.
+
+### Cryptography rollout
+
+1. **Inventory before touching the listener.** In a restricted change record,
+   list each endpoint and resolved alias, client and daemon build IDs, PAM
+   feature and service policy, DER SHA-256, pin minima and overlap deadlines
+   (`quish known-hosts list` in each actual login environment). Include CI,
+   timers, unattended copies and forwarding clients. For each account record
+   owner, authorized key algorithms and fingerprints, enabled methods, MFA
+   enrollment status and required minimum. Include the [issuer inventory](#oidc-bearer-experimental).
+   Never collect credentials or secret paths. Announce a cutoff and test a
+   console login, backup recovery and service restart independent of Quish.
+2. **Canary transport only.** Restrict a separate UDP endpoint to testers;
+   use the existing protected host pair and unchanged account restrictions.
+   For example, on the same host with the production configuration:
+
+   ```sh
+   # Use a copy retaining all restrictions, with allow_users narrowed to testers.
+   sudo quishd --config /etc/quish/canary.toml --listen 127.0.0.1:4443
+   # Upgraded client, separate terminal; OLD is the independently verified digest.
+   quish known-hosts add 127.0.0.1:4443 "$OLD"
+   RUST_LOG=quish=debug quish alice@127.0.0.1:4443 id -un
+   ```
+
+   Carry over any existing `--minimum p384`. Check the expected account,
+   reconnect and exercise the real jobs. Move matched pairs together; don't
+   retry a transport error as a password failure. Isolate or shut down older
+   listeners **before** enforcing stricter policy, including on replicas.
+3. **Change one identity layer at a time.** Deploy verification support to all
+   peers before using new generation defaults. Follow [host rotation](#server-trust-and-rotation)
+   independently of [user enrollment](#client-auth). Verify fresh composite
+   sessions and enroll [MFA](#two-factor-totp) before raising minima. Reconnect
+   after enforcement and check rejected alternatives. Track successful methods
+   and transport versus authentication failures in restricted logs; a generic
+   401 is not evidence that an account exists.
+4. **Stop or roll back** on pin drift, unexpected methods, failed fresh logins,
+   resource regressions or SIGSYS. Check kernel audit records for the blocked
+   syscall; don't bypass seccomp. Use only binaries tested to enforce the
+   active transport, pin store, host minima, MFA and account policy. Never
+   restore stale authorization data. Only switch back to a trusted,
+   uncompromised pair inside its authorized overlap. Otherwise use the
+   independent console to repair forward; never reset pins or revive revoked keys.
+5. **Retire only after the announced window closes** and owners have recorded
+   fresh successful logins for every affected person and automated job. Schedule
+   these checks before old pins expire. Retire old pins on every client, remove
+   standalone classical authorizations and confirm denial on every listener.
+   Remove legacy proof decoding in a coordinated release only once no supported
+   deployment needs it. Keep the classical components of approved hybrids.
+   Classical host trust still rules out an end-to-end PQ authentication claim.
+
+### Release measurements
+
+Run the following on the baseline and candidate on the same hardware, kernel,
+CPU limits and release profile. Keep the outputs with build IDs and compare
+like modes, not a debug build against production.
+
+```sh
+cargo build --locked --release --workspace
+cargo test --locked --release -p quish-server --test e2e -- --ignored --nocapture
+dist/test/run-privsep-e2e.sh
+getconf CLK_TCK
+```
+
+The Podman image runs production key logins without PAM, then the PAM suite
+with privilege separation and enforcing seccomp (including shell, exec, `cp`
+and both forwards). Dev and PAM tests also reconnect through a lossy relay
+limited to 1200-byte UDP payloads. Compare `preauth` lines: total client UDP
+payload bytes sent/received through Quinn connect completion, p50/p95 connect
+time, server CPU ticks across the batch (divide by `CLK_TCK` for seconds),
+and separate process RSS high-water marks including startup. The dev worker
+is the single daemon. No login is sent. Repeat batches to account for tick
+resolution and scheduling noise. These are loopback measurements, not full
+wire captures. For older builds without this probe use equivalent measurements
+from isolated matched peers, never weaken the candidate to get a baseline.
+
+Before tagging, run `cargo fmt --all --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, repeat Clippy with `--all-features` before `--`,
+and run `cargo test --workspace`, `cargo +nightly udeps --workspace --all-targets
+--all-features`, `cargo outdated --workspace`, `cargo audit` and `cargo deny check`.
+Review dependency and measurement changes before promotion.
 
 ## Hardening
 

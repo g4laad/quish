@@ -280,11 +280,7 @@ impl AuthBackend for OidcBackend {
         };
         match self.verify(token) {
             Some(user) => Verdict::Allow { user },
-            None => {
-                // Counter-style only: never log claim contents on failure.
-                tracing::debug!("oidc token rejected");
-                Verdict::Deny
-            }
+            None => Verdict::Deny,
         }
     }
 }

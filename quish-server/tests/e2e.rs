@@ -153,6 +153,15 @@ impl DevServer {
 
 #[path = "common/lifecycle.rs"]
 mod lifecycle;
+#[path = "common/network.rs"]
+mod network;
+
+#[tokio::test]
+#[ignore]
+async fn reconnect_with_loss_and_1200_byte_udp_payloads() {
+    let server = DevServer::start("testuser");
+    network::reconnect(server.addr, &server.fingerprint, "testuser", "anything").await;
+}
 
 fn lifecycle_server() -> DevServer {
     DevServer::start("testuser")

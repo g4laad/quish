@@ -410,6 +410,17 @@ mod tests {
                 live_code
             };
             login.challenge = Some(ChallengeResponse::new(state, vec![format!("{code:06}")]));
+            if allowed {
+                // A legacy token must not relabel the parked P-384 proof.
+                let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+                let switched = bearer_header(&sign_token(&key, user, &binding, now_secs()));
+                let start = Instant::now();
+                assert_eq!(
+                    registry.authenticate(Some(&switched), &login).await,
+                    Verdict::Deny
+                );
+                assert_eq!(start.elapsed(), floor);
+            }
             let start = Instant::now();
             let result = registry.authenticate(Some(&header), &login).await;
             if allowed {
