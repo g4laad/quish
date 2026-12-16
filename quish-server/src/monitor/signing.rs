@@ -188,6 +188,64 @@ mod tests {
         }
     }
 
+    // Evaluation only: ML-DSA in TLS is still an Internet-Draft. Exercise
+    // actual X.509 path validation, not just a self-signed leaf as its own root.
+    #[tokio::test]
+    async fn trial_mldsa65_chain_and_proxy_cross_quic_amplification_window() {
+        use crate::transport::tls_tests::{connect, endpoints, sandbox_child};
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ML_DSA_65,
+        };
+        if !sandbox_child() {
+            return;
+        }
+        let generate = || KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = CertifiedIssuer::self_signed(ca, generate()).unwrap();
+        let key = generate();
+        let leaf = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .signed_by(&key, &root)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root.der().clone()).unwrap();
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            quish_tls::PROVIDER.clone(),
+        )
+        .build()
+        .unwrap();
+        let identity = CertifiedKey::from_der(
+            vec![leaf.into()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            &quish_tls::PROVIDER,
+        )
+        .unwrap();
+        let signer = identity
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+            .unwrap();
+        let (monitor, worker) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || SigningService::new(signer).serve(monitor).unwrap());
+        let proxy = ProxySigningKey::trial_mldsa65(worker).unwrap();
+        let server = quish_tls::server(CertifiedKey::new(identity.cert, Arc::new(proxy))).unwrap();
+        let client = quish_tls::client(verifier).unwrap();
+        nix::sys::prctl::set_no_new_privs().unwrap();
+        crate::privdrop::install_seccomp(true).unwrap();
+        let (client, server) = endpoints(client, server);
+        for _ in 0..2 {
+            let (outgoing, incoming) = connect(&client, &server).await;
+            let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+            // More than three times even a two-datagram Initial. Quinn must
+            // make progress via address validation, not a raised datagram cap.
+            let stats = incoming.stats();
+            assert!(stats.udp_tx.bytes > 3 * 2 * 1200);
+            assert_eq!(stats.path.current_mtu, 1200);
+            outgoing.close(0u32.into(), b"");
+        }
+    }
+
     #[test]
     fn certificate_verify_requires_server_context_and_exact_transcript_hash() {
         let mut message = vec![b' '; 64];

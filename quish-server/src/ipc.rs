@@ -354,6 +354,28 @@ pub fn sign_read<T: DeserializeOwned>(stream: &mut impl Read) -> Result<Option<T
 mod tests {
     use super::*;
 
+    #[test]
+    fn signing_cap_includes_response_tag_and_length() {
+        // One variant byte and a three-byte postcard length at this boundary.
+        let mut frame = Vec::new();
+        sign_write(&mut frame, &SignResponse::Signature(vec![42; IPC_CAP - 4])).unwrap();
+        assert_eq!(frame.len(), 4 + IPC_CAP);
+        assert!(
+            matches!(sign_read::<SignResponse>(&mut frame.as_slice()).unwrap(),
+            Some(SignResponse::Signature(sig)) if sig.len() == IPC_CAP - 4)
+        );
+        frame.clear();
+        assert!(sign_write(&mut frame, &SignResponse::Signature(vec![42; IPC_CAP - 3])).is_err());
+        assert!(frame.is_empty());
+        let oversized = (IPC_CAP as u32 + 1).to_be_bytes();
+        assert!(
+            sign_read::<SignResponse>(&mut oversized.as_slice())
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+    }
+
     #[tokio::test]
     async fn ctrl_recv_decodes_valid_message() {
         let (a, b) = UnixSeqpacket::pair().unwrap();

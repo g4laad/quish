@@ -194,6 +194,7 @@ async fn pair_with_rotation(rotate: bool) -> (quinn::Connection, Arc<Host>, Peer
         Action::Add {
             host: name.into(),
             sha256: old.clone(),
+            minimum: Default::default(),
         }
         .apply(&path)
         .unwrap();
@@ -202,6 +203,7 @@ async fn pair_with_rotation(rotate: bool) -> (quinn::Connection, Arc<Host>, Peer
             old_sha256: old,
             new_sha256: fingerprint.clone(),
             window_secs: 300,
+            minimum: None,
         }
         .apply(&path)
         .unwrap();
@@ -252,6 +254,7 @@ async fn changed_pin_after_tls_blocks_connect_before_credentials() {
         Action::Add {
             host: "localhost:4433".into(),
             sha256: quish_proto::cert_fingerprint(b"approved instead"),
+            minimum: Default::default(),
         }
         .apply(&peer.home.path().join("known_hosts"))
         .unwrap();

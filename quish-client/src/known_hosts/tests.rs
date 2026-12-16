@@ -43,6 +43,7 @@ fn command(path: &Path, args: &[&str]) -> Result<()> {
 fn verify(path: &Path, host: &str, der: &[u8], now: u64) -> Result<Host> {
     let host = Host::new(path.to_owned(), host)?;
     host.verify(der, now, || false, |_, _| false)?;
+    host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)?;
     Ok(host)
 }
 
@@ -164,6 +165,9 @@ fn retire_requires_this_rotation_and_a_fresh_login_to_the_new_certificate() {
     let retire = ["retire", HOST, old.as_str(), new.as_str()];
     let before = Host::new(path.clone(), HOST).unwrap();
     before.verify(NEW, 0, || true, |_, _| false).unwrap();
+    before
+        .verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+        .unwrap();
     rotate(&path);
     let now = UnixTime::now().as_secs();
     let previous = verify(&path, HOST, OLD, now).unwrap();
@@ -184,6 +188,81 @@ fn retire_requires_this_rotation_and_a_fresh_login_to_the_new_certificate() {
     assert!(previous.before_login().is_err());
     assert!(verify(&path, HOST, OLD, now).is_err());
     assert_eq!(read(&path).unwrap(), format!("{HOST} {new}\n"));
+}
+
+#[test]
+fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
+    use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384, ML_DSA_65};
+    let dir = private_dir();
+    let path = dir.path().join("known_hosts");
+    let old = cert_fingerprint(OLD);
+    let new = cert_fingerprint(NEW);
+    let now = UnixTime::now().as_secs();
+    let prior = Host::new(path.clone(), HOST).unwrap();
+    prior.verify(NEW, now, || true, |_, _| false).unwrap();
+    prior.verified_signature(ECDSA_NISTP256_SHA256).unwrap();
+    command(&path, &["add", HOST, &old]).unwrap();
+    command(
+        &path,
+        &[
+            "rotate",
+            HOST,
+            &old,
+            &new,
+            "--window-secs",
+            "300",
+            "--minimum",
+            "p384",
+        ],
+    )
+    .unwrap();
+    verify(&path, HOST, OLD, UnixTime::now().as_secs()).unwrap();
+    assert!(prior.before_login().is_err());
+    let replacement = Host::new(path.clone(), HOST).unwrap();
+    replacement
+        .verify(
+            NEW,
+            UnixTime::now().as_secs(),
+            || panic!("PKI fallback"),
+            |_, _| false,
+        )
+        .unwrap();
+    assert!(replacement.before_login().is_err());
+    assert!(replacement.verified_signature(ML_DSA_65).is_err());
+    assert!(
+        replacement
+            .verified_signature(ECDSA_NISTP256_SHA256)
+            .is_err()
+    );
+    replacement
+        .verified_signature(ECDSA_NISTP384_SHA384)
+        .unwrap();
+    replacement
+        .before_login()
+        .unwrap()
+        .unwrap()
+        .confirm()
+        .unwrap();
+    command(&path, &["retire", HOST, &old, &new]).unwrap();
+    assert!(verify(&path, HOST, NEW, now).is_err());
+    assert!(
+        command(
+            &path,
+            &[
+                "rotate",
+                HOST,
+                &new,
+                &old,
+                "--window-secs",
+                "300",
+                "--minimum",
+                "classical"
+            ]
+        )
+        .is_err()
+    );
+    command(&path, &["rotate", HOST, &new, &old, "--window-secs", "300"]).unwrap();
+    assert!(verify(&path, HOST, OLD, UnixTime::now().as_secs()).is_err());
 }
 
 #[test]
@@ -209,6 +288,8 @@ fn unreadable_or_ambiguous_trust_never_falls_back_to_pki_or_prompt() {
         format!("{HOST} rotate {old} {new} 0 604801 pending"),
         format!("{HOST} rotate {old} {new} 0 10 unknown"),
         format!("{HOST} {old} extra"),
+        format!("{HOST} pq:{new}"),
+        format!("{HOST} rotate p384:{old} {new} 0 10 verified"),
     ] {
         seed(&path, contents);
         reject();

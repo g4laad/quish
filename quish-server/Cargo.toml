@@ -96,4 +96,5 @@ pam = ["quish-auth/pam"]
 [dev-dependencies]
 async-trait = "0.1.89"
 ed25519-dalek = "3"
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs_unstable"] }
 serde_json = "1.0.150"

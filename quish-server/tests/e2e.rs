@@ -480,6 +480,8 @@ fn rotation_requires_a_fresh_authenticated_login_to_the_new_certificate() {
             new,
             "--window-secs",
             "3600",
+            "--minimum",
+            "p384",
         ],
         true,
     );

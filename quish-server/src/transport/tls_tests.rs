@@ -85,7 +85,7 @@ fn either_strict_endpoint_prevents_resumption() {
     }
 }
 
-async fn connect(
+pub(crate) async fn connect(
     client: &Endpoint,
     server: &Endpoint,
 ) -> (
@@ -105,14 +105,17 @@ async fn connect(
     .unwrap()
 }
 
-fn endpoints(client: ClientConfig, server: ServerConfig) -> (Endpoint, Endpoint) {
+pub(crate) fn endpoints(client: ClientConfig, server: ServerConfig) -> (Endpoint, Endpoint) {
     let addr = "127.0.0.1:0".parse().unwrap();
     let mut endpoint = Endpoint::client(addr).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(client).unwrap(),
     )));
-    let server =
+    let mut server =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).unwrap()));
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_mtu(1200).mtu_discovery_config(None);
+    server.transport_config(Arc::new(transport));
     (endpoint, Endpoint::server(server, addr).unwrap())
 }
 
@@ -333,8 +336,7 @@ async fn classical_only_peers_fail_at_tls_before_any_channel() {
     }
 }
 
-#[tokio::test]
-async fn hybrid_quinn_reconnect_under_worker_filter() {
+pub(crate) fn sandbox_child() -> bool {
     // TSYNC affects every thread, so never install it in the parent test runner.
     const CHILD: &str = "QUISH_TEST_SECCOMP_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -348,6 +350,14 @@ async fn hybrid_quinn_reconnect_under_worker_filter() {
             .status()
             .unwrap();
         assert!(status.success(), "sandboxed handshake: {status}");
+        return false;
+    }
+    true
+}
+
+#[tokio::test]
+async fn hybrid_quinn_reconnect_under_worker_filter() {
+    if !sandbox_child() {
         return;
     }
     nix::sys::prctl::set_no_new_privs().unwrap();

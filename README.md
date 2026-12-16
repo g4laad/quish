@@ -14,8 +14,13 @@ ssh3 implementation. Linux only, both sides.
 **Upgrade client and server together.** TLS 1.3 requires hybrid `X25519MLKEM768`
 key exchange. Classical-only peers fail at transport setup, before login; there
 is no fallback, session resumption or 0-RTT. Keep the existing host key, DER
-certificate and SHA-256 pins. Host authentication remains classical, and the
-application protocol is still v2.
+certificate and SHA-256 pins. This is **hybrid key exchange with classical
+host authentication**; the application protocol is still v2. Only ECDSA
+P-256/SHA-256 and P-384/SHA-384 are offered for TLS `CertificateVerify`.
+Web PKI separately verifies the certificate path and hostname. A pinned
+certificate instead relies on its independently verified digest.
+[ML-DSA in TLS](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/) is
+still a draft and is tested only, not enabled by composite user keys.
 
 Use `RUST_LOG=quish=debug` on the client to see the verified host signature
 scheme and required key exchange after connection. Quinn does not expose the
@@ -182,11 +187,18 @@ For a planned rotation, provision a separate pair (e.g. `next.der` and
 
 ```sh
 quish known-hosts list
-quish known-hosts rotate example.org:4433 "$OLD" "$NEW" --window-secs 3600
+quish known-hosts rotate example.org:4433 "$OLD" "$NEW" --window-secs 3600 --minimum p384
 # Switch the server's --host-key to next.der and restart.
 quish user@example.org:4433 true
 quish known-hosts retire example.org:4433 "$OLD" "$NEW"
 ```
+
+Use `--minimum p384` on `add` or `rotate` only after independently confirming
+the new identity uses P-384. `known-hosts list` marks that digest `p384:`;
+pass the bare digest to commands. Unmarked pins allow either classical curve.
+The old pin keeps its own minimum during overlap. Rotations inherit the current
+minimum unless raised, and retirement preserves the replacement's minimum.
+Neither a valid Web PKI path nor a reconnect can override it.
 
 The overlap is 1–604800 seconds. Only the new pin works after the deadline;
 retirement requires a successful fresh login with it. `known-hosts list` shows

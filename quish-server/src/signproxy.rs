@@ -51,7 +51,7 @@ impl ProxySigningKey {
     }
 
     fn with_timeout(
-        mut stream: UnixStream,
+        stream: UnixStream,
         scheme: SignatureScheme,
         timeout: Duration,
     ) -> anyhow::Result<Self> {
@@ -62,8 +62,23 @@ impl ProxySigningKey {
             ),
             "unsupported host signature scheme {scheme:?}"
         );
+        Self::start(stream, scheme, timeout)
+    }
+
+    // Exercise draft TLS signatures without adding them to the production allowlist.
+    #[cfg(test)]
+    pub(crate) fn trial_mldsa65(stream: UnixStream) -> anyhow::Result<Self> {
+        Self::start(stream, SignatureScheme::ML_DSA_65, SIGN_TIMEOUT)
+    }
+
+    fn start(
+        mut stream: UnixStream,
+        scheme: SignatureScheme,
+        timeout: Duration,
+    ) -> anyhow::Result<Self> {
         // Bound both this initial read and subsequent signing round-trips.
         stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         let announced = ipc::sign_read::<u16>(&mut stream)?.context("missing signing scheme")?;
         ensure!(
             SignatureScheme::from(announced) == scheme,
@@ -133,6 +148,11 @@ impl SigningKey for ProxySigningKey {
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
+        #[cfg(test)]
+        if self.scheme == SignatureScheme::ML_DSA_65 {
+            // Same representation as rustls's AWS-LC PqdsaSigningKey.
+            return SignatureAlgorithm::Unknown(0);
+        }
         SignatureAlgorithm::ECDSA
     }
 }
@@ -188,10 +208,12 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_scheme_even_when_both_sides_agree() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
-        ipc::sign_write(&mut theirs, &u16::from(SignatureScheme::ED25519)).unwrap();
-        let err = ProxySigningKey::new(ours, SignatureScheme::ED25519).unwrap_err();
-        assert!(err.to_string().contains("unsupported"));
+        for scheme in [SignatureScheme::ED25519, SignatureScheme::ML_DSA_65] {
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            ipc::sign_write(&mut theirs, &u16::from(scheme)).unwrap();
+            let err = ProxySigningKey::new(ours, scheme).unwrap_err();
+            assert!(err.to_string().contains("unsupported"));
+        }
     }
 
     #[test]

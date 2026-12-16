@@ -94,12 +94,20 @@ impl ServerCertVerifier for Verifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         let valid = self.webpki.verify_tls13_signature(message, cert, dss)?;
-        tracing::debug!(host_signature = ?dss.scheme, "verified TLS CertificateVerify");
+        self.host
+            .verified_signature(dss.scheme)
+            .map_err(|e| rustls::Error::General(format!("{e:#}")))?;
+        tracing::debug!(host_signature = ?dss.scheme, "hybrid key exchange with classical host authentication");
         Ok(valid)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.webpki.supported_verify_schemes()
+        // The provider also supports draft TLS schemes. Do not offer those
+        // merely because a dependency update made them available.
+        vec![
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ]
     }
 }
 
@@ -194,6 +202,7 @@ mod tests {
         crate::known_hosts::Action::Add {
             host: "localhost:4433".into(),
             sha256: previous,
+            minimum: Default::default(),
         }
         .apply(&path)
         .unwrap();

@@ -1,5 +1,6 @@
 //! Certificate pins for the resolved host and port, independent of user and path.
-//! Stable entries retain the original `host:port sha256` format. A rotation is
+//! Bare digests retain the classical floor. A stricter pin prefixes its digest
+//! with the required profile, so legacy readers fail closed. A rotation is
 //! one record, so a failed update can never publish just half the trust policy.
 
 use std::{
@@ -18,6 +19,53 @@ use rustls::pki_types::{ServerName, UnixTime};
 
 const MAX_WINDOW: u64 = 7 * 24 * 60 * 60;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Minimum {
+    #[default]
+    Classical,
+    P384,
+}
+
+impl Minimum {
+    fn check(self, scheme: rustls::SignatureScheme) -> Result<()> {
+        use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384};
+        ensure!(
+            scheme == ECDSA_NISTP384_SHA384
+                || (self == Self::Classical && scheme == ECDSA_NISTP256_SHA256),
+            "host signature {scheme:?} does not meet {self:?} minimum"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Pin {
+    digest: String,
+    minimum: Minimum,
+}
+
+impl Pin {
+    fn parse(field: &str) -> Result<Self> {
+        let (minimum, digest) = match field.strip_prefix("p384:") {
+            Some(digest) => (Minimum::P384, digest),
+            None => (Minimum::Classical, field),
+        };
+        Ok(Self {
+            digest: fingerprint(digest)?,
+            minimum,
+        })
+    }
+}
+
+impl std::fmt::Display for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.minimum == Minimum::P384 {
+            f.write_str("p384:")?;
+        }
+        f.write_str(&self.digest)
+    }
+}
+
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum Action {
     /// List pins and rotations (old, new, start in Unix ns, expiry in Unix seconds, login state).
@@ -28,6 +76,9 @@ pub(crate) enum Action {
         host: String,
         #[arg(value_parser = fingerprint)]
         sha256: String,
+        /// Minimum TLS host signature for this pin.
+        #[arg(long, value_enum, default_value_t)]
+        minimum: Minimum,
     },
     /// Stage an independently verified replacement. The old pin expires at the deadline.
     Rotate {
@@ -40,6 +91,9 @@ pub(crate) enum Action {
         /// Maximum overlap in seconds (1 to 604800).
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=MAX_WINDOW))]
         window_secs: u64,
+        /// Minimum for the replacement (defaults to the current minimum).
+        #[arg(long, value_enum)]
+        minimum: Option<Minimum>,
     },
     /// Retire the old pin after a fresh successful login with the replacement.
     Retire {
@@ -70,20 +124,43 @@ impl Action {
                 }
                 Ok(())
             }
-            Self::Add { host, sha256 } => add(path, &host, sha256),
+            Self::Add {
+                host,
+                sha256,
+                minimum,
+            } => add(
+                path,
+                &host,
+                Pin {
+                    digest: sha256,
+                    minimum,
+                },
+            ),
             Self::Rotate {
                 host,
                 old_sha256,
                 new_sha256,
                 window_secs,
+                minimum,
             } => update(path, &host, |pins| {
                 let mut pins = pins.context("no pin for this host and port")?;
                 ensure!(pins.rotation.is_none(), "rotation already in progress");
-                ensure!(pins.current == old_sha256, "old fingerprint does not match");
+                ensure!(
+                    pins.current.digest == old_sha256,
+                    "old fingerprint does not match"
+                );
+                let minimum = minimum.unwrap_or(pins.current.minimum);
+                ensure!(
+                    pins.current.minimum == Minimum::Classical || minimum == pins.current.minimum,
+                    "cannot lower host assurance during rotation"
+                );
                 ensure!(new_sha256 != old_sha256, "replacement must be different");
                 let now = UNIX_EPOCH.elapsed()?;
                 pins.rotation = Some(Rotation {
-                    replacement: new_sha256,
+                    replacement: Pin {
+                        digest: new_sha256,
+                        minimum,
+                    },
                     started_ns: now.as_nanos(),
                     expires: now.as_secs() + window_secs,
                     verified: false,
@@ -98,14 +175,14 @@ impl Action {
                 let pins = pins.context("no pin for this host and port")?;
                 let rotation = pins.rotation.context("no rotation in progress")?;
                 ensure!(
-                    pins.current == old_sha256 && rotation.replacement == new_sha256,
+                    pins.current.digest == old_sha256 && rotation.replacement.digest == new_sha256,
                     "fingerprints do not match this rotation"
                 );
                 ensure!(
                     rotation.verified,
                     "a fresh successful login with the replacement certificate is required"
                 );
-                Ok(Change::Write(Pins::single(new_sha256)))
+                Ok(Change::Write(Pins::single(rotation.replacement)))
             }),
             Self::Remove { host } => update(path, &host, |pins| {
                 let Some(pins) = pins else {
@@ -166,13 +243,13 @@ fn fingerprint(input: &str) -> Result<String> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Pins {
-    current: String,
+    current: Pin,
     rotation: Option<Rotation>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Rotation {
-    replacement: String,
+    replacement: Pin,
     // Distinguish even rotations of the same pair staged in the same second.
     started_ns: u128,
     expires: u64,
@@ -186,7 +263,7 @@ impl Rotation {
 }
 
 impl Pins {
-    fn single(current: String) -> Self {
+    fn single(current: Pin) -> Self {
         Self {
             current,
             rotation: None,
@@ -196,9 +273,9 @@ impl Pins {
     fn parse(mut fields: std::str::SplitAsciiWhitespace<'_>) -> Result<Self> {
         let first = fields.next().context("missing fingerprint")?;
         let pins = if first == "rotate" {
-            let current = fingerprint(fields.next().context("missing old fingerprint")?)?;
+            let current = Pin::parse(fields.next().context("missing old fingerprint")?)?;
             let rotation = Rotation {
-                replacement: fingerprint(fields.next().context("missing new fingerprint")?)?,
+                replacement: Pin::parse(fields.next().context("missing new fingerprint")?)?,
                 started_ns: fields.next().context("missing start")?.parse()?,
                 expires: fields.next().context("missing expiry")?.parse()?,
                 verified: match fields.next() {
@@ -208,7 +285,9 @@ impl Pins {
                 },
             };
             ensure!(
-                current != rotation.replacement
+                current.digest != rotation.replacement.digest
+                    && (current.minimum == Minimum::Classical
+                        || current.minimum == rotation.replacement.minimum)
                     && (1..=MAX_WINDOW)
                         .contains(&rotation.expires.saturating_sub(rotation.start()?)),
                 "invalid rotation"
@@ -218,7 +297,7 @@ impl Pins {
                 rotation: Some(rotation),
             }
         } else {
-            Self::single(fingerprint(first)?)
+            Self::single(Pin::parse(first)?)
         };
         ensure!(fields.next().is_none(), "unexpected pin fields");
         Ok(pins)
@@ -238,23 +317,23 @@ impl Pins {
         Ok(())
     }
 
-    fn verify(&self, host: &str, fp: &str, now: u64) -> Result<()> {
+    fn verify(&self, host: &str, fp: &str, now: u64) -> Result<Minimum> {
         if let Some(r) = &self.rotation {
             ensure!(now >= r.start()?, "rotation for {host} is not yet valid");
-            if fp == r.replacement {
-                return Ok(());
+            if fp == r.replacement.digest {
+                return Ok(r.replacement.minimum);
             }
             ensure!(
-                fp != self.current || now < r.expires,
+                fp != self.current.digest || now < r.expires,
                 "old certificate pin expired for {host}"
             );
         }
         ensure!(
-            fp == self.current,
+            fp == self.current.digest,
             "host key mismatch for {host} — possible MITM; refusing to connect. \
              Verify any replacement through an independent trusted channel before rotating."
         );
-        Ok(())
+        Ok(self.current.minimum)
     }
 }
 
@@ -319,7 +398,7 @@ enum Change {
     Keep,
 }
 
-fn add(path: &Path, host: &str, fp: String) -> Result<()> {
+fn add(path: &Path, host: &str, fp: Pin) -> Result<()> {
     update(path, host, |pins| {
         ensure!(pins.is_none(), "a pin already exists for {host}");
         Ok(Change::Write(Pins::single(fp)))
@@ -378,7 +457,8 @@ pub(crate) struct Host {
 #[derive(Debug)]
 struct Approval {
     fingerprint: String,
-    pinned: bool,
+    minimum: Option<Minimum>,
+    signature: OnceLock<rustls::SignatureScheme>,
     pending: Option<Pins>,
 }
 
@@ -408,44 +488,66 @@ impl Host {
     ) -> Result<()> {
         let fp = quish_proto::cert_fingerprint(der);
         let pins = self.pins()?;
-        let pinned = if let Some(pins) = &pins {
-            pins.verify(&self.key, &fp, now)?;
-            true
+        let minimum = if let Some(pins) = &pins {
+            Some(pins.verify(&self.key, &fp, now)?)
         } else if webpki() {
-            false
+            None
         } else {
             ensure!(
                 prompt(&self.key, &fp),
                 "host key not accepted for {}",
                 self.key
             );
-            add(&self.path, &self.key, fp.clone())?;
+            add(
+                &self.path,
+                &self.key,
+                Pin {
+                    digest: fp.clone(),
+                    minimum: Minimum::Classical,
+                },
+            )?;
             eprintln!("quish: pinned new host key for {} (SHA-256 {fp})", self.key);
-            true
+            Some(Minimum::Classical)
         };
         let pending = pins.filter(|p| {
             p.rotation
                 .as_ref()
-                .is_some_and(|r| r.replacement == fp && !r.verified)
+                .is_some_and(|r| r.replacement.digest == fp && !r.verified)
         });
         self.approval
             .set(Approval {
                 fingerprint: fp,
-                pinned,
+                minimum,
+                signature: OnceLock::new(),
                 pending,
             })
             .map_err(|_| anyhow::anyhow!("host verifier reused"))
     }
 
+    /// Only called after cryptographic verification of TLS CertificateVerify.
+    pub(crate) fn verified_signature(&self, scheme: rustls::SignatureScheme) -> Result<()> {
+        let approval = self.approval.get().context("missing host verification")?;
+        approval.minimum.unwrap_or_default().check(scheme)?;
+        approval
+            .signature
+            .set(scheme)
+            .map_err(|_| anyhow::anyhow!("duplicate host signature"))
+    }
+
     pub(crate) fn before_login(&self) -> Result<Option<PendingLogin<'_>>> {
         let approval = self.approval.get().context("missing host verification")?;
+        let scheme = *approval
+            .signature
+            .get()
+            .context("missing TLS CertificateVerify")?;
         if let Some(pins) = self.pins()? {
-            pins.verify(&self.key, &approval.fingerprint, UnixTime::now().as_secs())?;
+            pins.verify(&self.key, &approval.fingerprint, UnixTime::now().as_secs())?
+                .check(scheme)?;
             if approval.pending.as_ref() == Some(&pins) {
                 return Ok(Some(PendingLogin { host: self, pins }));
             }
         } else {
-            ensure!(!approval.pinned, "host pin removed before login");
+            ensure!(approval.minimum.is_none(), "host pin removed before login");
         }
         Ok(None)
     }
