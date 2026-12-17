@@ -13,18 +13,14 @@ mod terminal;
 use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
 use clap::Parser;
 use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use quish_auth::totp::{self, Algorithm as TotpAlgorithm};
+use quish_client::Connection;
 use quish_proto::{ChannelMessage, ChannelOpen};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
-
-/// Halves of an open H3 channel stream (client side).
-pub(crate) type SendHalf = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-pub(crate) type RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 /// quish client (HTTP/3 remote shell).
 #[derive(Parser, Debug)]
@@ -634,7 +630,7 @@ async fn run(
 /// All listeners and bridges borrow the connection. Returning, including on a
 /// later bind failure or cancellation, drops them before the driver is joined.
 async fn run_forwarding(
-    conn: &connection::Connection,
+    conn: &impl Connection,
     forwards: Vec<ForwardSpec>,
     remote_forwards: Vec<RemoteForwardSpec>,
 ) -> Result<i32> {
@@ -658,7 +654,7 @@ async fn run_forwarding(
             // Listeners end cleanly only when admission stops and their bridges drain.
             bail!("login expired");
         }
-        _ = conn.closed() => bail!(conn.admission_error("connection closed while forwarding")),
+        _ = conn.closed() => bail!(conn.admission().error("connection closed while forwarding")),
         signal = tokio::signal::ctrl_c() => {
             signal.context("waiting for SIGINT")?;
             Ok(130)
@@ -668,17 +664,14 @@ async fn run_forwarding(
 
 /// Keep the control stream open and its single reader alive across data
 /// channel completions. A failed bridge does not take down the listener.
-async fn remote_forward_listen(
-    conn: &connection::Connection,
-    spec: RemoteForwardSpec,
-) -> Result<()> {
+async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) -> Result<()> {
     let open = ChannelOpen::RemoteForwardListen {
         bind: spec.bind.to_string(),
         port: spec.rport,
     };
     let (control, recv, _) = match conn.open_channel(&open).await {
         // Other listeners may already have active data bridges to drain.
-        Err(_) if conn.is_expired() => return Ok(()),
+        Err(_) if conn.admission().is_expired() => return Ok(()),
         result => result?,
     };
     info!(
@@ -687,7 +680,7 @@ async fn remote_forward_listen(
     );
 
     let lhost = spec.lhost.as_str();
-    stream::try_unfold(ChannelFrameReader::new(recv), |mut reader| async move {
+    stream::try_unfold(recv, |mut reader| async move {
         let body = reader
             .next_frame()
             .await?
@@ -698,7 +691,7 @@ async fn remote_forward_listen(
         Ok(Some((conn_ref, reader)))
     })
     .take_until(async {
-        conn.expired().await;
+        conn.admission().expired().await;
         // Release the remote port even while an accepted bridge drains.
         drop(control);
     })
@@ -713,14 +706,14 @@ async fn remote_forward_listen(
 
 /// A failed local dial leaves the server's parked socket to time out.
 async fn remote_forward_data(
-    conn: &connection::Connection,
+    conn: &impl Connection,
     lhost: &str,
     lport: u16,
     conn_ref: u64,
 ) -> Result<()> {
     let tcp = tokio::select! {
         biased;
-        _ = conn.expired() => return Ok(()),
+        _ = conn.admission().expired() => return Ok(()),
         result = TcpStream::connect((lhost, lport)) => result
             .with_context(|| format!("remote-forward: local dial to {lhost}:{lport} failed"))?,
     };
@@ -729,7 +722,7 @@ async fn remote_forward_data(
 
 /// Accept connections on one local listener; tunnel each over its own channel.
 async fn accept_loop(
-    conn: &connection::Connection,
+    conn: &impl Connection,
     listener: TcpListener,
     spec: ForwardSpec,
 ) -> Result<()> {
@@ -742,7 +735,7 @@ async fn accept_loop(
         info!(%peer, "forward connection accepted");
         Ok(Some((tcp, listener)))
     })
-    .take_until(conn.expired())
+    .take_until(conn.admission().expired())
     .try_for_each_concurrent(None, |tcp| async {
         if let Err(e) = bridge(conn, tcp, &open).await {
             warn!(error = %e, "forward connection ended");
@@ -754,15 +747,10 @@ async fn accept_loop(
 
 /// Each EOF half-closes only its destination. The dedicated receive loop stays
 /// pinned until both directions finish or an error aborts the whole bridge.
-async fn bridge(
-    conn: &connection::Connection,
-    mut tcp: TcpStream,
-    open: &ChannelOpen,
-) -> Result<()> {
-    let (mut writer, recv, _) = conn.open_channel(open).await?;
+async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) -> Result<()> {
+    let (mut writer, mut reader, _) = conn.open_channel(open).await?;
     let (mut tcp_read, mut tcp_write) = tcp.split();
     let down = async move {
-        let mut reader = ChannelFrameReader::new(recv);
         while let Some(msg) = reader.next().await? {
             let ChannelMessage::Data(data) = msg else {
                 bail!("unexpected message on forward channel");
@@ -789,56 +777,6 @@ async fn bridge(
     };
     tokio::try_join!(down, up)?;
     Ok(())
-}
-
-/// Quinn finishes a dropped send stream. Reset instead on failure or cancellation
-/// so, in particular, a local read error cannot commit a partial upload as EOF.
-struct ChannelWriter {
-    send: SendHalf,
-    finished: bool,
-}
-
-impl ChannelWriter {
-    fn new(send: SendHalf) -> Self {
-        Self {
-            send,
-            finished: false,
-        }
-    }
-
-    async fn send(&mut self, frame: &impl serde::Serialize) -> Result<()> {
-        self.send_frame(Bytes::from(quish_proto::encode(frame)?))
-            .await
-    }
-
-    async fn send_data(&mut self, data: &[u8]) -> Result<()> {
-        self.send_frame(quish_proto::DataFrame::Data(data).encode()?)
-            .await
-    }
-
-    async fn send_frame(&mut self, frame: Bytes) -> Result<()> {
-        self.send
-            .send_data(frame)
-            .await
-            .context("transport interrupted while sending channel frame")
-    }
-
-    async fn finish(&mut self) -> Result<()> {
-        self.send
-            .finish()
-            .await
-            .context("transport interrupted while finishing channel send")?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for ChannelWriter {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        }
-    }
 }
 
 /// Read one chunk for a Data frame. Only a successful zero-length read is EOF.
@@ -872,66 +810,6 @@ async fn write_chunk(
         match writer.flush().await {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             result => return result,
-        }
-    }
-}
-
-/// Reassembles length-prefixed frames off an H3 recv half.
-struct ChannelFrameReader {
-    recv: RecvHalf,
-    decoder: quish_proto::FrameDecoder,
-}
-
-impl ChannelFrameReader {
-    fn new(recv: RecvHalf) -> Self {
-        Self {
-            recv,
-            decoder: quish_proto::FrameDecoder::default(),
-        }
-    }
-
-    /// Next decoded [`ChannelMessage`], or `None` at clean end of stream.
-    async fn next(&mut self) -> Result<Option<ChannelMessage>> {
-        match self.next_frame().await? {
-            Some(body) => Ok(Some(
-                quish_proto::decode::<ChannelMessage>(&body)
-                    .context("protocol error: invalid channel message")?,
-            )),
-            None => Ok(None),
-        }
-    }
-
-    /// Next raw frame body, or `None` at clean end of stream. Callers decode it
-    /// into the type their channel carries (data channels: [`ChannelMessage`];
-    /// a remote-forward control channel: [`quish_proto::AcceptedSignal`]).
-    async fn next_frame(&mut self) -> Result<Option<Bytes>> {
-        loop {
-            if let Some(body) = self
-                .decoder
-                .next_frame()
-                .context("protocol error: invalid frame")?
-            {
-                return Ok(Some(body));
-            }
-            match self
-                .recv
-                .recv_data()
-                .await
-                .context("transport interrupted while receiving channel data")?
-            {
-                Some(chunk) => self.decoder.feed(chunk),
-                None => {
-                    self.decoder
-                        .finish()
-                        .context("protocol error: truncated frame")?;
-                    // DATA may also end at trailers; wait for the actual stream FIN.
-                    self.recv
-                        .recv_trailers()
-                        .await
-                        .context("transport interrupted while finishing channel receive")?;
-                    return Ok(None);
-                }
-            }
         }
     }
 }

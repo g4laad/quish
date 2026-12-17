@@ -237,12 +237,23 @@ impl Peer {
     }
 }
 
+async fn run_h3(
+    transport: Transport,
+    host: Arc<Host>,
+    request: Request<()>,
+    authorization: HeaderValue,
+    operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
+) -> Result<i32> {
+    let driver = Driver::authenticate(transport, host, request, authorization).await?;
+    driver.run(operation).await
+}
+
 /// Private loopback CA and ephemeral endpoints; no process-wide TOFU or auth state.
-async fn pair() -> (quinn::Connection, Arc<Host>, Peer) {
+async fn pair() -> (Transport, Arc<Host>, Peer) {
     pair_with_rotation(false).await
 }
 
-async fn pair_with_rotation(rotate: bool) -> (quinn::Connection, Arc<Host>, Peer) {
+async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
@@ -292,7 +303,7 @@ async fn pair_with_rotation(rotate: bool) -> (quinn::Connection, Arc<Host>, Peer
     let connect = client
         .connect(server.local_addr().unwrap(), "localhost")
         .unwrap();
-    let (client, transport) = tokio::join!(connect, async {
+    let (connection, transport) = tokio::join!(connect, async {
         server.accept().await.unwrap().await.unwrap()
     });
     let requests = h3::server::builder()
@@ -301,7 +312,10 @@ async fn pair_with_rotation(rotate: bool) -> (quinn::Connection, Arc<Host>, Peer
         .await
         .unwrap();
     (
-        client.unwrap(),
+        Transport {
+            _endpoint: client,
+            transport: connection.unwrap(),
+        },
         host,
         Peer {
             transport,
@@ -515,7 +529,7 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
                     .open_channel(&ChannelOpen::RemoteForwardData { conn_ref })
                     .await?;
                 writer.finish().await?;
-                assert!(recv.recv_data().await?.is_none());
+                assert!(recv.next().await?.is_none());
                 Ok::<_, anyhow::Error>(())
             };
             tokio::try_join!(channel(11), channel(22))?;
@@ -568,6 +582,116 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
         let (result, ()) = tokio::join!(client, server);
         assert_eq!(result.unwrap(), 0);
         peer.retire().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
+    use quish_proto::ChannelMessage;
+
+    timeout(DEADLINE, async {
+        for relayed in [false, true] {
+            let (socket, host, mut peer) = pair().await;
+            async fn operations(conn: &impl Connection) -> Result<()> {
+                let open = ChannelOpen::Exec {
+                    command: "cat".into(),
+                };
+                let (mut abandoned, first, _) = conn.open_channel(&open).await?;
+                let (mut sibling, mut output, caps) = conn.open_channel(&open).await?;
+                assert!(caps.exec_stdin_eof);
+                sibling.send(&ChannelMessage::StdinEof).await?;
+                assert_eq!(output.next().await?, Some(ChannelMessage::Data(vec![42])));
+                abandoned.cancel();
+                drop(first);
+                sibling
+                    .send(&ChannelMessage::Signal(quish_proto::Signal::Int))
+                    .await?;
+                sibling.finish().await?;
+                assert_eq!(output.next().await?, Some(ChannelMessage::ExitStatus(37)));
+                assert!(output.next().await?.is_none());
+                let (mut last, mut response, _) = conn.open_channel(&open).await?;
+                last.finish().await?;
+                assert!(response.next().await?.is_none());
+                Ok(())
+            }
+            let client = async {
+                let driver = Driver::authenticate(socket, host, request(), authorization())
+                    .await
+                    .unwrap();
+                let direct = driver.channels();
+                if relayed {
+                    use futures_util::{StreamExt, stream};
+                    let (relay, opens) = quish_client::Relay::new(direct.admission().clone());
+                    let service = stream::unfold(opens, |mut opens| async move {
+                        opens.recv().await.map(|request| (request, opens))
+                    })
+                    .for_each_concurrent(None, |request| async move {
+                        request.serve(direct).await.unwrap();
+                    });
+                    let foreground = async move { operations(&relay).await.unwrap() };
+                    tokio::join!(service, foreground);
+                } else {
+                    operations(direct).await.unwrap();
+                }
+                driver.shutdown().await.unwrap();
+            };
+            let server = async {
+                peer.login(None).await;
+                let accept = async |peer: &mut Peer| {
+                    let mut stream = peer.channel().await;
+                    stream
+                        .send_response(
+                            Response::builder()
+                                .header(quish_proto::HEADER_CAPABILITIES, "exec-stdin-eof")
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(stream.recv_data().await.unwrap().is_some());
+                    stream
+                };
+                let mut first = accept(&mut peer).await;
+                let mut sibling = accept(&mut peer).await;
+                let frame = |msg| Bytes::from(quish_proto::encode(&msg).unwrap());
+                let mut decoder = quish_proto::FrameDecoder::default();
+                for msg in [
+                    ChannelMessage::StdinEof,
+                    ChannelMessage::Signal(quish_proto::Signal::Int),
+                ] {
+                    let body = loop {
+                        if let Some(body) = decoder.next_frame().unwrap() {
+                            break body;
+                        }
+                        decoder.feed(sibling.recv_data().await.unwrap().unwrap());
+                    };
+                    assert_eq!(quish_proto::decode::<ChannelMessage>(&body).unwrap(), msg);
+                    if matches!(msg, ChannelMessage::StdinEof) {
+                        sibling
+                            .send_data(frame(ChannelMessage::Data(vec![42])))
+                            .await
+                            .unwrap();
+                        assert!(
+                            first.recv_data().await.is_err(),
+                            "cancellation must reset, not FIN"
+                        );
+                    }
+                }
+                assert!(sibling.recv_data().await.unwrap().is_none());
+                sibling
+                    .send_data(frame(ChannelMessage::ExitStatus(37)))
+                    .await
+                    .unwrap();
+                sibling.finish().await.unwrap();
+                let mut last = accept(&mut peer).await;
+                assert!(last.recv_data().await.unwrap().is_none());
+                last.finish().await.unwrap();
+                peer.expect_clean_close().await;
+            };
+            tokio::join!(client, server);
+        }
     })
     .await
     .unwrap();

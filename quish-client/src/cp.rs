@@ -18,7 +18,8 @@ use tokio::task::spawn_blocking;
 use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen};
 
-use crate::connection::{self, Connection};
+use crate::connection;
+use quish_client::Connection;
 
 mod progress;
 use progress::Progress;
@@ -346,7 +347,7 @@ impl Walk {
 
 /// Download `remote` to `final_path` without exposing partial contents.
 async fn download_one(
-    conn: &Connection,
+    conn: &impl Connection,
     remote: &str,
     final_path: &std::path::Path,
     progress: &mut Progress,
@@ -354,7 +355,7 @@ async fn download_one(
     let open = ChannelOpen::ReadFile {
         path: remote.to_string(),
     };
-    let (mut writer, recv, _) = conn
+    let (mut writer, mut reader, _) = conn
         .open_channel(&open)
         .await
         .with_context(|| format!("opening remote download {remote:?}"))?;
@@ -363,7 +364,6 @@ async fn download_one(
         .await
         .with_context(|| format!("requesting download {remote:?}"))?;
 
-    let mut reader = crate::ChannelFrameReader::new(recv);
     progress.start("download", remote, None);
     let code = receive_download(
         async || {
@@ -445,7 +445,7 @@ fn write_download(file: &mut impl Write, mut rx: mpsc::Receiver<Download>) -> Re
 /// Upload the regular file `local` to `remote`, sending its mode (`& 0o777`) in
 /// the `WriteFile` open and streaming its bytes as 32 KiB `Data` frames.
 async fn upload_one(
-    conn: &Connection,
+    conn: &impl Connection,
     local: PathBuf,
     remote: &str,
     progress: &mut Progress,
@@ -469,7 +469,7 @@ async fn upload_one(
         path: remote.to_string(),
         mode,
     };
-    let (mut writer, recv, _) = conn
+    let (mut writer, mut reader, _) = conn
         .open_channel(&open)
         .await
         .with_context(|| format!("opening remote upload {remote:?}"))?;
@@ -508,7 +508,6 @@ async fn upload_one(
         || format!("upload outcome unknown for {remote:?}; check the destination before retrying");
     progress.awaiting_publication = true;
     writer.finish().await.with_context(unknown)?;
-    let mut reader = crate::ChannelFrameReader::new(recv);
     let code = receive_transfer(async || reader.next().await, None)
         .await
         .with_context(unknown)?;
@@ -519,16 +518,15 @@ async fn upload_one(
 
 /// Create the single remote directory `remote` (mode `& 0o777`); the client
 /// creates parents first, so this never needs `mkdir -p`.
-async fn mkdir_one(conn: &Connection, remote: &str, mode: u32) -> Result<i32> {
+async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32) -> Result<i32> {
     let open = ChannelOpen::MkDir {
         path: remote.to_string(),
         mode,
     };
     let context = || format!("remote mkdir {remote:?}");
-    let (mut writer, recv, _) = conn.open_channel(&open).await.with_context(context)?;
+    let (mut writer, mut reader, _) = conn.open_channel(&open).await.with_context(context)?;
     writer.finish().await.with_context(context)?;
 
-    let mut reader = crate::ChannelFrameReader::new(recv);
     receive_transfer(async || reader.next().await, None)
         .await
         .with_context(context)
@@ -537,7 +535,7 @@ async fn mkdir_one(conn: &Connection, remote: &str, mode: u32) -> Result<i32> {
 
 /// A later traversal failure does not roll back earlier files.
 async fn upload_tree(
-    conn: &Connection,
+    conn: &impl Connection,
     local_root: PathBuf,
     remote_root: &str,
     root_mode: u32,

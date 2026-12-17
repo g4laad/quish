@@ -7,102 +7,155 @@ use bytes::Bytes;
 use h3::ext::Protocol;
 use http::{HeaderValue, Request, StatusCode};
 use quish_proto::{Capabilities, ChannelOpen};
-use tokio::{sync::watch, time::Instant};
+use tokio::{task::JoinSet, time::Instant};
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{ChannelWriter, RecvHalf, Target, connect, known_hosts::Host};
+use crate::{Target, connect, known_hosts::Host};
+use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection};
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
-/// Only constructed after login. The template contains no credentials.
-pub(crate) struct Connection {
+struct Transport {
+    _endpoint: quinn::Endpoint,
     transport: quinn::Connection,
+}
+
+/// The sole owner. Operations borrow `channels`, never the shutdown handle.
+pub(crate) struct Driver {
+    channels: Direct,
+    task: JoinSet<h3::error::ConnectionError>,
+}
+
+pub(crate) struct Direct {
+    socket: Transport,
     requests: Requests,
     request: Request<()>,
-    // A 410 can arrive before our local timer. Wake all forward listeners
-    // without cancelling the bridges they have already opened.
-    deadline: watch::Sender<Instant>,
-    earliest_expiry: Instant,
+    admission: Admission,
 }
 
 /// Resolve and connect once, then run all channels within the driver's lifetime.
 pub(crate) async fn run(
     target: &Target,
     identity: Option<&Path>,
-    operation: impl AsyncFnOnce(&Connection) -> Result<i32>,
+    operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
 ) -> Result<i32> {
-    let host_key = socket_target(&target.host, target.port);
-    let addr = tokio::net::lookup_host(&host_key)
+    Driver::connect(target, identity)
+        .await?
+        .run(operation)
         .await
-        .context("resolving host")?
-        .next()
-        .with_context(|| format!("no address for {host_key}"))?;
-    let uri = format!("https://{host_key}{}", target.path);
-    let host = Arc::new(Host::for_target(&host_key)?);
-    let endpoint = connect::endpoint(host.clone())?;
-    let started = std::time::Instant::now();
-    let transport = endpoint
-        .connect(addr, &target.host)
-        .context("starting connection")?
-        .await
-        .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
-        .with_context(|| format!("transport connection to {addr} failed"))?;
-    if tracing::enabled!(tracing::Level::DEBUG) {
-        // Snapshot Quinn before H3 starts. These are UDP payload counters,
-        // including retransmissions, not a count of TLS message bytes.
-        let elapsed = started.elapsed();
-        let stats = transport.stats();
-        tracing::debug!(
-            required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(),
-            handshake_us = elapsed.as_micros(),
-            udp_tx_bytes = stats.udp_tx.bytes,
-            udp_rx_bytes = stats.udp_rx.bytes,
-            "TLS policy satisfied"
-        );
-    }
-    info!(%addr, "connected");
-
-    let request = build_connect_request(uri)?;
-    let authorization = build_authorization(&target.user, identity, &transport)?;
-    run_h3(transport, host, request, authorization, operation).await
 }
 
-async fn run_h3(
-    transport: quinn::Connection,
-    host: Arc<Host>,
-    request: Request<()>,
-    authorization: HeaderValue,
-    operation: impl AsyncFnOnce(&Connection) -> Result<i32>,
-) -> Result<i32> {
-    let (mut driver, mut requests) = h3::client::builder()
-        .enable_extended_connect(true)
-        .build::<_, _, Bytes>(h3_quinn::Connection::new(transport.clone()))
-        .await
-        .context("h3 handshake")?;
-    // Dropping the last SendRequest wakes wait_idle with H3_NO_ERROR. Move the
-    // owner into the operation branch so even an early `?` releases it before
-    // the join. Cancelling the scope drops both futures; no task can detach.
-    let (closed, result) = tokio::join!(
-        biased;
-        driver.wait_idle(),
-        async move {
-            let (earliest_expiry, deadline) = login(&mut requests, &host, &request, authorization).await?;
-            let connection = Connection {
+impl Driver {
+    pub(crate) async fn connect(target: &Target, identity: Option<&Path>) -> Result<Self> {
+        let host_key = socket_target(&target.host, target.port);
+        let addr = tokio::net::lookup_host(&host_key)
+            .await
+            .context("resolving host")?
+            .next()
+            .with_context(|| format!("no address for {host_key}"))?;
+        let uri = format!("https://{host_key}{}", target.path);
+        let host = Arc::new(Host::for_target(&host_key)?);
+        let endpoint = connect::endpoint(host.clone())?;
+        let started = std::time::Instant::now();
+        let transport = endpoint
+            .connect(addr, &target.host)
+            .context("starting connection")?
+            .await
+            .inspect_err(|_| {
+                tracing::debug!(failure_category = "transport", "QUIC handshake failed")
+            })
+            .with_context(|| format!("transport connection to {addr} failed"))?;
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            // Snapshot Quinn before H3 starts. These are UDP payload counters,
+            // including retransmissions, not a count of TLS message bytes.
+            let elapsed = started.elapsed();
+            let stats = transport.stats();
+            tracing::debug!(
+                required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(),
+                handshake_us = elapsed.as_micros(),
+                udp_tx_bytes = stats.udp_tx.bytes,
+                udp_rx_bytes = stats.udp_rx.bytes,
+                "TLS policy satisfied"
+            );
+        }
+        info!(%addr, "connected");
+
+        let request = build_connect_request(uri)?;
+        let authorization = build_authorization(&target.user, identity, &transport)?;
+        Self::authenticate(
+            Transport {
+                _endpoint: endpoint,
                 transport,
+            },
+            host,
+            request,
+            authorization,
+        )
+        .await
+    }
+
+    async fn authenticate(
+        socket: Transport,
+        host: Arc<Host>,
+        request: Request<()>,
+        authorization: HeaderValue,
+    ) -> Result<Self> {
+        let (mut driver, mut requests) = h3::client::builder()
+            .enable_extended_connect(true)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(socket.transport.clone()))
+            .await
+            .context("h3 handshake")?;
+        // JoinSet aborts the driver if the owner is cancelled, including mid-login.
+        let mut task = JoinSet::new();
+        task.spawn(async move { driver.wait_idle().await });
+        let (earliest, deadline) = match login(&mut requests, &host, &request, authorization).await
+        {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                drop(requests);
+                let _ = task.join_next().await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            channels: Direct {
+                socket,
                 requests,
                 request,
-                deadline: watch::Sender::new(deadline),
-                earliest_expiry,
-            };
-            operation(&connection).await
-        },
-    );
-    let status = result?;
-    if status == 0 && !closed.is_h3_no_error() {
-        return Err(closed).context("connection driver failed");
+                admission: Admission::new(earliest, deadline),
+            },
+            task,
+        })
     }
-    Ok(status)
+
+    pub(crate) fn channels(&self) -> &Direct {
+        &self.channels
+    }
+
+    async fn run(self, operation: impl AsyncFnOnce(&Direct) -> Result<i32>) -> Result<i32> {
+        let result = operation(self.channels()).await;
+        let closed = self.shutdown().await;
+        let status = result?;
+        if status == 0 {
+            closed?;
+        }
+        Ok(status)
+    }
+
+    pub(crate) async fn shutdown(self) -> Result<()> {
+        let Self { channels, mut task } = self;
+        // The last SendRequest wakes wait_idle. Keep the endpoint through the join.
+        drop(channels.requests);
+        let closed = task
+            .join_next()
+            .await
+            .context("missing connection driver")??;
+        if !closed.is_h3_no_error() {
+            return Err(closed).context("connection driver failed");
+        }
+        Ok(())
+    }
 }
 
 /// The server measured the remaining lifetime sometime between sending the
@@ -184,48 +237,23 @@ fn login_lifetime(headers: &http::HeaderMap) -> Result<Duration> {
         .context("missing or invalid login lifetime")
 }
 
-impl Connection {
-    /// Idle local listeners have no stream on which to observe disconnection.
-    pub(crate) async fn closed(&self) {
-        self.transport.closed().await;
+impl Connection for Direct {
+    async fn closed(&self) {
+        self.socket.transport.closed().await;
     }
 
-    pub(crate) fn is_expired(&self) -> bool {
-        Instant::now() >= *self.deadline.borrow()
-    }
-
-    /// Stop accepting new forwards on expiry, not the existing data pumps.
-    pub(crate) async fn expired(&self) {
-        let mut changes = self.deadline.subscribe();
-        let deadline = *changes.borrow_and_update();
-        if Instant::now() < deadline {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {},
-                _ = changes.changed() => {},
-            }
-        }
-    }
-
-    pub(crate) fn admission_error(&self, interrupted: &'static str) -> &'static str {
-        let now = Instant::now();
-        if now >= self.earliest_expiry || now >= *self.deadline.borrow() {
-            "login expired"
-        } else {
-            interrupted
-        }
+    fn admission(&self) -> &Admission {
+        &self.admission
     }
 
     /// Negotiate before sending the opening frame. In particular, a peer
     /// without transactional uploads could truncate on seeing WriteFile.
-    pub(crate) async fn open_channel(
-        &self,
-        open: &ChannelOpen,
-    ) -> Result<(ChannelWriter, RecvHalf, Capabilities)> {
+    async fn open_channel(&self, open: &ChannelOpen) -> Result<Channel> {
         let requested = Capabilities {
             upload_end: matches!(open, ChannelOpen::WriteFile { .. }),
             exec_stdin_eof: matches!(open, ChannelOpen::Exec { .. }),
         };
-        ensure!(!self.is_expired(), "login expired");
+        ensure!(!self.admission.is_expired(), "login expired");
         let req = channel_request(&self.request, requested);
         let mut stream = self
             .requests
@@ -233,24 +261,29 @@ impl Connection {
             .send_request(req)
             .await
             .with_context(|| {
-                self.admission_error("transport interrupted while sending channel CONNECT")
+                self.admission
+                    .error("transport interrupted while sending channel CONNECT")
             })?;
         let resp = stream.recv_response().await.with_context(|| {
-            self.admission_error("transport interrupted awaiting channel response")
+            self.admission
+                .error("transport interrupted awaiting channel response")
         })?;
         match resp.status() {
             StatusCode::OK => {}
             StatusCode::GONE => {
-                self.deadline.send_replace(Instant::now());
+                self.admission.expire();
                 bail!("login expired");
             }
             s => bail!("server rejected channel: HTTP {s}"),
         }
         let caps = negotiate(requested, resp.headers())?;
         let (send, recv) = stream.split();
-        let mut writer = ChannelWriter::new(send);
-        writer.send(open).await.context("sending ChannelOpen")?;
-        Ok((writer, recv, caps))
+        let mut writer = ChannelWriter::direct(send);
+        writer
+            .send(open)
+            .await
+            .context("sending ChannelOpen; outcome unknown")?;
+        Ok((writer, ChannelReader::direct(recv), caps))
     }
 }
 

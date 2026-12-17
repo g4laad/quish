@@ -1,7 +1,7 @@
 //! Client channel pump: forward local stdin ⇄ remote channel frames, with raw
 //! terminal mode + resize for interactive shells.
 //!
-//! Cancel-safety: neither the H3 `recv_data` nor `std::io::stdin` reads are
+//! Cancel-safety: neither channel frame reads nor `std::io::stdin` reads are
 //! `select!`ed directly — each has a dedicated reader feeding an mpsc the pump
 //! selects over (both mpsc `recv` and `Signal::recv` are cancel-safe).
 
@@ -14,7 +14,7 @@ use tokio::io::{stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::{ChannelFrameReader, RecvHalf, connection::Connection};
+use quish_client::{ChannelReader, Connection};
 
 /// Current terminal size, or `(80, 24)` if stdin isn't a tty.
 pub fn winsize() -> (u16, u16) {
@@ -57,7 +57,7 @@ impl Drop for RawMode {
 
 /// Send the opening frame, then pump the channel through `ExitStatus` and
 /// clean FIN. Only shell channels enable raw mode and SIGWINCH resize.
-pub async fn run_channel(conn: &Connection, open: ChannelOpen) -> Result<i32> {
+pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
     let (mut writer, recv, caps) = conn.open_channel(&open).await?;
     let interactive = matches!(open, ChannelOpen::Shell { .. });
     let _raw = interactive.then(RawMode::enable);
@@ -103,14 +103,14 @@ pub async fn run_channel(conn: &Connection, open: ChannelOpen) -> Result<i32> {
                     }
                 }
             },
-            _ = recv_sig(&mut winch), if !writer.finished => {
+            _ = recv_sig(&mut winch), if !writer.finished() => {
                 let (cols, rows) = winsize();
                 writer.send(&ChannelMessage::Resize { cols, rows }).await?;
             },
-            _ = recv_sig(&mut sigint), if !writer.finished => {
+            _ = recv_sig(&mut sigint), if !writer.finished() => {
                 writer.send(&ChannelMessage::Signal(quish_proto::Signal::Int)).await?;
             }
-            _ = recv_sig(&mut sigquit), if !writer.finished => {
+            _ = recv_sig(&mut sigquit), if !writer.finished() => {
                 writer.send(&ChannelMessage::Signal(quish_proto::Signal::Quit)).await?;
             }
         }
@@ -155,8 +155,7 @@ async fn recv_output(
 }
 
 /// Only a validated status (including FIN) can complete the channel.
-async fn read_output(recv: RecvHalf, tx: mpsc::Sender<Result<ChannelMessage>>) {
-    let mut reader = ChannelFrameReader::new(recv);
+async fn read_output(mut reader: ChannelReader, tx: mpsc::Sender<Result<ChannelMessage>>) {
     loop {
         let msg = crate::validate_output(reader.next().await, reader.next()).await;
         let done = matches!(msg, Err(_) | Ok(ChannelMessage::ExitStatus(_)));
