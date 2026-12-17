@@ -218,9 +218,13 @@ impl MonitorClient {
             challenge_answer: answer.cloned(),
         };
         match self.exchange(req, permit).await?.0 {
-            Response::Authenticated(remaining) => {
-                Ok(AuthOutcome::Allow(tokio::time::Instant::now() + remaining))
-            }
+            Response::Authenticated {
+                account_header,
+                remaining,
+            } => Ok(AuthOutcome::Allow {
+                account_header,
+                deadline: tokio::time::Instant::now() + remaining,
+            }),
             Response::Challenge { challenge } => Ok(AuthOutcome::Challenge(challenge)),
             _ => Ok(AuthOutcome::Deny),
         }

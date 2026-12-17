@@ -23,12 +23,16 @@ pub(crate) struct ClientConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Defaults {
+    #[serde(flatten)]
+    pub mux: crate::mux::Options,
     pub identity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostBlock {
+    #[serde(flatten)]
+    pub mux: crate::mux::Options,
     pub host: String,
     pub port: Option<u16>,
     pub user: Option<String>,

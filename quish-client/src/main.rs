@@ -8,6 +8,7 @@ mod connect;
 mod connection;
 mod cp;
 mod known_hosts;
+mod mux;
 mod terminal;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -36,6 +37,8 @@ struct Args {
 struct ConnectArgs {
     /// Target as `[user@]host[:port][/path]`.
     target: Option<String>,
+    #[command(flatten)]
+    mux: mux::Options,
 
     /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Without a configured key,
     /// password auth is used (prompted, or read from `QUISH_PASSWORD`).
@@ -61,6 +64,11 @@ struct ConnectArgs {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
+    /// Manage local shared logins without opening a network connection.
+    Control {
+        #[command(subcommand)]
+        action: mux::Control,
+    },
     /// Manage SHA-256 pins of the complete DER server certificate.
     KnownHosts {
         #[command(subcommand)]
@@ -119,7 +127,7 @@ enum TotpAction {
 }
 
 /// Parsed connection target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Target {
     pub(crate) user: String,
     pub(crate) host: String,
@@ -141,8 +149,8 @@ pub(crate) struct RawTarget {
 
 fn parse_target(s: &str) -> Result<RawTarget> {
     let (user, rest) = match s.split_once('@') {
-        Some((u, r)) => (Some(u.to_string()), r),
-        None => (None, s),
+        Some((u, r)) if !u.contains('/') => (Some(u.to_string()), r),
+        _ => (None, s),
     };
     // Path is everything from the first '/'; the rest is host[:port].
     let (hostport, path) = match rest.split_once('/') {
@@ -508,6 +516,9 @@ fn run_totp(action: TotpAction) -> Result<()> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-master")) {
+        std::process::exit(i32::from(mux::master().is_err()));
+    }
     if let Err(error) = cli() {
         eprintln!("quish: {error:#}");
         std::process::exit(1);
@@ -529,6 +540,7 @@ fn cli() -> Result<()> {
     let args = Args::parse();
 
     match args.action {
+        Some(Command::Control { action }) => return action.run(),
         Some(Command::KnownHosts { action }) => return action.run(),
         Some(Command::Cp(a)) => {
             let code = tokio::runtime::Builder::new_multi_thread()
@@ -556,6 +568,7 @@ fn cli() -> Result<()> {
         .context("a target ([user@]host[:port]) is required")?;
     let cfg = config::load()?;
     let raw = parse_target(&target_str)?;
+    let options = args.connect.mux.resolve(&raw.host, &cfg);
     let resolved = resolve_target(raw, &cfg);
 
     // CLI `-L`/`-R` append to the block's lists (both apply; ssh semantics).
@@ -579,6 +592,7 @@ fn cli() -> Result<()> {
         .block_on(run(
             resolved.target,
             identity,
+            options,
             args.connect.command,
             local_forward,
             remote_forward,
@@ -592,6 +606,7 @@ fn cli() -> Result<()> {
 async fn run(
     target: Target,
     identity: Option<std::path::PathBuf>,
+    options: mux::Options,
     command: Vec<String>,
     local_forwards: Vec<String>,
     remote_forwards: Vec<String>,
@@ -606,7 +621,7 @@ async fn run(
         .map(|s| parse_remote_forward(s))
         .collect::<Result<Vec<_>>>()?;
 
-    connection::run(&target, identity.as_deref(), async |conn| {
+    mux::run(&target, identity.as_deref(), options, async |conn| {
         if !forwards.is_empty() || !remote_forwards.is_empty() {
             return run_forwarding(conn, forwards, remote_forwards).await;
         }
@@ -1008,6 +1023,7 @@ mod tests {
         config::HostBlock {
             host: host.into(),
             port: None,
+            mux: Default::default(),
             user: None,
             path: None,
             identity: None,

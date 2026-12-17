@@ -107,6 +107,16 @@ pub fn sign_token(
     BASE64_STANDARD.encode(postcard::to_stdvec(&token).expect("token encodes"))
 }
 
+/// Fingerprint the actual signing identity, not its filename, comment or
+/// independently replaceable `.pub` sidecar.
+pub fn identity_fingerprint(pem: &[u8]) -> anyhow::Result<String> {
+    let key = ssh_key::PrivateKey::from_openssh(pem)?;
+    Ok(key
+        .public_key()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string())
+}
+
 /// Load an OpenSSH private key and mint a token bound
 /// to `binding` for `username`, timestamped now.
 pub fn build_token(

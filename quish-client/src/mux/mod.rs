@@ -1,0 +1,374 @@
+//! Local login selection. Only a verified absence can reach bootstrap.
+mod bootstrap;
+mod control;
+mod relay;
+mod runtime;
+mod service;
+mod wire;
+
+use crate::{
+    Target,
+    config::ClientConfig,
+    connection::{Direct, Driver},
+};
+use anyhow::{Context, Result, bail, ensure};
+pub(crate) use bootstrap::{approve, challenge, master};
+pub(crate) use control::Control;
+use quish_client::{Admission, Channel, Connection};
+use runtime::Runtime;
+use serde::{Deserialize, Serialize};
+use std::{path::Path, time::Duration};
+use tokio::{
+    io::AsyncReadExt,
+    net::UnixStream,
+    time::{Instant, timeout},
+};
+use wire::{Reply, Request};
+use zeroize::Zeroizing;
+
+const STARTUP: Duration = Duration::from_secs(120);
+const HANDSHAKE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    #[default]
+    No,
+    Auto,
+    Require,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "String")]
+struct Persist(Duration);
+impl TryFrom<String> for Persist {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+impl std::str::FromStr for Persist {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const ERROR: &str = "expected 0 or a duration in s, m or h (maximum 24h)";
+        if value == "0" {
+            return Ok(Self(Duration::ZERO));
+        }
+        let factor = match value.as_bytes().last() {
+            Some(b's') => 1,
+            Some(b'm') => 60,
+            Some(b'h') => 3600,
+            _ => return Err(ERROR),
+        };
+        let digits = &value[..value.len() - 1];
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ERROR);
+        }
+        let seconds = digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(factor))
+            .filter(|n| *n <= 86400)
+            .ok_or(ERROR)?;
+        Ok(Self(Duration::from_secs(seconds)))
+    }
+}
+
+#[derive(Debug, Default, clap::Args, Deserialize)]
+pub(crate) struct Options {
+    /// Share a live login with processes of this UID. Default: no. Require never starts one.
+    #[arg(long, value_enum)]
+    control_master: Option<Mode>,
+    /// Starter's idle timeout (0, 30s, 10m, 1h; maximum 24h).
+    #[arg(long)]
+    control_persist: Option<Persist>,
+    /// Non-secret OIDC account label required for sharing bearer logins.
+    #[arg(long)]
+    oidc_profile: Option<String>,
+}
+impl Options {
+    pub(crate) fn resolve(&self, alias: &str, cfg: &ClientConfig) -> Self {
+        let host = cfg.hosts.get(alias).map(|h| &h.mux);
+        let defaults = &cfg.defaults.mux;
+        Self {
+            control_master: self
+                .control_master
+                .or_else(|| host?.control_master)
+                .or(defaults.control_master),
+            control_persist: self
+                .control_persist
+                .or_else(|| host?.control_persist)
+                .or(defaults.control_persist),
+            oidc_profile: self
+                .oidc_profile
+                .as_ref()
+                .or_else(|| host?.oidc_profile.as_ref())
+                .or(defaults.oidc_profile.as_ref())
+                .cloned(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Method {
+    Password,
+    Key(String),
+    Oidc(String),
+}
+impl Method {
+    fn select(identity: Option<&Path>, profile: Option<String>) -> Result<Self> {
+        if std::env::var("QUISH_OIDC_TOKEN")
+            .map(Zeroizing::new)
+            .is_ok_and(|v| !v.is_empty())
+        {
+            return Ok(Self::Oidc(profile.unwrap_or_default()));
+        }
+        match identity {
+            Some(path) => Ok(Self::Key(quish_auth::pubkey::identity_fingerprint(
+                &Zeroizing::new(std::fs::read(path).context("reading identity")?),
+            )?)),
+            None => Ok(Self::Password),
+        }
+    }
+    fn shareable(&self) -> bool {
+        !matches!(self, Self::Oidc(p) if p.trim().is_empty())
+    }
+    fn id(&self, target: &Target) -> Result<String> {
+        ensure!(self.shareable(), "sharing OIDC requires --oidc-profile");
+        let scope = crate::known_hosts::known_hosts_path()?;
+        ensure!(
+            scope.is_absolute(),
+            "shared logins require an absolute HOME"
+        );
+        // Postcard strings and slices are length-prefixed. Never resolve hostnames to IPs here.
+        let context = (
+            "quish-mux-v1",
+            rustix::process::geteuid().as_raw(),
+            target,
+            scope.as_os_str().as_encoded_bytes(),
+            self,
+            quish_proto::PROTOCOL_VERSION,
+            "h3/tls13/X25519MLKEM768/pin-or-webpki-v1",
+        );
+        use sha2::{Digest, Sha256};
+        Ok(quish_proto::lowercase_hex(&Sha256::digest(
+            postcard::to_stdvec(&context)?,
+        )))
+    }
+}
+
+pub(crate) enum Credentials<'a> {
+    Foreground(Option<&'a Path>),
+    Bootstrap(&'a Method),
+}
+
+pub(crate) enum Kind {
+    Password,
+    Key,
+    Oidc,
+}
+
+impl Credentials<'_> {
+    pub(crate) fn read(&self, user: &str) -> Result<(Kind, Zeroizing<Vec<u8>>)> {
+        match self {
+            Self::Bootstrap(method) => {
+                let secret = bootstrap::secret()?;
+                let kind = match method {
+                    Method::Password => Kind::Password,
+                    Method::Oidc(_) => Kind::Oidc,
+                    Method::Key(fingerprint) => {
+                        ensure!(
+                            quish_auth::pubkey::identity_fingerprint(&secret)? == *fingerprint,
+                            "identity changed during login"
+                        );
+                        Kind::Key
+                    }
+                };
+                Ok((kind, secret))
+            }
+            Self::Foreground(identity) => {
+                if let Ok(token) = std::env::var("QUISH_OIDC_TOKEN")
+                    && !token.is_empty()
+                {
+                    return Ok((Kind::Oidc, Zeroizing::new(token.into_bytes())));
+                }
+                if let Some(path) = identity {
+                    return Ok((
+                        Kind::Key,
+                        Zeroizing::new(std::fs::read(path).context("reading identity")?),
+                    ));
+                }
+                let password = std::env::var("QUISH_PASSWORD")
+                    .or_else(|_| rpassword::prompt_password(format!("{user}'s password: ")))?;
+                Ok((Kind::Password, Zeroizing::new(password.into_bytes())))
+            }
+        }
+    }
+}
+
+pub(crate) enum Session<'a> {
+    Direct(&'a Direct),
+    Shared(&'a relay::Shared),
+}
+impl Connection for Session<'_> {
+    async fn closed(&self) {
+        match self {
+            Self::Direct(c) => c.closed().await,
+            Self::Shared(c) => c.closed().await,
+        }
+    }
+    fn admission(&self) -> &Admission {
+        match self {
+            Self::Direct(c) => c.admission(),
+            Self::Shared(c) => c.admission(),
+        }
+    }
+    async fn open_channel(&self, open: &quish_proto::ChannelOpen) -> Result<Channel> {
+        match self {
+            Self::Direct(c) => c.open_channel(open).await,
+            Self::Shared(c) => c.open_channel(open).await,
+        }
+    }
+}
+
+pub(crate) async fn run(
+    target: &Target,
+    identity: Option<&Path>,
+    options: Options,
+    operation: impl AsyncFnOnce(&Session<'_>) -> Result<i32>,
+) -> Result<i32> {
+    let mode = options.control_master.unwrap_or_default();
+    let method = (mode != Mode::No)
+        .then(|| Method::select(identity, options.oidc_profile))
+        .transpose()?;
+    let Some(method) = method.filter(|m| mode == Mode::Require || m.shareable()) else {
+        let (driver, _) = Driver::connect(target, Credentials::Foreground(identity)).await?;
+        return driver
+            .run(async |direct| operation(&Session::Direct(direct)).await)
+            .await;
+    };
+    let id = method.id(target)?;
+    let runtime = Runtime::open()?;
+    let persist = options.control_persist.map_or(Duration::ZERO, |p| p.0);
+    let (mut lease, token, lifetime) = timeout(STARTUP, async {
+        let mut lease = acquire(&runtime, &id, mode, target, &method, identity, persist).await?;
+        wire::send(&mut lease, &Request::Attach(id.clone())).await?;
+        match wire::recv(&mut lease).await? {
+            Reply::Attached(token, lifetime) => Ok((lease, token, lifetime)),
+            Reply::Untrusted => bail!("shared host trust changed; refusing attachment"),
+            _ => bail!("master refused attachment"),
+        }
+    })
+    .await
+    .context("master startup timed out")??;
+    let deadline = Instant::now()
+        .checked_add(lifetime)
+        .context("invalid admission lifetime")?;
+    let (closed, rx) = tokio::sync::watch::channel(false);
+    let shared = relay::Shared::new(
+        Admission::new(deadline, deadline),
+        move || {
+            let runtime = runtime.clone();
+            let id = id.clone();
+            Box::pin(async move {
+                timeout(HANDSHAKE, async {
+                    let mut socket = runtime.connect(&id).await?.context("master disappeared")?;
+                    wire::send(&mut socket, &Request::Channel(token)).await?;
+                    ensure!(
+                        matches!(wire::recv(&mut socket).await?, Reply::Ok),
+                        "lease rejected"
+                    );
+                    Ok(socket)
+                })
+                .await?
+            })
+        },
+        rx,
+    );
+    let monitor = async {
+        let _ = lease.read_u8().await;
+        closed.send_replace(true);
+    };
+    let session = Session::Shared(&shared);
+    let work = operation(&session);
+    tokio::pin!(work);
+    tokio::select! { result = &mut work => result, _ = monitor => work.await }
+}
+
+async fn acquire(
+    runtime: &Runtime,
+    id: &str,
+    mode: Mode,
+    target: &Target,
+    method: &Method,
+    identity: Option<&Path>,
+    persist: Duration,
+) -> Result<UnixStream> {
+    if let Some(stream) = runtime.connect(id).await? {
+        return Ok(stream);
+    }
+    ensure!(mode == Mode::Auto, "no ready master");
+    if let Some(lock) = runtime.try_lock(id)? {
+        if let Some(stream) = runtime.connect(id).await? {
+            return Ok(stream);
+        }
+        return bootstrap::start(lock, target, method, identity, persist).await;
+    }
+    // Never elect a second starter after observing an election in progress.
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(stream) = runtime.connect(id).await? {
+            return Ok(stream);
+        }
+        ensure!(runtime.try_lock(id)?.is_none(), "master startup failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_persistence() {
+        for (text, secs) in [
+            ("0", 0),
+            ("30s", 30),
+            ("10m", 600),
+            ("1h", 3600),
+            ("24h", 86400),
+        ] {
+            assert_eq!(text.parse::<Persist>().unwrap().0.as_secs(), secs);
+        }
+        for invalid in [
+            "",
+            "s",
+            "+1m",
+            "-1h",
+            "1",
+            "25h",
+            "1.5h",
+            "18446744073709551615h",
+        ] {
+            assert!(invalid.parse::<Persist>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn scoped_ids_follow_resolved_ipv6_authority_not_alias() {
+        let cfg = toml::from_str("[hosts.work]\nhost='::1'\nport=4422\npath='/x@y'\nuser='alice'")
+            .unwrap();
+        let id = |s: &str| {
+            Method::Password
+                .id(&crate::resolve_target(crate::parse_target(s).unwrap(), &cfg).target)
+                .unwrap()
+        };
+        assert_eq!(id("work"), id("alice@[::1]:4422/x@y"));
+        for other in [
+            "bob@work",
+            "work:4433",
+            "work/other",
+            "alice@localhost:4422/x@y",
+        ] {
+            assert_ne!(id("work"), id(other));
+        }
+    }
+}

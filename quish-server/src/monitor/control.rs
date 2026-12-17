@@ -358,9 +358,12 @@ impl State {
                 let Some(deadline) = admission_deadline(lifetime, expires_at) else {
                     return Response::Denied;
                 };
-                slot.insert(Login { user, deadline });
+                let login = slot.insert(Login { user, deadline });
                 info!(%conn_id, "authenticated");
-                Response::Authenticated(deadline.saturating_duration_since(Instant::now()))
+                Response::Authenticated {
+                    account_header: quish_proto::account_header(&login.user),
+                    remaining: deadline.saturating_duration_since(Instant::now()),
+                }
             }
             Verdict::Challenge { state, prompts } => {
                 let token = state.token.clone();
@@ -580,7 +583,8 @@ mod tests {
         let final_verdict = registry.verdict(Some(&header), &conn).await;
         assert!(matches!(
             state.finish_auth(1, final_verdict, LIFETIME),
-            Response::Authenticated(_)
+            Response::Authenticated { account_header, .. }
+                if account_header == quish_proto::account_header("alice")
         ));
         let relogin = registry
             .verdict(
@@ -635,14 +639,19 @@ mod tests {
                 assert!(matches!(client.admit(2).await.unwrap(), Admission::Denied));
                 assert!(matches!(
                     call(&client, round(true)).await,
-                    Response::Authenticated(_)
+                    Response::Authenticated { account_header, .. }
+                        if account_header == quish_proto::account_header("verified")
                 ));
                 assert!(matches!(call(&client, round(true)).await, Response::Denied));
                 assert!(matches!(client.admit(2).await.unwrap(), Admission::Allowed));
                 gate.release.notify_one();
             };
             let (held, ()) = tokio::join!(call(&client, auth(1)), control);
-            assert!(matches!(held, Response::Authenticated(_)));
+            assert!(matches!(
+                held,
+                Response::Authenticated { account_header, .. }
+                    if account_header == quish_proto::account_header("late")
+            ));
         })
         .await;
     }
@@ -677,8 +686,13 @@ mod tests {
                 client.authenticate(1, Some("Basic dTpw"), None, &conn),
                 race
             );
-            assert!(matches!(login.unwrap(), AuthOutcome::Allow(deadline)
-                if deadline > Instant::now() && deadline <= Instant::now() + LIFETIME));
+            assert!(matches!(
+                login.unwrap(),
+                AuthOutcome::Allow { account_header, deadline }
+                    if account_header == quish_proto::account_header("late")
+                        && deadline > Instant::now()
+                        && deadline <= Instant::now() + LIFETIME
+            ));
             assert!(matches!(call(&client, auth(1)).await, Response::Denied));
             assert!(matches!(client.admit(1).await.unwrap(), Admission::Allowed));
             client.close(1).await;
@@ -739,7 +753,7 @@ mod tests {
         let verdict = allow(SystemTime::now() + cap);
         assert!(matches!(
             st.finish_auth(1, verdict, LIFETIME),
-            Response::Authenticated(remaining) if !remaining.is_zero() && remaining <= cap
+            Response::Authenticated { remaining, .. } if !remaining.is_zero() && remaining <= cap
         ));
         st.logins.get_mut(&1).unwrap().deadline = Instant::now();
         let (monitor, worker) = UnixSeqpacket::pair().unwrap();

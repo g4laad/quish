@@ -28,6 +28,9 @@ pub const PURPOSE_CHANNEL: &str = "channel";
 /// Successful login response: remaining channel admission time in milliseconds.
 pub const HEADER_LIFETIME_MS: &str = "quish-lifetime-ms";
 
+/// Successful login response: authenticated account, encoded by [`account_header`].
+pub const HEADER_ACCOUNT: &str = "quish-account";
+
 /// Comma-separated tokens requested on CONNECT and echoed only on success.
 pub const HEADER_CAPABILITIES: &str = "quish-capabilities";
 pub const CAP_UPLOAD_END: &str = "upload-end";
@@ -86,13 +89,21 @@ pub const CHANNEL_BINDING_LEN: usize = 32;
 /// here (identical bytes in, identical string out).
 pub fn cert_fingerprint(cert_der: &[u8]) -> String {
     use sha2::{Digest, Sha256};
+    lowercase_hex(&Sha256::digest(cert_der))
+}
+
+/// Lowercase hex of the account's exact UTF-8 bytes for [`HEADER_ACCOUNT`].
+pub fn account_header(user: &str) -> String {
+    lowercase_hex(user.as_bytes())
+}
+
+pub fn lowercase_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    Sha256::digest(cert_der)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(value, "{byte:02x}");
+    }
+    value
 }
 
 /// HTTP header carrying credentials (`Basic ` password / `Bearer ` pubkey token).
@@ -442,6 +453,11 @@ mod tests {
         assert_eq!(len, frame.len() - LEN_PREFIX);
         let got: ChannelMessage = decode(&frame[LEN_PREFIX..]).unwrap();
         assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn account_header_preserves_utf8_and_case() {
+        assert_eq!(account_header("Zoë"), "5a6fc3ab");
     }
 
     #[test]

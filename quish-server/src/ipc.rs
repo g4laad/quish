@@ -161,7 +161,7 @@ pub(crate) const WAIT_LIMIT: usize = 128;
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub enum Request {
     /// Verify a connection's `Authorization`. The monitor binds the resulting
-    /// identity to `conn_id`; the worker learns the remaining lifetime, not the user.
+    /// identity to `conn_id`; subsequent requests never supply an account.
     Authenticate {
         conn_id: u64,
         authorization: Option<String>,
@@ -214,8 +214,12 @@ pub enum Request {
 /// Control-channel response (monitor → worker).
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub enum Response {
-    /// Login committed; remaining time for admitting new channels.
-    Authenticated(std::time::Duration),
+    /// Login committed. Relay the account header; only the monitor's stored
+    /// identity authorizes subsequent requests.
+    Authenticated {
+        account_header: String,
+        remaining: std::time::Duration,
+    },
     /// The connection may open a channel.
     Admitted,
     /// Authentication failed or no login has been committed.

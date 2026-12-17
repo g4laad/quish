@@ -350,6 +350,38 @@ Precedence: CLI flags beat the host block, which beats `[defaults]`, which
 beats the built-in default; forwards append (the block's `-L`/`-R` lists plus
 any given on the CLI both apply).
 
+### Sharing a login (Linux)
+
+Set `control_master = "auto"` and `control_persist = "10m"` in `[defaults]`
+or a host block to reuse one authenticated connection across commands and
+`quish cp`. The corresponding `--control-master` and `--control-persist`
+flags override configuration. `no` (default) forces a fresh login; `require`
+uses only an existing master and never prompts. The starter sets the idle
+timeout (`0` by default, or seconds/minutes/hours such as `30s`, `10m`, `1h`,
+maximum `24h`). Sharing needs a private mode-0700 `$XDG_RUNTIME_DIR`.
+
+**Any process with your local UID can use a live login.** Leave sharing off
+for sensitive accounts or shared UIDs. A nonempty `QUISH_OIDC_TOKEN` wins
+over an identity, which wins over password authentication. Set a distinct
+non-secret `oidc_profile` (`--oidc-profile`) per OIDC account; without one,
+`auto` connects directly and `require` fails. A shared login must match the
+requested remote user. Reuse checks the current host trust and selected public
+key, but does **not** validate a new password or bearer token. Removing a key
+or changing a password does not terminate an existing login.
+
+```sh
+quish --control-master auto --control-persist 10m prod uptime
+quish cp --control-master require report prod:/tmp/report
+quish control check prod
+quish control stop prod      # drain active invocations
+quish control exit prod      # revoke immediately
+quish control list           # local IDs, no credentials or paths
+quish control exit --id ID   # works after changing identity or host trust
+```
+
+Server login expiry still limits new channels, including later files in a
+copy or new forwarded connections. Failed operations are not replayed.
+
 ## File transfer
 
 `quish cp` copies files and folders to or from a server, scp-style. Exactly one of

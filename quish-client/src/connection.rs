@@ -1,6 +1,6 @@
 //! One QUIC connection and its HTTP/3 driver. Only login handles credentials.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -11,7 +11,11 @@ use tokio::{task::JoinSet, time::Instant};
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Target, connect, known_hosts::Host};
+use crate::{
+    Target, connect,
+    known_hosts::Host,
+    mux::{self, Kind},
+};
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection};
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -34,20 +38,12 @@ pub(crate) struct Direct {
     admission: Admission,
 }
 
-/// Resolve and connect once, then run all channels within the driver's lifetime.
-pub(crate) async fn run(
-    target: &Target,
-    identity: Option<&Path>,
-    operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
-) -> Result<i32> {
-    Driver::connect(target, identity)
-        .await?
-        .run(operation)
-        .await
-}
-
 impl Driver {
-    pub(crate) async fn connect(target: &Target, identity: Option<&Path>) -> Result<Self> {
+    pub(crate) async fn connect(
+        target: &Target,
+        credentials: mux::Credentials<'_>,
+    ) -> Result<(Self, Arc<Host>)> {
+        let shared = matches!(credentials, mux::Credentials::Bootstrap(_));
         let host_key = socket_target(&target.host, target.port);
         let addr = tokio::net::lookup_host(&host_key)
             .await
@@ -56,6 +52,9 @@ impl Driver {
             .with_context(|| format!("no address for {host_key}"))?;
         let uri = format!("https://{host_key}{}", target.path);
         let host = Arc::new(Host::for_target(&host_key)?);
+        if shared {
+            host.set_approval(mux::approve)?;
+        }
         let endpoint = connect::endpoint(host.clone())?;
         let started = std::time::Instant::now();
         let transport = endpoint
@@ -82,24 +81,27 @@ impl Driver {
         info!(%addr, "connected");
 
         let request = build_connect_request(uri)?;
-        let authorization = build_authorization(&target.user, identity, &transport)?;
-        Self::authenticate(
+        let authorization = build_authorization(&target.user, credentials, &transport)?;
+        let driver = Self::authenticate(
             Transport {
                 _endpoint: endpoint,
                 transport,
             },
-            host,
+            &host,
             request,
             authorization,
+            shared.then_some(target.user.as_str()),
         )
-        .await
+        .await?;
+        Ok((driver, host))
     }
 
     async fn authenticate(
         socket: Transport,
-        host: Arc<Host>,
+        host: &Host,
         request: Request<()>,
         authorization: HeaderValue,
+        shared_user: Option<&str>,
     ) -> Result<Self> {
         let (mut driver, mut requests) = h3::client::builder()
             .enable_extended_connect(true)
@@ -109,15 +111,15 @@ impl Driver {
         // JoinSet aborts the driver if the owner is cancelled, including mid-login.
         let mut task = JoinSet::new();
         task.spawn(async move { driver.wait_idle().await });
-        let (earliest, deadline) = match login(&mut requests, &host, &request, authorization).await
-        {
-            Ok(bounds) => bounds,
-            Err(error) => {
-                drop(requests);
-                let _ = task.join_next().await;
-                return Err(error);
-            }
-        };
+        let (earliest, deadline) =
+            match login(&mut requests, host, &request, authorization, shared_user).await {
+                Ok(bounds) => bounds,
+                Err(error) => {
+                    drop(requests);
+                    let _ = task.join_next().await;
+                    return Err(error);
+                }
+            };
         Ok(Self {
             channels: Direct {
                 socket,
@@ -133,7 +135,10 @@ impl Driver {
         &self.channels
     }
 
-    async fn run(self, operation: impl AsyncFnOnce(&Direct) -> Result<i32>) -> Result<i32> {
+    pub(crate) async fn run(
+        self,
+        operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
+    ) -> Result<i32> {
         let result = operation(self.channels()).await;
         let closed = self.shutdown().await;
         let status = result?;
@@ -166,6 +171,7 @@ async fn login(
     host: &Host,
     base: &Request<()>,
     authorization: HeaderValue,
+    shared_user: Option<&str>,
 ) -> Result<(Instant, Instant)> {
     let mut answer = None;
     for round in 0..=MAX_CHALLENGE_ROUNDS {
@@ -195,6 +201,13 @@ async fn login(
         }
         match resp.status() {
             StatusCode::OK => {
+                if let Some(user) = shared_user {
+                    ensure!(
+                        single_header(resp.headers(), quish_proto::HEADER_ACCOUNT)
+                            == Some(quish_proto::account_header(user).as_str()),
+                        "authenticated account does not match shared login"
+                    );
+                }
                 let lifetime = login_lifetime(resp.headers())?;
                 let deadline = received
                     .checked_add(lifetime)
@@ -209,7 +222,13 @@ async fn login(
                 let challenge = single_header(resp.headers(), quish_proto::HEADER_CHALLENGE)
                     .and_then(quish_proto::decode_challenge)
                     .ok_or_else(authentication_failed)?;
-                answer = Some(build_challenge_answer(challenge, read_prompt)?);
+                answer = Some(build_challenge_answer(challenge, |prompt| {
+                    if shared_user.is_some() {
+                        mux::challenge(prompt)
+                    } else {
+                        read_prompt(prompt)
+                    }
+                })?);
             }
             StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
             StatusCode::UPGRADE_REQUIRED => bail!(
@@ -303,36 +322,24 @@ fn socket_target(host: &str, port: u16) -> String {
 
 fn build_authorization(
     user: &str,
-    identity: Option<&Path>,
+    credentials: mux::Credentials<'_>,
     transport: &quinn::Connection,
 ) -> Result<HeaderValue> {
-    // An OIDC bearer token takes precedence over pubkey and password auth.
-    if let Ok(token) = std::env::var("QUISH_OIDC_TOKEN")
-        && !token.is_empty()
-    {
-        return sensitive(quish_auth::bearer_header(&Zeroizing::new(token)));
-    }
-    match identity {
-        Some(path) => {
+    let (kind, secret) = credentials.read(user)?;
+    match kind {
+        Kind::Oidc => sensitive(quish_auth::bearer_header(std::str::from_utf8(&secret)?)),
+        Kind::Key => {
             let mut binding = Zeroizing::new([0u8; quish_proto::CHANNEL_BINDING_LEN]);
             transport
                 .export_keying_material(&mut binding[..], quish_proto::CHANNEL_BINDING_LABEL, &[])
                 .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
-            let key = Zeroizing::new(
-                std::fs::read(path)
-                    .with_context(|| format!("reading identity {}", path.display()))?,
-            );
-            let token = Zeroizing::new(quish_auth::pubkey::build_token(&key, user, &binding)?);
+            let token = Zeroizing::new(quish_auth::pubkey::build_token(&secret, user, &binding)?);
             sensitive(quish_auth::bearer_header(&token))
         }
-        None => {
-            let password = match std::env::var("QUISH_PASSWORD") {
-                Ok(p) => p,
-                Err(_) => rpassword::prompt_password(format!("{user}'s password: "))
-                    .context("reading password")?,
-            };
-            sensitive(quish_auth::basic_header(user, &Zeroizing::new(password)))
-        }
+        Kind::Password => sensitive(quish_auth::basic_header(
+            user,
+            std::str::from_utf8(&secret)?,
+        )),
     }
 }
 
@@ -429,7 +436,7 @@ fn build_challenge_answer(
     sensitive(encoded?)
 }
 
-fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
+pub(crate) fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
     if let Ok(v) = std::env::var("QUISH_TOTP") {
         return Ok(v);
     }

@@ -26,8 +26,11 @@ pub(crate) mod tls_tests;
 
 /// Outcome of one authentication attempt as the transport presents it.
 pub(crate) enum AuthOutcome {
-    /// Absolute deadline for opening new channels.
-    Allow(Instant),
+    Allow {
+        account_header: String,
+        /// Absolute deadline for opening new channels.
+        deadline: Instant,
+    },
     /// Terminal failure: an identical `401`, floored to the constant-time delay.
     Deny,
     /// A further factor is needed: reply `401` + challenge header and keep the
@@ -217,10 +220,14 @@ impl Backend {
                     authorization
                 };
                 match registry.authenticate(authorization, &conn).await {
-                    Verdict::Allow { expires_at, .. } => {
-                        admission_deadline(*admission_lifetime, expires_at)
-                            .map_or(AuthOutcome::Deny, AuthOutcome::Allow)
-                    }
+                    Verdict::Allow { user, expires_at } => admission_deadline(
+                        *admission_lifetime,
+                        expires_at,
+                    )
+                    .map_or(AuthOutcome::Deny, |deadline| AuthOutcome::Allow {
+                        account_header: quish_proto::account_header(&user),
+                        deadline,
+                    }),
                     Verdict::Challenge { state, prompts } => {
                         let token = state.token.clone();
                         challenges.insert(conn_id, state);
@@ -527,7 +534,7 @@ impl Connection {
             ),
         )
         .await;
-        if !matches!(outcome, Ok(AuthOutcome::Allow(_))) {
+        if !matches!(outcome, Ok(AuthOutcome::Allow { .. })) {
             sleep_until(started + self.backend.fail_delay()).await;
         }
         match outcome {
@@ -549,7 +556,10 @@ impl Connection {
                 respond_challenge(&mut stream, &challenge).await?;
                 stream.finish().await.map_err(Into::into)
             }
-            Ok(AuthOutcome::Allow(deadline)) => {
+            Ok(AuthOutcome::Allow {
+                account_header,
+                deadline,
+            }) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.as_millis() == 0 {
                     let result = self.deny(stream).await;
@@ -559,6 +569,7 @@ impl Connection {
                 let result = async {
                     let response = Response::builder()
                         .status(StatusCode::OK)
+                        .header(quish_proto::HEADER_ACCOUNT, account_header)
                         .header(
                             quish_proto::HEADER_LIFETIME_MS,
                             remaining.as_millis().to_string(),

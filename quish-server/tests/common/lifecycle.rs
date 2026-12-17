@@ -182,7 +182,9 @@ impl Client {
 
     pub(super) async fn connect(addr: SocketAddr, pin: &str) -> Self {
         let client = Self::dial(addr, pin).await;
-        client.login(super::lifecycle_auth()).await;
+        client
+            .login(super::lifecycle_auth(), super::test_user())
+            .await;
         client
     }
 
@@ -200,9 +202,21 @@ impl Client {
         empty_response(stream).await
     }
 
-    pub(super) async fn login(&self, authorization: String) -> Duration {
+    pub(super) async fn login(
+        &self,
+        authorization: String,
+        expected_user: impl AsRef<str>,
+    ) -> Duration {
         let response = self.exchange(self.login_request(authorization)).await;
         assert_eq!(response.status(), StatusCode::OK);
+        let accounts = response.headers().get_all(quish_proto::HEADER_ACCOUNT);
+        let mut values = accounts.iter();
+        let account = values.next().expect("missing authenticated account");
+        assert_eq!(
+            account.to_str().unwrap(),
+            quish_proto::account_header(expected_user.as_ref())
+        );
+        assert!(values.next().is_none(), "duplicate authenticated account");
         let lifetimes = response.headers().get_all(quish_proto::HEADER_LIFETIME_MS);
         let mut values = lifetimes.iter();
         let value = values
@@ -415,10 +429,9 @@ async fn failed_login_does_not_admit_channels() {
         let server = lifecycle_server();
         let client = Client::dial(server.addr, &server.fingerprint).await;
         let request = client.login_request(quish_auth::basic_header("nonexistent", "wrong"));
-        assert_eq!(
-            client.exchange(request).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
+        let response = client.exchange(request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(quish_proto::HEADER_ACCOUNT));
         client.expect_unauthorized_channel().await;
     })
     .await;
@@ -471,7 +484,9 @@ async fn expired_login_drains_existing_command_then_closes() {
     bounded(async {
         let server = super::lifecycle_server_with_args(&["--admission-lifetime-secs", "1"]);
         let mut client = Client::dial(server.addr, &server.fingerprint).await;
-        let lifetime = client.login(super::lifecycle_auth()).await;
+        let lifetime = client
+            .login(super::lifecycle_auth(), super::test_user())
+            .await;
         assert!(
             lifetime <= Duration::from_secs(1),
             "advertised {lifetime:?}"

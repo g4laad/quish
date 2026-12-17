@@ -244,7 +244,7 @@ async fn run_h3(
     authorization: HeaderValue,
     operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
 ) -> Result<i32> {
-    let driver = Driver::authenticate(transport, host, request, authorization).await?;
+    let driver = Driver::authenticate(transport, &host, request, authorization, None).await?;
     driver.run(operation).await
 }
 
@@ -617,7 +617,7 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                 Ok(())
             }
             let client = async {
-                let driver = Driver::authenticate(socket, host, request(), authorization())
+                let driver = Driver::authenticate(socket, &host, request(), authorization(), None)
                     .await
                     .unwrap();
                 let direct = driver.channels();

@@ -53,6 +53,8 @@ fn extract_fingerprint(line: &str) -> Option<String> {
 /// A running dev-mode `quishd`, killed on drop so no daemon leaks if a test
 /// panics.
 struct DevServer {
+    handshakes: std::sync::Arc<AtomicU32>,
+    logins: std::sync::Arc<AtomicU32>,
     child: Child,
     addr: SocketAddr,
     fingerprint: String,
@@ -109,6 +111,10 @@ impl DevServer {
         let mut child = cmd.spawn().expect("spawn quishd");
 
         let stdout = child.stdout.take().expect("piped stdout");
+        let handshakes = std::sync::Arc::new(AtomicU32::new(0));
+        let logins = std::sync::Arc::new(AtomicU32::new(0));
+        let connections = handshakes.clone();
+        let authenticated = logins.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -118,6 +124,12 @@ impl DevServer {
                     Ok(l) => l,
                     Err(_) => break,
                 };
+                if line.contains("connection established") {
+                    connections.fetch_add(1, Ordering::Relaxed);
+                }
+                if line.contains("quish session authenticated") {
+                    authenticated.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(fp) = extract_fingerprint(&line) {
                     fingerprint = Some(fp);
                 }
@@ -145,6 +157,8 @@ impl DevServer {
 
         DevServer {
             child,
+            handshakes,
+            logins,
             addr,
             fingerprint,
         }
@@ -153,6 +167,8 @@ impl DevServer {
 
 #[path = "common/lifecycle.rs"]
 mod lifecycle;
+#[path = "common/mux.rs"]
+mod mux;
 #[path = "common/network.rs"]
 mod network;
 
@@ -163,16 +179,20 @@ async fn reconnect_with_loss_and_1200_byte_udp_payloads() {
     network::reconnect(server.addr, &server.fingerprint, "testuser", "anything").await;
 }
 
+fn test_user() -> &'static str {
+    "testuser"
+}
+
 fn lifecycle_server() -> DevServer {
-    DevServer::start("testuser")
+    DevServer::start(test_user())
 }
 
 fn lifecycle_server_with_args(args: &[&str]) -> DevServer {
-    DevServer::start_with_args("testuser", args)
+    DevServer::start_with_args(test_user(), args)
 }
 
 fn lifecycle_auth() -> String {
-    quish_auth::basic_header("testuser", "anything")
+    quish_auth::basic_header(test_user(), "anything")
 }
 
 impl DevServer {
@@ -712,7 +732,7 @@ async fn lifecycle_key_login_outlives_the_proof_for_exec_and_copy() {
                 &key, "testuser", &binding, issued,
             ))
         };
-        client.login(proof(&client)).await;
+        client.login(proof(&client), "testuser").await;
         client.sibling().await;
         let stale_at = UNIX_EPOCH + Duration::from_secs(issued + 601);
         if let Ok(remaining) = stale_at.duration_since(SystemTime::now()) {
@@ -1101,6 +1121,7 @@ async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
         let mut login = owner.login_request(lifecycle_auth());
         let response = owner.exchange(login.clone()).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(quish_proto::HEADER_ACCOUNT));
         let challenge =
             quish_proto::decode_challenge(response.headers()[HEADER_CHALLENGE].to_str().unwrap())
                 .unwrap();
@@ -1120,7 +1141,14 @@ async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
         assert_eq!(foreign.status(), StatusCode::UNAUTHORIZED);
         assert!(!foreign.headers().contains_key(HEADER_CHALLENGE));
         stranger.expect_unauthorized_channel().await;
-        assert_eq!(owner.exchange(login.clone()).await.status(), StatusCode::OK);
+        let success = owner.exchange(login.clone()).await;
+        assert_eq!(success.status(), StatusCode::OK);
+        assert_eq!(
+            success.headers()[quish_proto::HEADER_ACCOUNT]
+                .to_str()
+                .unwrap(),
+            quish_proto::account_header(test_user())
+        );
         let replay = owner.exchange(login).await;
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
         assert!(!replay.headers().contains_key(HEADER_CHALLENGE));
@@ -1579,7 +1607,7 @@ async fn lifecycle_oidc_expiry_caps_admission_and_drains_existing_work() {
                 .unwrap()
         };
         let before = remaining();
-        let lifetime = client.login(quish_auth::bearer_header(&token)).await;
+        let lifetime = client.login(quish_auth::bearer_header(&token), &user).await;
         let after = remaining();
         assert!(
             lifetime <= before + Duration::from_millis(1)

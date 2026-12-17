@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, FrameDecoder};
 use tokio::{
+    io::AsyncWriteExt,
+    net::unix::{OwnedReadHalf, OwnedWriteHalf},
     sync::{mpsc, oneshot, watch},
     time::Instant,
 };
@@ -40,6 +42,12 @@ impl Admission {
         Instant::now() >= *self.deadline.borrow()
     }
 
+    pub fn remaining(&self) -> std::time::Duration {
+        self.deadline
+            .borrow()
+            .saturating_duration_since(Instant::now())
+    }
+
     pub async fn expired(&self) {
         let mut changes = self.deadline.subscribe();
         let deadline = *changes.borrow_and_update();
@@ -66,6 +74,7 @@ type RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 enum Output {
     Direct(Box<SendHalf>),
     Relay(mpsc::Sender<Option<Bytes>>, oneshot::Sender<()>),
+    Unix(Option<OwnedWriteHalf>),
 }
 
 pub struct ChannelWriter {
@@ -107,6 +116,14 @@ impl ChannelWriter {
                 .send(Some(frame))
                 .await
                 .context("relay interrupted while sending channel frame"),
+            Output::Unix(slot) => {
+                // A cancelled write may have sent a partial frame. Close the
+                // socket direction rather than appending a reset to its body.
+                let mut stream = slot.take().context("interrupted local channel write")?;
+                stream.write_all(&frame).await?;
+                *slot = Some(stream);
+                Ok(())
+            }
         }
     }
 
@@ -124,6 +141,12 @@ impl ChannelWriter {
                 .send(None)
                 .await
                 .context("relay interrupted while finishing channel send")?,
+            Output::Unix(slot) => {
+                let mut stream = slot.take().context("interrupted local channel write")?;
+                stream.write_u32(local::FIN).await?;
+                // Keep the socket alive until the reader also goes away.
+                stream.forget();
+            }
         }
         self.output = None;
         Ok(())
@@ -138,7 +161,17 @@ impl ChannelWriter {
             Some(Output::Relay(_, cancel)) => {
                 let _ = cancel.send(());
             }
-            None => {}
+            Some(Output::Unix(Some(stream))) => {
+                // Drop cannot wait for capacity. A short write or a full
+                // socket closes the channel without ever signalling FIN.
+                if matches!(
+                    stream.try_write(&local::RESET.to_be_bytes()),
+                    Ok(quish_proto::LEN_PREFIX)
+                ) {
+                    stream.forget();
+                }
+            }
+            Some(Output::Unix(None)) | None => {}
         }
     }
 }
@@ -152,6 +185,7 @@ impl Drop for ChannelWriter {
 enum Input {
     Direct(RecvHalf, FrameDecoder),
     Relay(mpsc::Receiver<Result<Option<Bytes>>>),
+    Unix(OwnedReadHalf),
 }
 
 /// Dropping the reader stops just this receive direction. Keep one dedicated
@@ -179,6 +213,14 @@ impl ChannelReader {
                 .recv()
                 .await
                 .context("relay lost before FIN; outcome unknown")?,
+            Input::Unix(stream) => match local::read(stream)
+                .await
+                .context("relay lost before FIN; outcome unknown")?
+            {
+                local::Frame::Data(frame) => Ok(Some(frame.slice(quish_proto::LEN_PREFIX..))),
+                local::Frame::Fin => Ok(None),
+                local::Frame::Reset => anyhow::bail!("remote channel reset; outcome unknown"),
+            },
             Input::Direct(recv, decoder) => loop {
                 if let Some(body) = decoder
                     .next_frame()
@@ -205,6 +247,56 @@ impl ChannelReader {
                 }
             },
         }
+    }
+}
+
+/// Per-channel Unix socket framing. Ordinary frames retain their quish prefix;
+/// two lengths that cannot encode a channel message mark directional shutdown.
+/// Socket EOF is never a clean FIN.
+pub mod local {
+    use anyhow::Result;
+    use bytes::Bytes;
+    use quish_proto::{Capabilities, LEN_PREFIX, parse_len};
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt},
+        net::UnixStream,
+    };
+
+    use super::{Channel, ChannelReader, ChannelWriter, Input, Output};
+
+    pub const FIN: u32 = 0;
+    pub const RESET: u32 = u32::MAX;
+
+    pub enum Frame {
+        Data(Bytes),
+        Fin,
+        Reset,
+    }
+
+    pub fn channel(stream: UnixStream, caps: Capabilities) -> Channel {
+        let (rx, tx) = stream.into_split();
+        (
+            ChannelWriter {
+                output: Some(Output::Unix(Some(tx))),
+            },
+            ChannelReader(Input::Unix(rx)),
+            caps,
+        )
+    }
+
+    /// Keep the prefix so the master can pass a complete frame directly to H3.
+    pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
+        let len = match stream.read_u32().await? {
+            FIN => return Ok(Frame::Fin),
+            RESET => return Ok(Frame::Reset),
+            len => len,
+        };
+        let prefix = len.to_be_bytes();
+        let size = parse_len(prefix)?;
+        let mut frame = vec![0; LEN_PREFIX + size];
+        frame[..LEN_PREFIX].copy_from_slice(&prefix);
+        stream.read_exact(&mut frame[LEN_PREFIX..]).await?;
+        Ok(Frame::Data(Bytes::from(frame)))
     }
 }
 

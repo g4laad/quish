@@ -17,6 +17,8 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{FlockOperation, OFlags, flock};
 use rustls::pki_types::{ServerName, UnixTime};
 
+use crate::connect::WebPki;
+
 const MAX_WINDOW: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -196,7 +198,7 @@ impl Action {
     }
 }
 
-fn known_hosts_path() -> Result<PathBuf> {
+pub(crate) fn known_hosts_path() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME not set")?;
     ensure!(!home.is_empty(), "HOME not set");
     Ok(PathBuf::from(home).join(".config/quish/known_hosts"))
@@ -451,13 +453,20 @@ fn update(
 pub(crate) struct Host {
     path: PathBuf,
     key: String,
+    prompt: OnceLock<fn(&str, &str) -> bool>,
     approval: OnceLock<Approval>,
+}
+
+#[derive(Debug)]
+enum Trust {
+    Pin(Minimum),
+    WebPki(WebPki),
 }
 
 #[derive(Debug)]
 struct Approval {
     fingerprint: String,
-    minimum: Option<Minimum>,
+    trust: Trust,
     signature: OnceLock<rustls::SignatureScheme>,
     pending: Option<Pins>,
 }
@@ -471,8 +480,16 @@ impl Host {
         Ok(Self {
             path,
             key: host_key(key)?,
+            prompt: OnceLock::new(),
             approval: OnceLock::new(),
         })
+    }
+
+    /// A detached master delegates first-use approval to the initiating terminal.
+    pub(crate) fn set_approval(&self, callback: fn(&str, &str) -> bool) -> Result<()> {
+        self.prompt
+            .set(callback)
+            .map_err(|_| anyhow::anyhow!("host approval callback already set"))
     }
 
     fn pins(&self) -> Result<Option<Pins>> {
@@ -483,21 +500,21 @@ impl Host {
         &self,
         der: &[u8],
         now: u64,
-        webpki: impl FnOnce() -> bool,
+        webpki: impl FnOnce() -> Option<WebPki>,
         prompt: impl FnOnce(&str, &str) -> bool,
     ) -> Result<()> {
         let fp = quish_proto::cert_fingerprint(der);
         let pins = self.pins()?;
-        let minimum = if let Some(pins) = &pins {
-            Some(pins.verify(&self.key, &fp, now)?)
-        } else if webpki() {
-            None
+        let trust = if let Some(pins) = &pins {
+            Trust::Pin(pins.verify(&self.key, &fp, now)?)
+        } else if let Some(proof) = webpki() {
+            Trust::WebPki(proof)
         } else {
-            ensure!(
-                prompt(&self.key, &fp),
-                "host key not accepted for {}",
-                self.key
-            );
+            let accepted = match self.prompt.get() {
+                Some(callback) => callback(&self.key, &fp),
+                None => prompt(&self.key, &fp),
+            };
+            ensure!(accepted, "host key not accepted for {}", self.key);
             add(
                 &self.path,
                 &self.key,
@@ -507,7 +524,7 @@ impl Host {
                 },
             )?;
             eprintln!("quish: pinned new host key for {} (SHA-256 {fp})", self.key);
-            Some(Minimum::Classical)
+            Trust::Pin(Minimum::Classical)
         };
         let pending = pins.filter(|p| {
             p.rotation
@@ -517,7 +534,7 @@ impl Host {
         self.approval
             .set(Approval {
                 fingerprint: fp,
-                minimum,
+                trust,
                 signature: OnceLock::new(),
                 pending,
             })
@@ -527,29 +544,55 @@ impl Host {
     /// Only called after cryptographic verification of TLS CertificateVerify.
     pub(crate) fn verified_signature(&self, scheme: rustls::SignatureScheme) -> Result<()> {
         let approval = self.approval.get().context("missing host verification")?;
-        approval.minimum.unwrap_or_default().check(scheme)?;
+        let minimum = match approval.trust {
+            Trust::Pin(minimum) => minimum,
+            Trust::WebPki(_) => Minimum::Classical,
+        };
+        minimum.check(scheme)?;
         approval
             .signature
             .set(scheme)
             .map_err(|_| anyhow::anyhow!("duplicate host signature"))
     }
 
-    pub(crate) fn before_login(&self) -> Result<Option<PendingLogin<'_>>> {
+    fn checked_approval(&self) -> Result<(&Approval, Option<Pins>)> {
         let approval = self.approval.get().context("missing host verification")?;
         let scheme = *approval
             .signature
             .get()
             .context("missing TLS CertificateVerify")?;
-        if let Some(pins) = self.pins()? {
-            pins.verify(&self.key, &approval.fingerprint, UnixTime::now().as_secs())?
-                .check(scheme)?;
-            if approval.pending.as_ref() == Some(&pins) {
-                return Ok(Some(PendingLogin { host: self, pins }));
+        let pins = self.pins()?;
+        if let Some(pins) = &pins {
+            let minimum =
+                pins.verify(&self.key, &approval.fingerprint, UnixTime::now().as_secs())?;
+            minimum.check(scheme)?;
+            if let Trust::Pin(original) = approval.trust {
+                ensure!(minimum == original, "host pin policy changed");
             }
         } else {
-            ensure!(approval.minimum.is_none(), "host pin removed before login");
+            ensure!(
+                matches!(approval.trust, Trust::WebPki(_)),
+                "host pin removed"
+            );
         }
-        Ok(None)
+        Ok((approval, pins))
+    }
+
+    /// A warm attach must still satisfy both the handshake decision and any
+    /// current pin. It cannot enroll a host or count as a fresh rotation login.
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        let (approval, _) = self.checked_approval()?;
+        if let Trust::WebPki(proof) = &approval.trust {
+            proof.revalidate(UnixTime::now())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn before_login(&self) -> Result<Option<PendingLogin<'_>>> {
+        let (approval, pins) = self.checked_approval()?;
+        Ok(pins
+            .filter(|pins| approval.pending.as_ref() == Some(pins))
+            .map(|pins| PendingLogin { host: self, pins }))
     }
 }
 

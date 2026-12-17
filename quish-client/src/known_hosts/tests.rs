@@ -1,7 +1,11 @@
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::{
+    os::unix::fs::{PermissionsExt, symlink},
+    sync::Arc,
+};
 
 use clap::Parser;
 use quish_proto::cert_fingerprint;
+use rustls::{client::WebPkiServerVerifier, pki_types::CertificateDer};
 
 use super::*;
 
@@ -42,16 +46,83 @@ fn command(path: &Path, args: &[&str]) -> Result<()> {
 
 fn verify(path: &Path, host: &str, der: &[u8], now: u64) -> Result<Host> {
     let host = Host::new(path.to_owned(), host)?;
-    host.verify(der, now, || false, |_, _| false)?;
+    host.verify(der, now, || None, |_, _| false)?;
     host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)?;
     Ok(host)
 }
 
-fn rotate(path: &Path) {
+fn webpki_host(path: &Path) -> (Host, CertificateDer<'static>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+    let der: CertificateDer<'static> = cert.cert.into();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), quish_tls::PROVIDER.clone())
+            .build()
+            .unwrap();
+    let host = Host::new(path.to_owned(), HOST).unwrap();
+    let name = ServerName::try_from("example.com").unwrap();
+    let now = UnixTime::now();
+    host.verify(
+        &der,
+        now.as_secs(),
+        || WebPki::verify(&verifier, &der, &[], &name, &[], now),
+        |_, _| panic!("TOFU fallback"),
+    )
+    .unwrap();
+    host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+        .unwrap();
+    (host, der)
+}
+
+#[test]
+fn warm_tofu_requires_the_original_pin_without_asking_again() {
+    let dir = private_dir();
+    let path = dir.path().join("known_hosts");
+    let host = Host::new(path.clone(), HOST).unwrap();
+    host.set_approval(|host, fp| host == HOST && fp == cert_fingerprint(OLD))
+        .unwrap();
+    host.verify(OLD, 0, || None, |_, _| panic!("local prompt"))
+        .unwrap();
+    assert!(host.revalidate().is_err());
+    host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+        .unwrap();
+    host.revalidate().unwrap();
+    command(&path, &["remove", HOST]).unwrap();
+    assert!(host.revalidate().is_err());
+    assert!(read(&path).unwrap().is_empty());
+    command(&path, &["add", HOST, &cert_fingerprint(NEW)]).unwrap();
+    assert!(host.revalidate().is_err());
+}
+
+#[test]
+fn warm_pin_rejects_a_policy_change_even_when_the_signature_still_qualifies() {
+    let dir = private_dir();
+    let path = dir.path().join("known_hosts");
     let old = cert_fingerprint(OLD);
-    let new = cert_fingerprint(NEW);
-    command(path, &["add", HOST, &old]).unwrap();
-    command(path, &["rotate", HOST, &old, &new, "--window-secs", "300"]).unwrap();
+    seed(&path, format!("{HOST} p384:{old}"));
+    let host = Host::new(path.clone(), HOST).unwrap();
+    host.verify(OLD, 0, || None, |_, _| false).unwrap();
+    host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP384_SHA384)
+        .unwrap();
+    host.revalidate().unwrap();
+    seed(&path, format!("{HOST} {old}"));
+    assert!(host.revalidate().is_err());
+}
+
+#[test]
+fn warm_web_pki_must_also_satisfy_new_pins_and_their_signature_floor() {
+    let dir = private_dir();
+    let path = dir.path().join("known_hosts");
+    let (host, der) = webpki_host(&path);
+    host.revalidate().unwrap();
+    let fp = cert_fingerprint(&der);
+    seed(&path, format!("{HOST} {fp}"));
+    host.revalidate().unwrap();
+    seed(&path, format!("{HOST} p384:{fp}"));
+    assert!(host.revalidate().is_err());
+    seed(&path, format!("{HOST} {}", cert_fingerprint(OLD)));
+    assert!(host.revalidate().is_err());
 }
 
 #[test]
@@ -143,7 +214,9 @@ fn deadline_blocks_old_certificate_even_mid_login_but_not_the_verified_replaceme
     verify(&path, HOST, NEW, 11).unwrap();
     assert!(verify(&path, HOST, OLD, 12).is_err());
     assert!(previous.before_login().is_err());
+    assert!(previous.revalidate().is_err());
     let replacement = verify(&path, HOST, NEW, 12).unwrap();
+    replacement.revalidate().unwrap();
     let retire = ["retire", HOST, old.as_str(), new.as_str()];
     assert!(command(&path, &retire).is_err());
     replacement
@@ -161,14 +234,11 @@ fn retire_requires_this_rotation_and_a_fresh_login_to_the_new_certificate() {
     let dir = private_dir();
     let path = dir.path().join("known_hosts");
     let old = cert_fingerprint(OLD);
-    let new = cert_fingerprint(NEW);
+    let (before, der) = webpki_host(&path);
+    let new = cert_fingerprint(&der);
     let retire = ["retire", HOST, old.as_str(), new.as_str()];
-    let before = Host::new(path.clone(), HOST).unwrap();
-    before.verify(NEW, 0, || true, |_, _| false).unwrap();
-    before
-        .verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
-        .unwrap();
-    rotate(&path);
+    command(&path, &["add", HOST, &old]).unwrap();
+    command(&path, &["rotate", HOST, &old, &new, "--window-secs", "300"]).unwrap();
     let now = UnixTime::now().as_secs();
     let previous = verify(&path, HOST, OLD, now).unwrap();
     assert!(previous.before_login().unwrap().is_none());
@@ -176,7 +246,7 @@ fn retire_requires_this_rotation_and_a_fresh_login_to_the_new_certificate() {
     assert!(verify(&path, HOST, b"other", now).is_err());
     assert!(command(&path, &["remove", HOST]).is_err());
     assert!(command(&path, &["rotate", HOST, &old, &new, "--window-secs", "300"]).is_err());
-    let replacement = verify(&path, HOST, NEW, now).unwrap();
+    let replacement = verify(&path, HOST, &der, now).unwrap();
     let first = replacement.before_login().unwrap().unwrap();
     let concurrent = replacement.before_login().unwrap().unwrap();
     assert!(command(&path, &retire).is_err());
@@ -196,11 +266,9 @@ fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
     let dir = private_dir();
     let path = dir.path().join("known_hosts");
     let old = cert_fingerprint(OLD);
-    let new = cert_fingerprint(NEW);
+    let (prior, der) = webpki_host(&path);
+    let new = cert_fingerprint(&der);
     let now = UnixTime::now().as_secs();
-    let prior = Host::new(path.clone(), HOST).unwrap();
-    prior.verify(NEW, now, || true, |_, _| false).unwrap();
-    prior.verified_signature(ECDSA_NISTP256_SHA256).unwrap();
     command(&path, &["add", HOST, &old]).unwrap();
     command(
         &path,
@@ -221,7 +289,7 @@ fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
     let replacement = Host::new(path.clone(), HOST).unwrap();
     replacement
         .verify(
-            NEW,
+            &der,
             UnixTime::now().as_secs(),
             || panic!("PKI fallback"),
             |_, _| false,
@@ -244,7 +312,7 @@ fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
         .confirm()
         .unwrap();
     command(&path, &["retire", HOST, &old, &new]).unwrap();
-    assert!(verify(&path, HOST, NEW, now).is_err());
+    assert!(verify(&path, HOST, &der, now).is_err());
     assert!(
         command(
             &path,
@@ -310,7 +378,7 @@ fn insecure_directory_cannot_supply_trust_or_receive_an_enrollment() {
     let path = dir.path().join("known_hosts");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
     let host = Host::new(path.clone(), HOST).unwrap();
-    assert!(host.verify(NEW, 0, || true, |_, _| true).is_err());
+    assert!(host.verify(NEW, 0, || None, |_, _| true).is_err());
     assert!(command(&path, &["add", HOST, &cert_fingerprint(NEW)]).is_err());
     assert!(!path.exists());
 }
@@ -331,7 +399,7 @@ fn interactive_enrollment_cannot_overwrite_a_concurrently_installed_pin() {
     let result = host.verify(
         NEW,
         0,
-        || false,
+        || None,
         |_, _| {
             command(&path, &["add", HOST, &cert_fingerprint(OLD)]).unwrap();
             true

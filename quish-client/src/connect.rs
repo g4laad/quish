@@ -54,6 +54,48 @@ struct Verifier {
     host: Arc<Host>,
 }
 
+/// Keep the exact TLS inputs only for connections accepted through Web PKI.
+#[derive(Debug)]
+pub(crate) struct WebPki {
+    verifier: Arc<WebPkiServerVerifier>,
+    leaf: CertificateDer<'static>,
+    intermediates: Vec<CertificateDer<'static>>,
+    name: ServerName<'static>,
+    ocsp: Vec<u8>,
+}
+
+impl WebPki {
+    pub(crate) fn verify(
+        verifier: &Arc<WebPkiServerVerifier>,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Option<Self> {
+        verifier
+            .verify_server_cert(leaf, intermediates, name, ocsp, now)
+            .ok()?;
+        Some(Self {
+            verifier: verifier.clone(),
+            leaf: CertificateDer::from(leaf.as_ref().to_vec()),
+            intermediates: intermediates
+                .iter()
+                .map(|cert| CertificateDer::from(cert.as_ref().to_vec()))
+                .collect(),
+            name: name.to_owned(),
+            ocsp: ocsp.to_vec(),
+        })
+    }
+
+    pub(crate) fn revalidate(&self, now: UnixTime) -> Result<()> {
+        self.verifier
+            .verify_server_cert(&self.leaf, &self.intermediates, &self.name, &self.ocsp, now)
+            .context("revalidating server certificate and hostname")?;
+        Ok(())
+    }
+}
+
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
@@ -68,9 +110,14 @@ impl ServerCertVerifier for Verifier {
                 end_entity,
                 now.as_secs(),
                 || {
-                    self.webpki
-                        .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-                        .is_ok()
+                    WebPki::verify(
+                        &self.webpki,
+                        end_entity,
+                        intermediates,
+                        server_name,
+                        ocsp,
+                        now,
+                    )
                 },
                 prompt_accept,
             )
@@ -114,7 +161,7 @@ impl ServerCertVerifier for Verifier {
 /// Ask on the controlling terminal whether to trust an unknown host key
 /// (ssh `StrictHostKeyChecking=ask`). Reads `/dev/tty` directly so piped stdin is
 /// left intact, and refuses (never auto-accepts) when no terminal is available.
-fn prompt_accept(host: &str, fp: &str) -> bool {
+pub(crate) fn prompt_accept(host: &str, fp: &str) -> bool {
     let (Ok(w), Ok(r)) = (
         fs::OpenOptions::new().write(true).open("/dev/tty"),
         fs::File::open("/dev/tty"),
@@ -175,23 +222,27 @@ fn decide(mut reader: impl std::io::BufRead, mut w: impl Write, host: &str, fp: 
 mod tests {
     use super::*;
 
-    #[test]
-    fn valid_web_pki_certificate_cannot_override_a_pin() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("quish/known_hosts");
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fn verifier(path: &std::path::Path, root: &CertificateDer<'static>) -> Verifier {
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
+        roots.add(root.clone()).unwrap();
         let webpki = WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
             quish_tls::PROVIDER.clone(),
         )
         .build()
         .unwrap();
-        let verifier = Verifier {
+        Verifier {
             webpki,
-            host: Arc::new(Host::new(path.clone(), "localhost:4433").unwrap()),
-        };
+            host: Arc::new(Host::new(path.to_owned(), "localhost:4433").unwrap()),
+        }
+    }
+
+    #[test]
+    fn valid_web_pki_certificate_cannot_override_a_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quish/known_hosts");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let verifier = verifier(&path, cert.cert.der());
         let name = ServerName::try_from("localhost").unwrap();
         let now = UnixTime::now();
         verifier
@@ -210,6 +261,56 @@ mod tests {
             .verify_server_cert(cert.cert.der(), &[], &name, &[], now)
             .unwrap_err();
         assert!(error.to_string().contains("host key mismatch"));
+    }
+
+    #[test]
+    fn warm_web_pki_rechecks_intermediate_expiry_even_with_a_new_matching_pin() {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+        use rustls::CertificateError;
+
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = CertifiedIssuer::self_signed(ca.clone(), KeyPair::generate().unwrap()).unwrap();
+        ca.distinguished_name.push(DnType::CommonName, "issuer");
+        ca.not_after = rcgen::date_time_ymd(2010, 1, 1);
+        let issuer = CertifiedIssuer::signed_by(ca, KeyPair::generate().unwrap(), &root).unwrap();
+        let leaf = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&KeyPair::generate().unwrap(), &issuer)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quish/known_hosts");
+        let verifier = verifier(&path, root.der());
+        verifier.host.set_approval(|_, _| panic!("TOFU")).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let then = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_000_000_000));
+        verifier
+            .verify_server_cert(
+                leaf.der(),
+                std::slice::from_ref(issuer.der()),
+                &name,
+                &[],
+                then,
+            )
+            .unwrap();
+        verifier
+            .host
+            .verified_signature(SignatureScheme::ECDSA_NISTP256_SHA256)
+            .unwrap();
+        crate::known_hosts::Action::Add {
+            host: "localhost:4433".into(),
+            sha256: quish_proto::cert_fingerprint(leaf.der()),
+            minimum: Default::default(),
+        }
+        .apply(&path)
+        .unwrap();
+        let error = verifier.host.revalidate().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(
+                CertificateError::Expired | CertificateError::ExpiredContext { .. }
+            ))
+        ));
     }
 
     // Drive `decide` with an in-memory reader/writer, returning its verdict and

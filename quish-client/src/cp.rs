@@ -18,7 +18,7 @@ use tokio::task::spawn_blocking;
 use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen};
 
-use crate::connection;
+use crate::mux;
 use quish_client::Connection;
 
 mod progress;
@@ -26,6 +26,8 @@ use progress::Progress;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct CpArgs {
+    #[command(flatten)]
+    mux: mux::Options,
     /// Hide terminal progress and totals. Errors still go to stderr.
     #[arg(short, long)]
     quiet: bool,
@@ -231,6 +233,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             },
             CpSpec::Local(local),
         ) => {
+            let options = args.mux.resolve(&host, &cfg);
             let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
             let (local, is_dir) = spawn_blocking(move || {
                 let is_dir = local.is_dir();
@@ -238,7 +241,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             })
             .await?;
             let final_path = resolve_local_dst(local, is_dir, &remote)?;
-            connection::run(&target, identity.as_deref(), async |conn| {
+            mux::run(&target, identity.as_deref(), options, async |conn| {
                 download_one(conn, &remote, &final_path, progress).await
             })
             .await
@@ -259,6 +262,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
                 Ok((local, meta))
             })
             .await??;
+            let options = args.mux.resolve(&host, &cfg);
             let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
             let remote = if remote.is_empty()
                 || remote.ends_with('/')
@@ -269,7 +273,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             } else {
                 remote
             };
-            connection::run(&target, identity.as_deref(), async |conn| {
+            mux::run(&target, identity.as_deref(), options, async |conn| {
                 if meta.is_dir() {
                     let root_mode = meta.permissions().mode() & 0o777;
                     progress.start_tree();
@@ -985,6 +989,7 @@ mod tests {
     fn cp_args(port: Option<u16>, connect_path: Option<String>) -> CpArgs {
         CpArgs {
             quiet: false,
+            mux: Default::default(),
             src: "x".into(),
             dst: "y".into(),
             identity: None,
@@ -996,6 +1001,7 @@ mod tests {
     /// A `[hosts.<alias>]` block carrying a custom secret `path`.
     fn block_with_path(host: &str, path: &str) -> crate::config::HostBlock {
         crate::config::HostBlock {
+            mux: Default::default(),
             host: host.into(),
             port: None,
             user: None,
