@@ -88,6 +88,236 @@ fn cold_race_warm_copy_and_pin_revocation() {
     assert_eq!(server.logins.load(Ordering::Relaxed), 1);
 }
 
+fn foreground(home: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::from(client(home));
+    cmd.env_remove("RUST_LOG").kill_on_drop(true);
+    cmd
+}
+
+fn signal(child: &tokio::process::Child, sig: nix::sys::signal::Signal) {
+    let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+    nix::sys::signal::kill(pid, sig).unwrap();
+}
+
+async fn forward(
+    home: &Path,
+    flag: &str,
+) -> (
+    tokio::process::Child,
+    tokio::net::TcpStream,
+    tokio::net::TcpStream,
+) {
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free_local_port();
+    let spec = format!("{port}:{}", service.local_addr().unwrap());
+    let child = foreground(home)
+        .args([flag, &spec, "work"])
+        .spawn()
+        .unwrap();
+    let caller = connect_retry(port, Duration::from_secs(5));
+    caller.set_nonblocking(true).unwrap();
+    let caller = tokio::net::TcpStream::from_std(caller).unwrap();
+    let (peer, _) = service.accept().await.unwrap();
+    (child, caller, peer)
+}
+
+async fn exec_after_eof(home: &Path) {
+    use nix::sys::signal::Signal;
+    use tokio::io::AsyncWriteExt;
+
+    // The gate opens only after cat consumed EOF and both output pipes
+    // closed. Signals still travel on this invocation's request stream.
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = gate.local_addr().unwrap().port();
+    let script = format!(
+        "trap 'exit 37' INT; trap 'exit 38' QUIT; cat; printf diagnostic >&2; \
+         exec 1>&- 2>&-; exec 3<>/dev/tcp/127.0.0.1/{port}; read -r <&3"
+    );
+    for (sig, code) in [(Signal::SIGINT, 37), (Signal::SIGQUIT, 38)] {
+        let mut exec = foreground(home)
+            .args(["work", &script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = exec.stdin.take().unwrap();
+        stdin.write_all(b"payload").await.unwrap();
+        drop(stdin);
+        let (_gate, _) = gate.accept().await.unwrap();
+        signal(&exec, sig);
+        let out = exec.wait_with_output().await.unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout, b"payload");
+        assert_eq!(
+            out.stderr,
+            format!("diagnosticquish: remote session exited with status {code}\n").as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn shared_pty_exec_and_forwards_survive_a_stalled_copy() {
+    use nix::sys::signal::Signal;
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    use std::fs;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    use tokio::time::sleep;
+
+    let home = private_home();
+    let home = home.path();
+    let server = lifecycle_server_with_args(&["--allow-forward", "--allow-remote-forward"]);
+    server.seed_pin(home);
+    fs::write(
+        home.join(".config/quish/config.toml"),
+        format!(
+            "[hosts.work]\nhost='127.0.0.1'\nport={}\nuser='testuser'\ncontrol_master='require'\n",
+            server.addr.port()
+        ),
+    )
+    .unwrap();
+
+    lifecycle::bounded(async {
+        // Keep only close-on-exec descriptors: neither the master nor sibling
+        // CLIs should inherit the test's terminal.
+        let (mut keyboard, tty) = {
+            let pair = nix::pty::openpty(None, None).unwrap();
+            let master = fs::File::from(pair.master.try_clone().unwrap());
+            (master, pair.slave.try_clone().unwrap())
+        };
+        let original = tcgetattr(&tty).unwrap();
+        let mut shell = foreground(home)
+            .args(["--control-master", "auto", "work"])
+            .stdin(tty.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(shell.stdout.take().unwrap()).lines();
+        // The echoed command cannot contain its own success marker.
+        writeln!(keyboard, "test -t 0 && printf 'pty-%s\\n' ready").unwrap();
+        loop {
+            let line = lines.next_line().await.unwrap().expect("shell exited");
+            if line.contains("pty-ready") {
+                break;
+            }
+        }
+        let raw = tcgetattr(&tty).unwrap();
+        let cooked = LocalFlags::ICANON | LocalFlags::ECHO;
+        assert!(original.local_flags.contains(cooked));
+        assert!(!raw.local_flags.intersects(cooked));
+
+        // Stop the actual receiver only after bytes have reached its staging
+        // file. The sparse source is larger than the channel's flow window.
+        let source = home.join("large");
+        fs::File::create(&source)
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+        let downloads = home.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        let dest = downloads.join("result");
+        let mut copy = foreground(home)
+            .arg("cp")
+            .arg(format!("work:{}", source.display()))
+            .arg(&dest)
+            .spawn()
+            .unwrap();
+        while !fs::read_dir(&downloads)
+            .unwrap()
+            .any(|e| e.unwrap().metadata().unwrap().len() > 0)
+        {
+            assert!(copy.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(5)).await;
+        }
+        signal(&copy, Signal::SIGSTOP);
+
+        let (mut local, caller, peer) = forward(home, "-L").await;
+        let (mut remote, inbound, service) = forward(home, "-R").await;
+        let local_port = caller.peer_addr().unwrap().port();
+        let remote_addr = inbound.peer_addr().unwrap();
+        let check = foreground(home)
+            .args(["control", "check", "work"])
+            .output()
+            .await
+            .unwrap();
+        assert!(check.status.success(), "{check:?}");
+        assert!(
+            String::from_utf8_lossy(&check.stdout).contains(" active=4 "),
+            "{check:?}"
+        );
+
+        // A later bind failure must also unwind the earlier successful bind.
+        let free = free_local_port();
+        let failed = foreground(home)
+            .args(["-L", &format!("{free}:127.0.0.1:80")])
+            .args(["-L", &format!("{local_port}:127.0.0.1:80"), "work"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("binding local forward"),
+            "{failed:?}"
+        );
+        drop(TcpListener::bind(("127.0.0.1", free)).unwrap());
+
+        exec_after_eof(home).await;
+
+        let source_open = || {
+            fs::read_dir(format!("/proc/{}/fd", server.worker_pid()))
+                .unwrap()
+                .any(|e| fs::read_link(e.unwrap().path()).is_ok_and(|p| p == source))
+        };
+        assert!(source_open(), "download did not stay backpressured");
+        copy.kill().await.unwrap();
+        while source_open() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!dest.exists(), "cancelled download published partial data");
+
+        // Both existing bridges survive cancellation, including the direction
+        // that is still writable after the other side sends FIN.
+        for (mut first, mut second) in [(caller, peer), (service, inbound)] {
+            first.write_all(b"request").await.unwrap();
+            first.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            second.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"request");
+            second.write_all(b"reply after EOF").await.unwrap();
+            second.shutdown().await.unwrap();
+            buf.clear();
+            first.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"reply after EOF");
+        }
+        remote.kill().await.unwrap();
+        while tokio::net::TcpStream::connect(remote_addr).await.is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        local.kill().await.unwrap();
+
+        let src = home.join("src");
+        let dst = home.join("dst");
+        fs::write(&src, b"replacement").unwrap();
+        fs::write(&dst, b"original").unwrap();
+        let old = fs::File::open(&dst).unwrap();
+        let upload = foreground(home)
+            .arg("cp")
+            .arg(src)
+            .arg(format!("work:{}", dst.display()))
+            .output()
+            .await
+            .unwrap();
+        assert!(upload.status.success(), "{upload:?}");
+        assert_eq!(fs::read(&dst).unwrap(), b"replacement");
+        assert_eq!(std::io::read_to_string(old).unwrap(), "original");
+
+        writeln!(keyboard, "exit 23").unwrap();
+        assert_eq!(shell.wait().await.unwrap().code(), Some(23));
+        assert_eq!(tcgetattr(&tty).unwrap(), original);
+    })
+    .await;
+    assert_eq!(server.handshakes.load(Ordering::Relaxed), 1);
+    assert_eq!(server.logins.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 #[ignore]
 fn replaced_key_cannot_attach_or_hide_old_master_from_control() {

@@ -1,7 +1,13 @@
 //! One authorized socket per channel. Only the open and its reply need a
 //! local codec; channel traffic keeps the original length-prefixed bodies.
 
-use std::{pin::Pin, time::Duration};
+use std::pin::Pin;
+
+use super::{
+    HANDSHAKE,
+    admission::{Claims, Limits, Listener},
+    wire,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Buf;
@@ -29,10 +35,11 @@ enum Reply {
         upload_end: bool,
         exec_stdin_eof: bool,
     },
-    Failed {
+    Rejected {
         expired: bool,
         message: String,
     },
+    Unknown,
 }
 
 async fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
@@ -66,11 +73,12 @@ impl Shared {
         .await
         .context("master lost during channel open; outcome unknown")?;
         match reply {
-            Reply::Failed { expired, message } => {
+            Reply::Unknown => bail!("sending ChannelOpen; outcome unknown"),
+            Reply::Rejected { expired, message } => {
                 if expired {
                     self.admission.expire();
                 }
-                bail!("{message}");
+                bail!("channel open rejected: {message}");
             }
             Reply::Opened {
                 upload_end,
@@ -110,25 +118,44 @@ impl Connection for Shared {
     }
 }
 
-pub(crate) async fn serve(mut stream: UnixStream, conn: &impl Connection) -> Result<()> {
-    let open = timeout(Duration::from_secs(5), receive::<ChannelOpen>(&mut stream))
+pub(super) async fn serve(
+    mut stream: UnixStream,
+    conn: &impl Connection,
+    limits: &Limits,
+    claims: &Claims,
+    sequence: u64,
+) -> Result<()> {
+    wire::send(&mut stream, &wire::Reply::Ok).await?;
+    let open = timeout(HANDSHAKE, receive::<ChannelOpen>(&mut stream))
         .await
         .context("incomplete local channel open")??;
+    let admit = async {
+        let permit = limits.admit(&open).await?;
+        if let ChannelOpen::RemoteForwardData { conn_ref } = open {
+            claims.take(conn_ref)?;
+        }
+        let channel = conn.open_channel(&open).await?;
+        Ok::<_, anyhow::Error>((permit, channel))
+    };
     // The foreground must wait for capability negotiation. Until then any
     // input, including EOF, abandons the pending CONNECT.
     let result = tokio::select! {
         biased;
         _ = stream.read_u8() => bail!("local channel interrupted during open"),
-        result = conn.open_channel(&open) => result,
+        result = admit => result,
     };
-    let (writer, reader, caps) = match result {
+    let (_permit, (writer, reader, caps)) = match result {
         Ok(channel) => channel,
         Err(error) => {
             // Expiry can race a send failure. Stop further admission without
             // replacing a possibly ambiguous outcome with a rejection.
-            let reply = Reply::Failed {
-                expired: conn.admission().is_expired(),
-                message: error.to_string(),
+            let reply = if error.is::<crate::connection::OpenOutcomeUnknown>() {
+                Reply::Unknown
+            } else {
+                Reply::Rejected {
+                    expired: conn.admission().is_expired(),
+                    message: error.to_string(),
+                }
             };
             stream.write_all(&quish_proto::encode(&reply)?).await?;
             return Ok(());
@@ -139,13 +166,17 @@ pub(crate) async fn serve(mut stream: UnixStream, conn: &impl Connection) -> Res
         exec_stdin_eof: caps.exec_stdin_eof,
     };
     stream.write_all(&quish_proto::encode(&reply)?).await?;
-    bridge(stream, writer, reader).await
+    let listener =
+        matches!(open, ChannelOpen::RemoteForwardListen { .. }).then(|| claims.listener(sequence));
+    bridge(stream, writer, reader, &open, listener).await
 }
 
 async fn bridge(
     mut stream: UnixStream,
     mut writer: ChannelWriter,
     mut reader: ChannelReader,
+    open: &ChannelOpen,
+    listener: Option<Listener<'_>>,
 ) -> Result<()> {
     let (mut rx, mut tx) = stream.split();
     let down = async move {
@@ -153,6 +184,10 @@ async fn bridge(
             match reader.next_frame().await {
                 Ok(Some(body)) => {
                     ensure!(!body.is_empty(), "empty channel message");
+                    if let Some(listener) = &listener {
+                        let signal = quish_proto::decode::<quish_proto::AcceptedSignal>(&body)?;
+                        listener.accepted(signal.conn_ref)?;
+                    }
                     let prefix = (body.len() as u32).to_be_bytes();
                     tx.write_all_buf(&mut Buf::chain(prefix.as_slice(), body))
                         .await?;
@@ -171,14 +206,35 @@ async fn bridge(
     tokio::pin!(down);
     {
         let up = async {
+            let mut input = local::InputState::default();
             loop {
-                match local::read(&mut rx).await? {
-                    local::Frame::Data(frame) => writer.send_frame(frame).await?,
-                    local::Frame::Fin => return writer.finish().await,
+                let frame = local::read(&mut rx).await?;
+                let fin = matches!(frame, local::Frame::Fin);
+                let result = match frame {
+                    local::Frame::Data(frame) => {
+                        input.validate(open, &frame[LEN_PREFIX..])?;
+                        if writer.finished() {
+                            continue;
+                        }
+                        writer.send_frame(frame).await
+                    }
+                    local::Frame::Fin if !writer.finished() => writer.finish().await,
+                    local::Frame::Fin => return Ok(()),
                     local::Frame::Reset => {
                         writer.cancel();
                         return Ok(());
                     }
+                };
+                if let Err(error) = result {
+                    // A short-lived command can stop accepting stdin before
+                    // its status and FIN reach the reader.
+                    if !matches!(open, ChannelOpen::Shell { .. } | ChannelOpen::Exec { .. }) {
+                        return Err(error);
+                    }
+                    writer.cancel();
+                }
+                if fin {
+                    return Ok(());
                 }
             }
         };
@@ -207,6 +263,7 @@ async fn bridge(
 mod tests {
     use super::*;
     use quish_proto::ChannelMessage;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn reset_is_not_upload_fin_and_does_not_discard_the_reply() -> Result<()> {
@@ -231,7 +288,11 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         timeout(Duration::from_secs(2), async {
-            tokio::try_join!(bridge(master, writer, reader), exchange)
+            let open = ChannelOpen::WriteFile {
+                path: "dst".into(),
+                mode: 0o600,
+            };
+            tokio::try_join!(bridge(master, writer, reader, &open, None), exchange)
         })
         .await??;
         Ok(())

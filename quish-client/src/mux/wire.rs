@@ -9,19 +9,24 @@ use zeroize::Zeroizing;
 
 pub(super) type Token = [u8; 32];
 pub(super) const MAX: usize = 64 * 1024;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+pub(super) const TICKET: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
     Attach(String),
-    Channel(Token),
+    Channel {
+        generation: Token,
+        lease: u64,
+        ticket: Token,
+    },
     Check,
     Stop(String),
     Exit(String),
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
-    Attached(Token, Duration),
+    Attached(Token, u64, Duration),
     Status(Status),
     Untrusted,
     Refused,
@@ -60,9 +65,17 @@ pub(super) async fn write(socket: &mut UnixStream, body: &[u8]) -> Result<()> {
     Ok(())
 }
 pub(super) async fn recv<T: DeserializeOwned>(socket: &mut UnixStream) -> Result<T> {
+    recv_bounded(socket, MAX).await
+}
+
+pub(super) async fn recv_bounded<T: DeserializeOwned>(
+    socket: &mut UnixStream,
+    cap: usize,
+) -> Result<T> {
     let len = socket.read_u32().await? as usize;
-    ensure!(len <= MAX, "local frame too large");
-    let mut body = Zeroizing::new(vec![0; len]);
-    socket.read_exact(&mut body).await?;
+    ensure!((2..=cap).contains(&len), "invalid local frame length");
+    let mut body = Zeroizing::new(Vec::new());
+    let n = socket.take(len as u64).read_to_end(&mut body).await?;
+    ensure!(n == len, "truncated local frame");
     decode(&body)
 }

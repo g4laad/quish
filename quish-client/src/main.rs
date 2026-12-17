@@ -710,7 +710,7 @@ async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) 
         // Release the remote port even while an accepted bridge drains.
         drop(control);
     })
-    .try_for_each_concurrent(None, |conn_ref| async move {
+    .try_for_each_concurrent(16, |conn_ref| async move {
         if let Err(e) = remote_forward_data(conn, lhost, spec.lport, conn_ref).await {
             warn!(error = %e, "remote-forward connection ended");
         }
@@ -751,7 +751,7 @@ async fn accept_loop(
         Ok(Some((tcp, listener)))
     })
     .take_until(conn.admission().expired())
-    .try_for_each_concurrent(None, |tcp| async {
+    .try_for_each_concurrent(16, |tcp| async {
         if let Err(e) = bridge(conn, tcp, &open).await {
             warn!(error = %e, "forward connection ended");
         }

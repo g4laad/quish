@@ -381,6 +381,10 @@ quish control exit --id ID   # works after changing identity or host trust
 
 Server login expiry still limits new channels, including later files in a
 copy or new forwarded connections. Failed operations are not replayed.
+Forwards belong only to the invocation that requested them. A master allows
+16 simultaneous channels, at most eight per invocation. Copies and forwards
+share up to 12 of those slots, including at most six remote listeners. A busy
+master can refuse new channels; it never falls back to another login.
 
 ## File transfer
 

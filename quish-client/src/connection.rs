@@ -256,6 +256,17 @@ fn login_lifetime(headers: &http::HeaderMap) -> Result<Duration> {
         .context("missing or invalid login lifetime")
 }
 
+/// Only a failure while sending the opening frame can leave a remote
+/// operation running. CONNECT and negotiation failures precede that frame.
+#[derive(Debug)]
+pub(crate) struct OpenOutcomeUnknown;
+
+impl std::fmt::Display for OpenOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sending ChannelOpen; outcome unknown")
+    }
+}
+
 impl Connection for Direct {
     async fn closed(&self) {
         self.socket.transport.closed().await;
@@ -298,10 +309,7 @@ impl Connection for Direct {
         let caps = negotiate(requested, resp.headers())?;
         let (send, recv) = stream.split();
         let mut writer = ChannelWriter::direct(send);
-        writer
-            .send(open)
-            .await
-            .context("sending ChannelOpen; outcome unknown")?;
+        writer.send(open).await.context(OpenOutcomeUnknown)?;
         Ok((writer, ChannelReader::direct(recv), caps))
     }
 }

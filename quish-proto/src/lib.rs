@@ -7,7 +7,7 @@
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible wire change. Sent in the `quish-version` header.
 ///
@@ -243,9 +243,9 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
-/// Borrowed send-side view of the first two [`ChannelMessage`] variants.
+/// Borrowed view of the first two [`ChannelMessage`] variants.
 /// Keep their order: postcard encodes enum discriminants by position.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub enum DataFrame<'a> {
     Data(#[serde(serialize_with = "serialize_bytes")] &'a [u8]),
     DataErr(#[serde(serialize_with = "serialize_bytes")] &'a [u8]),
@@ -271,7 +271,7 @@ impl DataFrame<'_> {
 
 /// Decode a frame body (the bytes *after* the length prefix) into a message.
 /// Each body must contain exactly one message.
-pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, CodecError> {
+pub fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, CodecError> {
     if body.len() > MAX_FRAME_LEN {
         return Err(CodecError::TooLarge { len: body.len() });
     }

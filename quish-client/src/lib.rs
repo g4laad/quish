@@ -254,12 +254,17 @@ impl ChannelReader {
 /// two lengths that cannot encode a channel message mark directional shutdown.
 /// Socket EOF is never a clean FIN.
 pub mod local {
-    use anyhow::Result;
+    use std::{io, time::Duration};
+
+    use anyhow::{Context, Result, ensure};
     use bytes::Bytes;
-    use quish_proto::{Capabilities, LEN_PREFIX, parse_len};
+    use quish_proto::{
+        Capabilities, ChannelMessage, ChannelOpen, DataFrame, LEN_PREFIX, decode, parse_len,
+    };
     use tokio::{
         io::{AsyncRead, AsyncReadExt},
         net::UnixStream,
+        time::timeout,
     };
 
     use super::{Channel, ChannelReader, ChannelWriter, Input, Output};
@@ -284,19 +289,229 @@ pub mod local {
         )
     }
 
+    /// Client input ends at UploadEnd or StdinEof. Exec signals remain legal.
+    #[derive(Default)]
+    pub struct InputState {
+        ended: bool,
+    }
+
+    impl InputState {
+        pub fn validate(&mut self, open: &ChannelOpen, body: &[u8]) -> Result<()> {
+            // Postcard tags 0 and 1 carry bytes. Only route single-byte control
+            // tags to the owned decoder: an overlong data tag must not allocate.
+            let allowed = match body.first() {
+                Some(0 | 1) => {
+                    !self.ended
+                        && matches!(decode::<DataFrame<'_>>(body)?, DataFrame::Data(_))
+                        && matches!(
+                            open,
+                            ChannelOpen::Shell { .. }
+                                | ChannelOpen::Exec { .. }
+                                | ChannelOpen::WriteFile { .. }
+                                | ChannelOpen::Forward { .. }
+                                | ChannelOpen::RemoteForwardData { .. }
+                        )
+                }
+                Some(2..=127) => match (open, decode::<ChannelMessage>(body)?) {
+                    (ChannelOpen::Shell { .. }, ChannelMessage::Resize { .. })
+                    | (ChannelOpen::Exec { .. }, ChannelMessage::Signal(_)) => true,
+                    (ChannelOpen::Exec { .. }, ChannelMessage::StdinEof)
+                    | (ChannelOpen::WriteFile { .. }, ChannelMessage::UploadEnd { .. }) => {
+                        !std::mem::replace(&mut self.ended, true)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            ensure!(allowed, "invalid client message for local channel");
+            Ok(())
+        }
+    }
+
     /// Keep the prefix so the master can pass a complete frame directly to H3.
+    /// Any read error (including timeout) is terminal for this socket.
     pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
-        let len = match stream.read_u32().await? {
-            FIN => return Ok(Frame::Fin),
-            RESET => return Ok(Frame::Reset),
-            len => len,
-        };
-        let prefix = len.to_be_bytes();
-        let size = parse_len(prefix)?;
-        let mut frame = vec![0; LEN_PREFIX + size];
-        frame[..LEN_PREFIX].copy_from_slice(&prefix);
-        stream.read_exact(&mut frame[LEN_PREFIX..]).await?;
-        Ok(Frame::Data(Bytes::from(frame)))
+        read_with_timeout(stream, Duration::from_secs(5)).await
+    }
+
+    async fn read_with_timeout(
+        stream: &mut (impl AsyncRead + Unpin),
+        deadline: Duration,
+    ) -> Result<Frame> {
+        // A quiet channel may stay open indefinitely. Once a frame starts,
+        // trickling bytes must not extend its deadline.
+        let mut prefix = [0; LEN_PREFIX];
+        let n = stream.read(&mut prefix).await?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        timeout(deadline, async {
+            stream.read_exact(&mut prefix[n..]).await?;
+            match u32::from_be_bytes(prefix) {
+                FIN => return Ok(Frame::Fin),
+                RESET => return Ok(Frame::Reset),
+                _ => {}
+            }
+            let size = parse_len(prefix)?;
+            let end = LEN_PREFIX + size;
+            let mut frame = Vec::with_capacity(LEN_PREFIX + size.min(8192));
+            frame.extend_from_slice(&prefix);
+            let mut body = stream.take(size as u64);
+            while frame.len() < end {
+                // Grow only after filling the previous allocation, never
+                // reserving the full cap on the strength of a prefix alone.
+                if frame.len() == frame.capacity() {
+                    frame.reserve_exact(frame.len().min(end - frame.len()));
+                }
+                if body.read_buf(&mut frame).await? == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+            }
+            Ok(Frame::Data(Bytes::from(frame)))
+        })
+        .await
+        .context("incomplete local channel frame")?
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use quish_proto::{MAX_FRAME_LEN, Signal, encode};
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        fn validate(open: &ChannelOpen, body: &[u8]) -> Result<()> {
+            InputState::default().validate(open, body)
+        }
+
+        #[test]
+        fn eof_allows_signals_but_not_more_stdin() {
+            let open = ChannelOpen::Exec {
+                command: "cat".into(),
+            };
+            let mut input = InputState::default();
+            let eof = encode(&ChannelMessage::StdinEof).unwrap();
+            input.validate(&open, &eof[LEN_PREFIX..]).unwrap();
+            let signal = encode(&ChannelMessage::Signal(Signal::Int)).unwrap();
+            input.validate(&open, &signal[LEN_PREFIX..]).unwrap();
+            assert!(input.validate(&open, &eof[LEN_PREFIX..]).is_err());
+            assert!(input.validate(&open, &[0, 0]).is_err());
+        }
+
+        #[tokio::test]
+        async fn truncated_frames_are_not_fin() {
+            let frame = DataFrame::Data(b"test").encode().unwrap();
+            for end in 0..frame.len() {
+                let result = read(&mut &frame[..end]).await;
+                assert!(result.is_err(), "accepted {end} bytes");
+            }
+        }
+
+        #[tokio::test]
+        async fn oversized_prefix_fails_before_reading_body() {
+            let prefix = (MAX_FRAME_LEN as u32 + 1).to_be_bytes();
+            let result = read(&mut prefix.as_slice()).await;
+            assert!(matches!(result, Err(e) if e.is::<quish_proto::CodecError>()));
+        }
+
+        #[tokio::test]
+        async fn full_size_frame_preserves_following_shutdown() {
+            let frame = DataFrame::Data(&vec![42; MAX_FRAME_LEN - 4])
+                .encode()
+                .unwrap();
+            let fin = FIN.to_be_bytes();
+            let mut stream = frame.as_ref().chain(fin.as_slice());
+            assert!(matches!(read(&mut stream).await.unwrap(), Frame::Data(b) if b == frame));
+            assert!(matches!(read(&mut stream).await.unwrap(), Frame::Fin));
+        }
+
+        #[tokio::test]
+        async fn deadline_applies_to_partial_prefix_and_body_but_not_idle() {
+            for partial in [&[0][..], &[0, 0, 0, 2, 0]] {
+                let (mut tx, mut rx) = duplex(16);
+                let mut pending = std::pin::pin!(read_with_timeout(&mut rx, Duration::ZERO));
+                assert!(
+                    timeout(Duration::from_millis(5), &mut pending)
+                        .await
+                        .is_err()
+                );
+                tx.write_all(partial).await.unwrap();
+                let result = timeout(Duration::from_secs(1), pending).await.unwrap();
+                assert!(matches!(result, Err(e) if e.is::<tokio::time::error::Elapsed>()));
+            }
+        }
+
+        #[test]
+        fn rejects_malformed_and_server_only_messages() {
+            let exec = ChannelOpen::Exec {
+                command: "cat".into(),
+            };
+            for body in [
+                &[][..],
+                &[7],          // unknown tag
+                &[0, 2, 1],    // short data
+                &[0, 0, 1],    // trailing data
+                &[0x80, 0, 0], // overlong data tag
+                &[4, 3],       // unknown signal
+                &[6, 0],       // trailing control bytes
+            ] {
+                assert!(validate(&exec, body).is_err(), "accepted {body:?}");
+            }
+            for msg in [
+                ChannelMessage::DataErr(vec![1]),
+                ChannelMessage::ExitStatus(0),
+            ] {
+                assert!(validate(&exec, &encode(&msg).unwrap()[LEN_PREFIX..]).is_err());
+            }
+        }
+
+        #[test]
+        fn only_accepts_input_for_the_open_channel() {
+            let exec = ChannelOpen::Exec {
+                command: "cat".into(),
+            };
+            let shell = ChannelOpen::Shell {
+                term: "xterm".into(),
+                cols: 80,
+                rows: 24,
+            };
+            let upload = ChannelOpen::WriteFile {
+                path: "out".into(),
+                mode: 0o600,
+            };
+            let listener = ChannelOpen::RemoteForwardListen {
+                bind: "127.0.0.1".into(),
+                port: 8080,
+            };
+            for (msg, allowed) in [
+                (ChannelMessage::Signal(Signal::Int), &exec),
+                (ChannelMessage::StdinEof, &exec),
+                (ChannelMessage::Resize { cols: 90, rows: 32 }, &shell),
+                (ChannelMessage::UploadEnd { bytes: 42 }, &upload),
+            ] {
+                let frame = encode(&msg).unwrap();
+                for open in [&exec, &shell, &upload, &listener] {
+                    assert_eq!(
+                        validate(open, &frame[LEN_PREFIX..]).is_ok(),
+                        open == allowed
+                    );
+                }
+            }
+            let frame = DataFrame::Data(b"abc").encode().unwrap();
+            let body = &frame[LEN_PREFIX..];
+            for open in [
+                &exec,
+                &shell,
+                &upload,
+                &ChannelOpen::Forward {
+                    host: "127.0.0.1".into(),
+                    port: 8080,
+                },
+                &ChannelOpen::RemoteForwardData { conn_ref: 1 },
+            ] {
+                validate(open, body).unwrap();
+            }
+            assert!(validate(&listener, body).is_err());
+        }
     }
 }
 

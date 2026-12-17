@@ -1,4 +1,5 @@
 //! Local login selection. Only a verified absence can reach bootstrap.
+mod admission;
 mod bootstrap;
 mod control;
 mod relay;
@@ -19,8 +20,9 @@ use runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    sync::{mpsc, oneshot},
     time::{Instant, timeout},
 };
 use wire::{Reply, Request};
@@ -250,11 +252,13 @@ pub(crate) async fn run(
     let id = method.id(target)?;
     let runtime = Runtime::open()?;
     let persist = options.control_persist.map_or(Duration::ZERO, |p| p.0);
-    let (mut lease, token, lifetime) = timeout(STARTUP, async {
+    let (mut lease, generation, lease_id, lifetime) = timeout(STARTUP, async {
         let mut lease = acquire(&runtime, &id, mode, target, &method, identity, persist).await?;
         wire::send(&mut lease, &Request::Attach(id.clone())).await?;
         match wire::recv(&mut lease).await? {
-            Reply::Attached(token, lifetime) => Ok((lease, token, lifetime)),
+            Reply::Attached(generation, lease_id, lifetime) => {
+                Ok((lease, generation, lease_id, lifetime))
+            }
             Reply::Untrusted => bail!("shared host trust changed; refusing attachment"),
             _ => bail!("master refused attachment"),
         }
@@ -265,15 +269,33 @@ pub(crate) async fn run(
         .checked_add(lifetime)
         .context("invalid admission lifetime")?;
     let (closed, rx) = tokio::sync::watch::channel(false);
+    let (tickets, mut requests) = mpsc::channel::<oneshot::Sender<Option<wire::Token>>>(8);
     let shared = relay::Shared::new(
         Admission::new(deadline, deadline),
         move || {
             let runtime = runtime.clone();
             let id = id.clone();
+            let tickets = tickets.clone();
             Box::pin(async move {
                 timeout(HANDSHAKE, async {
                     let mut socket = runtime.connect(&id).await?.context("master disappeared")?;
-                    wire::send(&mut socket, &Request::Channel(token)).await?;
+                    let (reply, issued) = oneshot::channel();
+                    tickets
+                        .try_send(reply)
+                        .context("lease ticket queue unavailable")?;
+                    let ticket = issued
+                        .await
+                        .context("lease closed before channel open")?
+                        .context("lease busy")?;
+                    wire::send(
+                        &mut socket,
+                        &Request::Channel {
+                            generation,
+                            lease: lease_id,
+                            ticket,
+                        },
+                    )
+                    .await?;
                     ensure!(
                         matches!(wire::recv(&mut socket).await?, Reply::Ok),
                         "lease rejected"
@@ -286,7 +308,21 @@ pub(crate) async fn run(
         rx,
     );
     let monitor = async {
-        let _ = lease.read_u8().await;
+        // Keep ticket exchanges serialized even when a pending dial is cancelled.
+        loop {
+            let reply = tokio::select! {
+                _ = lease.read_u8() => break,
+                Some(reply) = requests.recv() => reply,
+            };
+            let issue = async {
+                lease.write_u8(wire::TICKET).await?;
+                wire::recv::<Option<wire::Token>>(&mut lease).await
+            };
+            let Ok(Ok(ticket)) = timeout(HANDSHAKE, issue).await else {
+                break;
+            };
+            let _ = reply.send(ticket);
+        }
         closed.send_replace(true);
     };
     let session = Session::Shared(&shared);
