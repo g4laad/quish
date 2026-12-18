@@ -61,7 +61,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.103"
-base64 = "0.22.1"
+base64 = "0.23.1"
 bytes = "1.12.0"
 clap = { version = "4.6.1", features = ["derive"] }
 h3 = "0.0.8"

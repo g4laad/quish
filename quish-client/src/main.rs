@@ -493,7 +493,7 @@ fn run_totp(action: TotpAction) -> Result<()> {
             host,
             algorithm,
         } => {
-            let secret = totp::Secret::generate(algorithm);
+            let secret = totp::Secret::generate(algorithm).context("generating TOTP secret")?;
             let b32 = secret.base32();
             let uri = otpauth_uri(&user, &host, &b32, algorithm);
 

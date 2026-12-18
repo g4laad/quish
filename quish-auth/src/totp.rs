@@ -89,19 +89,17 @@ impl Secret {
     }
 
     /// Generate a fresh OS-random key as long as the digest (RFC 6238 §5.1).
-    pub fn generate(algorithm: Algorithm) -> Self {
-        use rand_core::RngCore;
-
+    pub fn generate(algorithm: Algorithm) -> Result<Self, getrandom::Error> {
         let len = match algorithm {
             Algorithm::Sha1 => 20,
             Algorithm::Sha256 => 32,
         };
         let mut key = vec![0; len];
-        rand_core::OsRng.fill_bytes(&mut key);
-        Self {
+        getrandom::fill(&mut key)?;
+        Ok(Self {
             algorithm,
             key: key.into(),
-        }
+        })
     }
 
     /// The untagged key for the `secret` parameter of an authenticator URI.
@@ -182,9 +180,8 @@ fn now_unix() -> u64 {
 /// per-connection state map keyed by the server-assigned `conn_id` — but it is
 /// unguessable so a stale/foreign token never matches.
 fn new_token() -> Option<String> {
-    use rand_core::RngCore;
     let mut buf = [0u8; 16];
-    rand_core::OsRng.try_fill_bytes(&mut buf).ok()?;
+    getrandom::fill(&mut buf).ok()?;
     Some(format!("{:032x}", u128::from_be_bytes(buf)))
 }
 

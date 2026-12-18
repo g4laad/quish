@@ -9,15 +9,9 @@
 //!
 //! ## Crypto backend
 //!
-//! `jsonwebtoken` v10 dropped its `ring` backend for pluggable
-//! [`CryptoProvider`](jsonwebtoken::crypto::CryptoProvider)s. Its bundled
-//! providers are unusable here: `rust_crypto` drags in the `rsa` crate
-//! (RUSTSEC-2023-0071, which fails `cargo deny`), and `aws-lc-rs` bundles the
-//! OpenSSL license (outside our allow-list). So this slice installs a **custom,
-//! EdDSA-only provider** backed by the `ed25519-dalek` we already depend on —
-//! pure Rust, no problematic transitive deps. `jsonwebtoken` still parses the
-//! JWKS, decodes the token, and enforces every registered-claim check
-//! (`exp`/`nbf`/`iss`/`aud`); we only supply the Ed25519 signature primitive.
+//! The custom EdDSA-only provider keeps strict Ed25519 verification in
+//! `ed25519-dalek` without enabling a general-purpose JWT signing backend.
+//! `jsonwebtoken` decodes the token and validates `exp`, `nbf`, `iss` and `aud`.
 //! Only the configured issuer's pinned Ed25519 keys are eligible. The JWT
 //! header can identify a pin but cannot enable another algorithm or key source.
 //!
@@ -31,7 +25,7 @@ use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, ensure};
-use jsonwebtoken::crypto::{CryptoProvider, JwkUtils, JwtSigner, JwtVerifier};
+use jsonwebtoken::crypto::{CryptoProvider, JwtSigner, JwtVerifier, KeyUtils};
 use jsonwebtoken::errors::{Error as JwtError, ErrorKind};
 use jsonwebtoken::jwk::{
     CommonParameters, EllipticCurve, KeyAlgorithm, KeyOperations, OctetKeyPairParameters,
@@ -39,6 +33,7 @@ use jsonwebtoken::jwk::{
 };
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Validation, decode, decode_header, get_current_timestamp,
+    signature,
 };
 
 use crate::{AuthBackend, ConnInfo, Credentials, Verdict};
@@ -56,11 +51,8 @@ struct EdVerifier(ed25519_dalek::VerifyingKey);
 
 impl signature::Verifier<Vec<u8>> for EdVerifier {
     fn verify(&self, msg: &[u8], sig: &Vec<u8>) -> Result<(), signature::Error> {
-        let sig = ed25519_dalek::Signature::from_slice(sig).map_err(|_| signature::Error::new())?;
-        // Strict verification rejects non-canonical / weak signatures.
-        self.0
-            .verify_strict(msg, &sig)
-            .map_err(|_| signature::Error::new())
+        let sig = ed25519_dalek::Signature::from_slice(sig)?;
+        self.0.verify_strict(msg, &sig)
     }
 }
 
@@ -82,7 +74,7 @@ fn verifier_factory(
 
 fn verifying_key(key: &DecodingKey) -> jsonwebtoken::errors::Result<ed25519_dalek::VerifyingKey> {
     let raw = key
-        .as_bytes()
+        .try_get_as_bytes()?
         .try_into()
         .map_err(|_| JwtError::from(ErrorKind::InvalidEddsaKey))?;
     ed25519_dalek::VerifyingKey::from_bytes(raw)
@@ -101,7 +93,7 @@ static PROVIDER: CryptoProvider = CryptoProvider {
     signer_factory,
     verifier_factory,
     // We never process RSA/EC JWKs or thumbprints, so the JWK utils stay unused.
-    jwk_utils: JwkUtils::new_unimplemented(),
+    key_utils: KeyUtils::new_unimplemented(),
 };
 
 /// Install our provider process-wide, exactly once. Must run before the first
@@ -606,6 +598,16 @@ mod tests {
     async fn wrong_algorithm_denies_even_with_valid_ed25519_signature() {
         let idp = idp("k1");
         let header = serde_json::json!({"alg": "HS256", "kid": "k1"});
+        let token = sign_token(&idp.signing, &header, &valid_claims());
+        assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
+    }
+
+    #[tokio::test]
+    async fn unknown_critical_header_denies_even_with_valid_signature() {
+        let idp = idp("k1");
+        let header = serde_json::json!({
+            "alg": "EdDSA", "kid": "k1", "crit": ["custom"], "custom": true
+        });
         let token = sign_token(&idp.signing, &header, &valid_claims());
         assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
     }

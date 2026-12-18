@@ -318,7 +318,8 @@ Ed25519 keys are supported; if present, `alg`, `use` and `key_ops` must be
 `EdDSA`, `sig` and `["verify"]`. Use unique key IDs during rotation, test the
 new key, then remove the retired one. A token without `kid` requires a single
 pin. Startup validates the file; invalid replacements fail closed. Tokens need
-`iat` and `exp`. Remove `[oidc]` where bearer authentication is insufficient.
+`iat` and `exp`. Unsupported critical JWT header extensions are rejected.
+Remove `[oidc]` where bearer authentication is insufficient.
 It cannot meet `require_composite_users` or coexist with `pubkey_totp`.
 
 **Replay caveat:** an OIDC token is not channel-bound; keep lifetimes short. A
@@ -569,7 +570,10 @@ Before tagging, run `cargo fmt --all --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, repeat Clippy with `--all-features` before `--`,
 and run `cargo test --workspace`, `cargo +nightly udeps --workspace --all-targets
 --all-features`, `cargo outdated --workspace`, `cargo audit` and `cargo deny check`.
-Review dependency and measurement changes before promotion.
+Review dependency and measurement changes before promotion. `cargo deny check`
+includes PAM. New duplicate versions fail the check; inspect their parents with
+`cargo tree --workspace --all-features --target all -d` and remove obsolete
+version exceptions from `deny.toml` when upstream requirements converge.
 
 ## Hardening
 
