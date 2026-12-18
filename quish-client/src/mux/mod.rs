@@ -121,6 +121,21 @@ impl Options {
     }
 }
 
+enum Source<'a> {
+    Oidc(Zeroizing<Vec<u8>>),
+    Key(&'a Path),
+    Password,
+}
+
+impl<'a> Source<'a> {
+    fn select(identity: Option<&'a Path>) -> Self {
+        match std::env::var("QUISH_OIDC_TOKEN") {
+            Ok(token) if !token.is_empty() => Self::Oidc(Zeroizing::new(token.into_bytes())),
+            _ => identity.map_or(Self::Password, Self::Key),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Method {
     Password,
@@ -129,17 +144,12 @@ pub(crate) enum Method {
 }
 impl Method {
     fn select(identity: Option<&Path>, profile: Option<String>) -> Result<Self> {
-        if std::env::var("QUISH_OIDC_TOKEN")
-            .map(Zeroizing::new)
-            .is_ok_and(|v| !v.is_empty())
-        {
-            return Ok(Self::Oidc(profile.unwrap_or_default()));
-        }
-        match identity {
-            Some(path) => Ok(Self::Key(quish_auth::pubkey::identity_fingerprint(
+        match Source::select(identity) {
+            Source::Oidc(_) => Ok(Self::Oidc(profile.unwrap_or_default())),
+            Source::Key(path) => Ok(Self::Key(quish_auth::pubkey::identity_fingerprint(
                 &Zeroizing::new(std::fs::read(path).context("reading identity")?),
             )?)),
-            None => Ok(Self::Password),
+            Source::Password => Ok(Self::Password),
         }
     }
     fn shareable(&self) -> bool {
@@ -198,22 +208,18 @@ impl Credentials<'_> {
                 };
                 Ok((kind, secret))
             }
-            Self::Foreground(identity) => {
-                if let Ok(token) = std::env::var("QUISH_OIDC_TOKEN")
-                    && !token.is_empty()
-                {
-                    return Ok((Kind::Oidc, Zeroizing::new(token.into_bytes())));
+            Self::Foreground(identity) => match Source::select(*identity) {
+                Source::Oidc(token) => Ok((Kind::Oidc, token)),
+                Source::Key(path) => Ok((
+                    Kind::Key,
+                    Zeroizing::new(std::fs::read(path).context("reading identity")?),
+                )),
+                Source::Password => {
+                    let password = std::env::var("QUISH_PASSWORD")
+                        .or_else(|_| rpassword::prompt_password(format!("{user}'s password: ")))?;
+                    Ok((Kind::Password, Zeroizing::new(password.into_bytes())))
                 }
-                if let Some(path) = identity {
-                    return Ok((
-                        Kind::Key,
-                        Zeroizing::new(std::fs::read(path).context("reading identity")?),
-                    ));
-                }
-                let password = std::env::var("QUISH_PASSWORD")
-                    .or_else(|_| rpassword::prompt_password(format!("{user}'s password: ")))?;
-                Ok((Kind::Password, Zeroizing::new(password.into_bytes())))
-            }
+            },
         }
     }
 }

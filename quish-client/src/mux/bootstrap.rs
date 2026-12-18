@@ -2,6 +2,7 @@
 //! lease after login; the public listener never accepts bootstrap messages.
 use super::{Credentials, Driver, Method, Runtime, STARTUP, Target, service, wire};
 use anyhow::{Context, Result, bail, ensure};
+use close_fds::CloseFdsBuilder;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -45,6 +46,9 @@ pub(super) async fn start(
         socket.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
         "wrong bootstrap peer"
     );
+    // Command remaps 0–2 before exec. Don't let inherited duplicates (e.g.
+    // 3>&1) keep the caller's pipes open for the master's entire lifetime.
+    CloseFdsBuilder::new().threadsafe(true).cloexecfrom(3);
     let mut process = Command::new(std::env::current_exe()?)
         .arg("--internal-master")
         .env_clear()

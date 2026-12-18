@@ -24,6 +24,7 @@ path = "src/main.rs"
 anyhow = "1.0.103"
 bytes = "1.12.0"
 clap = { version = "4.6.1", features = ["derive"] }
+close_fds = "0.3.2"
 futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
 h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.10"

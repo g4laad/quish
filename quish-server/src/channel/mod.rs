@@ -24,7 +24,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use tokio::io::Interest;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::warn;
 pub(crate) type FullStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
@@ -241,8 +241,22 @@ async fn read_output(fd: Option<&RegisteredFd>, buf: &mut [u8]) -> std::io::Resu
     }
 }
 
+enum Output<'a, 'b> {
+    File(&'a mut SendHalf),
+    Terminal(&'a Mutex<&'b mut SendHalf>),
+}
+
+impl Output<'_, '_> {
+    async fn write(&mut self, frame: Bytes) -> Result<()> {
+        match self {
+            Self::File(send) => send_frame(send, frame).await,
+            Self::Terminal(send) => send_frame(*send.lock().await, frame).await,
+        }
+    }
+}
+
 async fn drain_output(
-    send: &mut SendHalf,
+    mut send: Output<'_, '_>,
     stdout: RegisteredFd,
     mut stderr: Option<RegisteredFd>,
     pty: bool,
@@ -262,11 +276,11 @@ async fn drain_output(
                 Ok(0) => stdout = None,
                 Err(e) if pty && shell::pty_closed(&e) => stdout = None,
                 Err(e) => return Err(e.into()),
-                Ok(n) => send_frame(send, DataFrame::Data(&out[..n]).encode()?).await?,
+                Ok(n) => send.write(DataFrame::Data(&out[..n]).encode()?).await?,
             },
             n = read_output(stderr.as_ref(), &mut err) => match n? {
                 0 => stderr = None,
-                n => send_frame(send, DataFrame::DataErr(&err[..n]).encode()?).await?,
+                n => send.write(DataFrame::DataErr(&err[..n]).encode()?).await?,
             },
         }
     }
@@ -337,7 +351,44 @@ async fn with_frames<T, O>(reader: FrameReader, run: impl FnOnce(Frames) -> T) -
 where
     T: Future<Output = Result<O>>,
 {
-    supervise_frames(|tx| read_frames(reader, tx), run).await
+    supervise_frames(|tx| read_frames(reader, tx, None), run).await
+}
+
+// A saturated stdin queue prevents the reader from observing RESET_STREAM.
+// h3-quinn exposes STOP_SENDING only on writes. While the queue stays full,
+// probe the independent response direction with a zero-byte stdout message.
+// Never time out the process or interrupt a partially written output frame.
+async fn with_terminal<T: Future<Output = Result<i32>>>(
+    reader: FrameReader,
+    output: &Mutex<&mut SendHalf>,
+    run: impl FnOnce(Frames) -> T,
+) -> Result<i32> {
+    let blocked = Arc::new(Notify::new());
+    let reader_signal = blocked.clone();
+    supervise_frames(
+        |tx| read_frames(reader, tx, Some(reader_signal)),
+        |frames| async move {
+            let probe = async {
+                loop {
+                    blocked.notified().await;
+                    if let Ok(mut stream) = output.try_lock() {
+                        send_frame(&mut stream, DataFrame::Data(&[]).encode()?).await?;
+                    }
+                }
+            };
+            let session = async {
+                let code = run(frames).await?;
+                // Finish any probe before the caller writes ExitStatus.
+                drop(output.lock().await);
+                Ok(code)
+            };
+            tokio::select! {
+                result = session => result,
+                result = probe => result,
+            }
+        },
+    )
+    .await
 }
 
 /// A reader error cancels even a pump blocked sending output. Only a successful
@@ -375,10 +426,26 @@ where
 async fn read_frames(
     mut reader: FrameReader,
     tx: mpsc::Sender<Option<ChannelMessage>>,
+    blocked: Option<Arc<Notify>>,
 ) -> Result<()> {
     while let Some(body) = reader.next_frame().await? {
         let msg = quish_proto::decode::<ChannelMessage>(&body)?;
-        if tx.send(Some(msg)).await.is_err() {
+        let send = tx.send(Some(msg));
+        tokio::pin!(send);
+        let sent = if let Some(signal) = &blocked
+            && tx.capacity() == 0
+        {
+            let interval = std::time::Duration::from_millis(500);
+            loop {
+                match tokio::time::timeout(interval, &mut send).await {
+                    Ok(result) => break result,
+                    Err(_) => signal.notify_one(),
+                }
+            }
+        } else {
+            send.await
+        };
+        if sent.is_err() {
             break;
         }
     }
@@ -399,9 +466,9 @@ fn read_loop(mut reader: impl Read, tx: mpsc::Sender<Vec<u8>>) -> io::Result<()>
     }
 }
 
-async fn drain_chunks(send: &mut SendHalf, mut chunks: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+async fn drain_chunks(mut send: Output<'_, '_>, mut chunks: mpsc::Receiver<Vec<u8>>) -> Result<()> {
     while let Some(bytes) = chunks.recv().await {
-        send_frame(send, DataFrame::Data(&bytes).encode()?).await?;
+        send.write(DataFrame::Data(&bytes).encode()?).await?;
     }
     Ok(())
 }

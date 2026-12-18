@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use h3::ext::Protocol;
 use http::{HeaderValue, Request, StatusCode};
-use quish_proto::{Capabilities, ChannelOpen};
+use quish_proto::{Capabilities, ChannelOpen, single_header};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
@@ -255,12 +255,6 @@ async fn login(
         }
     }
     Err(authentication_failed())
-}
-
-fn single_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 fn login_lifetime(headers: &http::HeaderMap) -> Result<Duration> {

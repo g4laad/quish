@@ -696,10 +696,11 @@ async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) 
 
     let lhost = spec.lhost.as_str();
     stream::try_unfold(recv, |mut reader| async move {
-        let body = reader
-            .next_frame()
-            .await?
-            .context("remote-forward control channel closed")?;
+        let body = match reader.next_frame().await {
+            // Admission can be refused by trailer after a successful CONNECT.
+            Err(err) if err.is::<quish_client::LoginExpired>() => return Ok(None),
+            result => result?.context("remote-forward control channel closed")?,
+        };
         let quish_proto::AcceptedSignal { conn_ref } =
             quish_proto::decode::<quish_proto::AcceptedSignal>(&body)
                 .context("decoding remote-forward accept signal")?;

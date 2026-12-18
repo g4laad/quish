@@ -98,9 +98,11 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
                     stdin_open = false;
                     if caps.exec_stdin_eof {
                         writer.send(&ChannelMessage::StdinEof).await?;
-                    } else {
+                    } else if !interactive {
                         writer.finish().await?;
                     }
+                    // PTYs have no directional EOF. Keep the request live for
+                    // resize and RESET even after redirected stdin runs out.
                 }
             },
             _ = recv_sig(&mut winch), if !writer.finished() => {

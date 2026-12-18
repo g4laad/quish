@@ -1,6 +1,9 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+#[path = "mux_descriptors.rs"]
+mod mux_descriptors;
+
 fn private_home() -> tempfile::TempDir {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -340,6 +343,98 @@ async fn foreground_death_releases_half_closed_forward_on_persistent_master() {
     }).await;
 }
 
+#[tokio::test]
+#[ignore]
+async fn foreground_death_reaps_exec_with_backpressured_stdin() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = lifecycle_server();
+        server.seed_pin(home);
+        let target = format!("testuser@{}", server.addr);
+        let mut owner = foreground(home)
+            .args([
+                "--control-master",
+                "auto",
+                "--control-persist",
+                "30s",
+                &target,
+                "echo $$; exec sleep 60",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = tokio::io::BufReader::new(owner.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).await.unwrap();
+        let pid = line.trim().parse().unwrap();
+        // Fill the remote pipe and the bounded frame queue, then keep the
+        // writer alive until the foreground dies. No remote output can help.
+        let mut stdin = owner.stdin.take().unwrap();
+        let chunk = [0; 8192];
+        for _ in 0..128 {
+            stdin.write_all(&chunk).await.unwrap();
+        }
+        let sibling =
+            || ok(client(home).args(["--control-master", "require", &target, "echo alive"]));
+        assert_eq!(sibling(), "alive\n");
+        owner.kill().await.unwrap();
+        lifecycle::reaped(pid).await;
+        assert_eq!(sibling(), "alive\n");
+        ok(client(home).args(["control", "exit", &target]));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn foreground_death_after_shell_stdin_eof_reaps_silent_pty() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = lifecycle_server();
+        server.seed_pin(home);
+        let target = format!("testuser@{}", server.addr);
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = gate.local_addr().unwrap().port();
+        let mut owner = foreground(home)
+            .args([
+                "--control-master",
+                "auto",
+                "--control-persist",
+                "30s",
+                &target,
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let command = format!("exec 3<>/dev/tcp/127.0.0.1/{port}; echo $$ >&3; exec sleep 60\n");
+        owner
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(command.as_bytes())
+            .await
+            .unwrap();
+        let (gate, _) = gate.accept().await.unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(gate)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let pid = line.trim().parse().unwrap();
+        let sibling =
+            || ok(client(home).args(["--control-master", "require", &target, "echo alive"]));
+        assert_eq!(sibling(), "alive\n");
+        owner.kill().await.unwrap();
+        lifecycle::reaped(pid).await;
+        assert_eq!(sibling(), "alive\n");
+        ok(client(home).args(["control", "exit", &target]));
+    })
+    .await;
+}
 async fn exec_after_eof(home: &Path) {
     use nix::sys::signal::Signal;
     use tokio::io::AsyncWriteExt;

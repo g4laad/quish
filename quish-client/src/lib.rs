@@ -250,12 +250,11 @@ impl ChannelReader {
                             .await
                             .context("transport interrupted while finishing channel receive")?;
                         if let Some(trailers) = trailers {
-                            let mut values = trailers.get_all(quish_proto::HEADER_ADMISSION).iter();
                             ensure!(
-                                values
-                                    .next()
-                                    .is_some_and(|v| v == quish_proto::ADMISSION_EXPIRED)
-                                    && values.next().is_none(),
+                                quish_proto::single_header(
+                                    &trailers,
+                                    quish_proto::HEADER_ADMISSION
+                                ) == Some(quish_proto::ADMISSION_EXPIRED),
                                 "invalid admission trailer"
                             );
                             admission

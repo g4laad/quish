@@ -14,6 +14,7 @@ use h3::ext::Protocol;
 use http::{Method, Response, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
+use quish_proto::single_header;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{info, warn};
@@ -501,12 +502,6 @@ struct Connection {
     forwards: Arc<ForwardManager>,
 }
 
-fn single<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
-}
-
 impl Connection {
     async fn handle_request(
         &self,
@@ -524,10 +519,10 @@ impl Connection {
             return reject(stream, StatusCode::NOT_FOUND).await;
         }
         let headers = req.headers();
-        if !quish_proto::version_supported(single(headers, quish_proto::HEADER_VERSION)) {
+        if !quish_proto::version_supported(single_header(headers, quish_proto::HEADER_VERSION)) {
             return reject(stream, StatusCode::UPGRADE_REQUIRED).await;
         }
-        match single(headers, quish_proto::HEADER_PURPOSE) {
+        match single_header(headers, quish_proto::HEADER_PURPOSE) {
             Some(quish_proto::PURPOSE_LOGIN) => {
                 self.login(stream, headers, accepted, AUTH_DEADLINE).await
             }
@@ -584,9 +579,9 @@ impl Connection {
         let ip = self.conn_info.peer_addr.ip();
         tokio::time::sleep(self.limiter.backoff(ip)).await;
         let started = Instant::now();
-        let answer = single(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
+        let answer = single_header(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
             .and_then(quish_proto::decode_challenge_answer);
-        let authorization = single(headers, quish_proto::HEADER_AUTHORIZATION)
+        let authorization = single_header(headers, quish_proto::HEADER_AUTHORIZATION)
             .filter(|_| !headers.contains_key(quish_proto::HEADER_CHALLENGE))
             .filter(|_| {
                 !headers.contains_key(quish_proto::HEADER_CHALLENGE_RESPONSE) || answer.is_some()

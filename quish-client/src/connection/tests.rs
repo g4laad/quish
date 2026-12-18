@@ -697,6 +697,18 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
     .unwrap();
 }
 
+async fn refuse_after_connect(stream: &mut RequestStream) {
+    stream.send_response(Response::new(())).await.unwrap();
+    assert!(stream.recv_data().await.unwrap().is_some());
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        quish_proto::HEADER_ADMISSION,
+        HeaderValue::from_static(quish_proto::ADMISSION_EXPIRED),
+    );
+    stream.send_trailers(trailers).await.unwrap();
+    stream.finish().await.unwrap();
+}
+
 #[tokio::test]
 async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
     async fn operation(conn: &impl Connection) -> Result<()> {
@@ -724,15 +736,7 @@ async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
             let server = async {
                 peer.login(None).await;
                 let mut stream = peer.channel().await;
-                stream.send_response(Response::new(())).await.unwrap();
-                assert!(stream.recv_data().await.unwrap().is_some());
-                let mut trailers = http::HeaderMap::new();
-                trailers.insert(
-                    quish_proto::HEADER_ADMISSION,
-                    HeaderValue::from_static(quish_proto::ADMISSION_EXPIRED),
-                );
-                stream.send_trailers(trailers).await.unwrap();
-                stream.finish().await.unwrap();
+                refuse_after_connect(&mut stream).await;
                 peer.expect_clean_close().await;
             };
             let (result, ()) = tokio::join!(client, server);
@@ -937,6 +941,62 @@ async fn expired_forward_admission_drains_an_already_open_bridge() {
             assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
 
             // The first stream can still deliver data and finish normally.
+            let payload = quish_proto::ChannelMessage::Data(b"tail".to_vec());
+            data.send_data(Bytes::from(quish_proto::encode(&payload).unwrap()))
+                .await
+                .unwrap();
+            data.finish().await.unwrap();
+            let mut received = Vec::new();
+            active.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"tail");
+            active.shutdown().await.unwrap();
+            peer.expect_clean_close().await;
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result.unwrap_err().to_string(), "login expired");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expired_listener_trailer_drains_a_sibling_bridge() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    timeout(DEADLINE, async {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let specs = [8000, 8001].map(|rport| crate::RemoteForwardSpec {
+            bind: "127.0.0.1".parse().unwrap(),
+            rport,
+            lhost: "127.0.0.1".into(),
+            lport: target.local_addr().unwrap().port(),
+        });
+        let (transport, host, mut peer) = pair().await;
+        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+            crate::run_forwarding(conn, vec![], specs.into()).await
+        });
+        let server = async {
+            peer.login(None).await;
+            let mut control = peer.channel().await;
+            let mut denied = peer.channel().await;
+            control.send_response(Response::new(())).await.unwrap();
+            assert!(control.recv_data().await.unwrap().is_some());
+            let accepted = quish_proto::AcceptedSignal { conn_ref: 1 };
+            control
+                .send_data(Bytes::from(quish_proto::encode(&accepted).unwrap()))
+                .await
+                .unwrap();
+            let (mut active, _) = target.accept().await.unwrap();
+            let mut data = peer.channel().await;
+            data.send_response(Response::new(())).await.unwrap();
+            assert!(data.recv_data().await.unwrap().is_some());
+
+            refuse_after_connect(&mut denied).await;
+            // Wait for the first listener to release its port before sending the tail.
+            assert!(control.recv_data().await.is_err());
             let payload = quish_proto::ChannelMessage::Data(b"tail".to_vec());
             data.send_data(Bytes::from(quish_proto::encode(&payload).unwrap()))
                 .await

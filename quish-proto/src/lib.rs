@@ -20,6 +20,13 @@ pub const ALPN: &[u8] = b"h3";
 /// Header carrying [`PROTOCOL_VERSION`] as a decimal string.
 pub const HEADER_VERSION: &str = "quish-version";
 
+/// Security-sensitive fields must be single-valued and valid header text.
+pub fn single_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
 /// Exactly one purpose is required on every CONNECT.
 pub const HEADER_PURPOSE: &str = "quish-purpose";
 pub const PURPOSE_LOGIN: &str = "login";

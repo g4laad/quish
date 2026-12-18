@@ -44,7 +44,7 @@ pub(super) async fn download(
             return session
                 .complete(
                     no_input(frames),
-                    drain_output(send, descriptor(out)?, None, false),
+                    drain_output(super::Output::File(send), descriptor(out)?, None, false),
                 )
                 .await;
         }
@@ -62,7 +62,7 @@ pub(super) async fn download(
         });
 
         let drain = async {
-            let (code, ()) = tokio::try_join!(reader, drain_chunks(send, rx))?;
+            let (code, ()) = tokio::try_join!(reader, drain_chunks(super::Output::File(send), rx))?;
             Ok(code)
         };
         tokio::pin!(drain);

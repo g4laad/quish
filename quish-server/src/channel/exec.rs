@@ -1,7 +1,7 @@
 //! Exec channels keep accepting signals after negotiated stdin EOF.
 use super::{
-    FrameReader, Frames, Resources, SendHalf, Session, descriptor, drain_output, with_frames,
-    write_bytes,
+    FrameReader, Frames, Output, Resources, SendHalf, Session, descriptor, drain_output,
+    with_terminal, write_bytes,
 };
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
@@ -26,14 +26,20 @@ pub(super) async fn run(
             client.spawn(Request::SpawnExec { grant, command }).await?
         }
     };
-    with_frames(reader, |frames| async move {
+    let stream = tokio::sync::Mutex::new(send);
+    with_terminal(reader, &stream, |frames| async {
         let input = pump_input(
             frames,
             descriptor(stdin)?,
             session.signals.clone(),
             stdin_eof,
         );
-        let output = drain_output(send, descriptor(stdout)?, Some(descriptor(stderr)?), false);
+        let output = drain_output(
+            Output::Terminal(&stream),
+            descriptor(stdout)?,
+            Some(descriptor(stderr)?),
+            false,
+        );
         session.complete(input, output).await
     })
     .await

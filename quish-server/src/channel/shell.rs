@@ -1,7 +1,7 @@
 //! Interactive shell: both adapters merge stderr into PTY output.
 use super::{
-    FrameReader, Frames, Resources, SendHalf, Session, descriptor, drain_chunks, drain_output,
-    flush_writer, read_loop, with_frames, write_bytes,
+    FrameReader, Frames, Output, Resources, SendHalf, Session, descriptor, drain_chunks,
+    drain_output, flush_writer, read_loop, with_terminal, write_bytes,
 };
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
@@ -27,11 +27,14 @@ pub(super) async fn run(
             let input = descriptor(master)?;
             resize(input.get_ref(), cols, rows)?;
             let output = descriptor(input.get_ref().try_clone()?.into())?;
-            with_frames(reader, |frames| {
-                session.complete(
-                    Input::Master(input).pump(frames),
-                    drain_output(send, output, None, true),
-                )
+            let stream = tokio::sync::Mutex::new(send);
+            with_terminal(reader, &stream, |frames| async {
+                session
+                    .complete(
+                        Input::Master(input).pump(frames),
+                        drain_output(Output::Terminal(&stream), output, None, true),
+                    )
+                    .await
             })
             .await
         }
@@ -133,14 +136,15 @@ async fn local(
         Ok(())
     });
 
-    with_frames(reader, |frames| async move {
+    let stream = tokio::sync::Mutex::new(send);
+    with_terminal(reader, &stream, |frames| async {
         let input = Input::Portable {
             master: pair.master,
             writer: in_tx,
         }
         .pump(frames);
         let drain = async {
-            drain_chunks(send, out_rx).await?;
+            drain_chunks(Output::Terminal(&stream), out_rx).await?;
             output.await??;
             Ok(())
         };
