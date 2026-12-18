@@ -582,6 +582,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_proof_bursts_leave_capacity_for_authenticated_retries() {
+        use quish_auth::pubkey::{KeyAlgorithm, PubkeyBackend, build_token, generate_keypair};
+
+        for algorithm in [
+            KeyAlgorithm::Ed25519,
+            KeyAlgorithm::P384,
+            KeyAlgorithm::MlDsa44Ed25519,
+        ] {
+            let (key, public) = generate_keypair("alice", algorithm).unwrap();
+            let keys = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(keys.path(), public).unwrap();
+            let registry = test_registry(vec![Box::new(PubkeyBackend::new(keys.path().into()))]);
+            let proof = |binding| {
+                quish_auth::bearer_header(&build_token(key.as_bytes(), "alice", &binding).unwrap())
+            };
+            // Both proofs match the authorized identity. Only the signature
+            // over the wrong exporter should fail, not parsing or key lookup.
+            let invalid = proof([1; 32]);
+            let valid = proof([0; 32]);
+            run_sessions([], registry, async |client, []| {
+                let client = Arc::new(client);
+                for (header, allowed) in [(&invalid, false), (&valid, true)] {
+                    let mut jobs = JoinSet::new();
+                    for conn_id in 1..=ipc::AUTH_LIMIT as u64 + 1 {
+                        let client = client.clone();
+                        let request = Request::Authenticate {
+                            conn_id,
+                            authorization: Some(header.clone()),
+                            peer: "127.0.0.1:1".into(),
+                            channel_binding: [0; 32],
+                            challenge_answer: None,
+                        };
+                        jobs.spawn(async move { call(&client, request).await });
+                    }
+                    while let Some(reply) = jobs.join_next().await {
+                        assert!(matches!(
+                            (allowed, reply.unwrap()),
+                            (false, Response::Denied) | (true, Response::Authenticated { .. })
+                        ));
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn composite_totp_commits_only_the_final_monitor_identity() {
         use quish_auth::pubkey::{PubkeyBackend, build_token};
         use quish_auth::totp::{Secret, TotpBackend, Verifier, current_code};

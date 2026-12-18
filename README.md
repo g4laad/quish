@@ -181,7 +181,17 @@ Ed25519 credentials are unchanged.
   and the entire `authorized_keys` file each have independent 64 KiB limits;
   an oversized file authorizes nothing. `ssh-mldsa87-p384` is not accepted:
   its maximum inline Authorization value alone would take 10,267 bytes, and
-  OpenSSH 10.6p1 lacks that key type.
+  OpenSSH 10.6p1 lacks that key type. The [upstream implementation](https://github.com/openssh/openssh-portable/tree/3faca290fadf9c97955f0ee9db693e290a168617)
+  uses a 2,693-byte public value and up to 4,733 signature bytes including
+  both ECDSA integers. Even a one-byte username exceeds the H3 budget.
+
+For comparison, upstream `sshkey_sign` / `sshkey_verify` averaged 938 / 229 µs
+for ML-DSA-44/Ed25519 and 1,695 / 702 µs for ML-DSA-87/P-384 on an i5-13500
+with OpenSSL 3.5.5. These are isolated OpenSSH costs, not Quish login times:
+100 serial operations per profile after one warm-up, 1,659 / 3,008-byte
+messages respectively, with keys generated and public blobs parsed before
+timing. Reassess interoperability and measure full logins before enabling a
+larger profile; do not raise the shared header limit.
 
 ### Server trust and rotation
 
