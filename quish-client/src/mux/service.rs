@@ -1,5 +1,5 @@
 use super::{
-    HANDSHAKE,
+    DRAIN, HANDSHAKE,
     admission::{Claims, Limits},
     relay,
     runtime::Bound,
@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use quish_client::Connection;
 use std::{collections::HashMap, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     sync::{Semaphore, mpsc},
     time::{Instant, sleep_until, timeout},
@@ -54,21 +54,33 @@ impl<C: Connection> Master<'_, C> {
         let claims = Claims::default();
         let mut channels = FuturesUnordered::new();
         let mut sequence = 0;
+        let mut draining = false;
         loop {
             tokio::select! {
                 biased;
+                _ = self.conn.admission().expired(), if !draining => {
+                    // Wake idle listeners without ending the lease: the foreground
+                    // may still be consuming output already queued on a channel.
+                    draining = true;
+                    tickets.clear();
+                    if !matches!(timeout(HANDSHAKE, socket.write_u8(DRAIN)).await, Ok(Ok(()))) { break; }
+                }
                 byte = socket.read_u8() => {
                     if !matches!(byte, Ok(wire::TICKET)) { break; }
                     let now = Instant::now();
                     tickets.retain(|_, deadline| *deadline > now);
-                    let ticket = if tickets.len() < PER_LEASE {
+                    let ticket = if !draining && tickets.len() < PER_LEASE {
                         let Ok(ticket) = random() else { break };
                         tickets.insert(ticket, now + HANDSHAKE);
                         Some(ticket)
                     } else {
                         None
                     };
-                    if !matches!(timeout(HANDSHAKE, wire::send(&mut socket, &ticket)).await, Ok(Ok(()))) { break; }
+                    let send = async {
+                        socket.write_u8(wire::TICKET).await?;
+                        wire::send(&mut socket, &ticket).await
+                    };
+                    if !matches!(timeout(HANDSHAKE, send).await, Ok(Ok(()))) { break; }
                 }
                 Some(_) = channels.next(), if !channels.is_empty() => {}
                 Some((mut stream, ticket)) = incoming.recv() => {
@@ -226,22 +238,73 @@ pub(super) async fn run(
     Ok(())
 }
 
+/// Exercise the real lease, ticket monitor and relay on connected Unix sockets,
+/// bypassing only filesystem discovery, bootstrap and the public accept queue.
+#[cfg(test)]
+pub(crate) async fn with_lease(
+    conn: &impl Connection,
+    operation: impl AsyncFnOnce(&super::Session<'_>) -> Result<()>,
+) -> Result<()> {
+    let master = Master {
+        conn,
+        generation: random()?,
+        limits: Limits::new(),
+        pending: Semaphore::new(64),
+    };
+    let (mut lease, control) = UnixStream::pair()?;
+    let (dispatch, incoming) = mpsc::channel(PER_LEASE);
+    let (tickets, requests) = mpsc::channel(PER_LEASE);
+    let (_live, closed) = tokio::sync::watch::channel(false);
+    let deadline = Instant::now() + conn.admission().remaining();
+    let shared = relay::Shared::new(
+        quish_client::Admission::new(deadline, deadline),
+        move || {
+            let dispatch = dispatch.clone();
+            let tickets = tickets.clone();
+            Box::pin(async move {
+                let (mut client, stream) = UnixStream::pair()?;
+                dispatch
+                    .send((stream, super::ticket(&tickets).await?))
+                    .await?;
+                ensure!(
+                    matches!(wire::recv(&mut client).await?, Reply::Ok),
+                    "lease rejected"
+                );
+                Ok(client)
+            })
+        },
+        closed,
+    );
+    let session = super::Session::Shared(&shared);
+    tokio::select! {
+        biased;
+        _ = conn.closed() => anyhow::bail!("transport lost"),
+        _ = master.lease(control, 0, incoming) => anyhow::bail!("lease lost"),
+        _ = super::monitor_lease(&mut lease, requests, shared.admission()) => anyhow::bail!("monitor ended"),
+        result = operation(&session) => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quish_client::{Admission, Relay};
-    use tokio::io::AsyncWriteExt;
+    use quish_client::Admission;
 
     #[tokio::test]
     async fn malformed_handshakes_never_reach_dispatch() -> Result<()> {
-        for body in [vec![0, 2], vec![2, 255], vec![2, 2, 0], vec![0; 129]] {
+        for body in [
+            vec![0, 2],
+            vec![wire::VERSION, 255],
+            vec![wire::VERSION, 2, 0],
+            vec![0; 129],
+        ] {
             let (mut client, server) = UnixStream::pair()?;
             wire::write(&mut client, &body).await?;
             assert!(handshake(server).await.is_err());
         }
         let (mut client, server) = UnixStream::pair()?;
         client.write_u32(32).await?;
-        client.write_u8(2).await?;
+        client.write_u8(wire::VERSION).await?;
         client.shutdown().await?;
         assert!(handshake(server).await.is_err());
         Ok(())
@@ -250,7 +313,20 @@ mod tests {
     #[tokio::test]
     async fn tickets_are_single_use_and_lease_loss_aborts_pending_opens() -> Result<()> {
         let until = Instant::now() + Duration::from_secs(60);
-        let (conn, mut remote) = Relay::new(Admission::new(until, until));
+        let (opens, mut remote) = mpsc::channel(1);
+        let (_live, closed) = tokio::sync::watch::channel(false);
+        let conn = relay::Shared::new(
+            Admission::new(until, until),
+            move || {
+                let opens = opens.clone();
+                Box::pin(async move {
+                    let (local, server) = UnixStream::pair()?;
+                    opens.send(server).await?;
+                    Ok(local)
+                })
+            },
+            closed,
+        );
         let master = Master {
             conn: &conn,
             generation: random()?,
@@ -261,6 +337,7 @@ mod tests {
         let (dispatch, incoming) = mpsc::channel(PER_LEASE);
         let exchange = async {
             lease.write_u8(wire::TICKET).await?;
+            assert_eq!(lease.read_u8().await?, wire::TICKET);
             let ticket = wire::recv::<Option<Token>>(&mut lease).await?.unwrap();
             let (mut channel, stream) = UnixStream::pair()?;
             dispatch.send((stream, ticket)).await?;
@@ -275,9 +352,14 @@ mod tests {
                 command: "true".into(),
             };
             channel.write_all(&quish_proto::encode(&open)?).await?;
-            let _pending = remote.recv().await.unwrap();
+            let mut pending = remote.recv().await.unwrap();
+            assert!(matches!(
+                quish_client::local::read(&mut pending).await?,
+                quish_client::local::Frame::Data(_)
+            ));
             drop(lease);
             assert_eq!(channel.read(&mut [0]).await?, 0);
+            assert_eq!(pending.read(&mut [0]).await?, 0);
             Ok::<_, anyhow::Error>(())
         };
         let (id, result) = timeout(Duration::from_secs(2), async {

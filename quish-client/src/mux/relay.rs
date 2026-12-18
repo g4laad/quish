@@ -197,7 +197,12 @@ async fn bridge(
                     return Ok(());
                 }
                 Err(error) => {
-                    tx.write_u32(local::RESET).await?;
+                    let marker = if error.is::<quish_client::LoginExpired>() {
+                        local::EXPIRED
+                    } else {
+                        local::RESET
+                    };
+                    tx.write_u32(marker).await?;
                     return Err(error);
                 }
             }
@@ -220,6 +225,7 @@ async fn bridge(
                     }
                     local::Frame::Fin if !writer.finished() => writer.finish().await,
                     local::Frame::Fin => return Ok(()),
+                    local::Frame::Expired => bail!("unexpected client expiry"),
                     local::Frame::Reset => {
                         writer.cancel();
                         return Ok(());
@@ -240,7 +246,15 @@ async fn bridge(
         };
         tokio::pin!(up);
         tokio::select! {
-            result = &mut up => result?,
+            result = &mut up => {
+                if let Err(error) = result {
+                    // An early rejection may already be waiting on the reply
+                    // stream. Forward it before dropping the failed channel.
+                    use futures_util::FutureExt;
+                    let _ = down.as_mut().now_or_never();
+                    return Err(error);
+                }
+            }
             result = &mut down => {
                 result?;
                 return up.await;

@@ -1,7 +1,7 @@
 //! One forwarding policy and bounded rendezvous table per server.
 use super::{FrameReader, SendHalf, send_frame, send_msg, with_frames};
 use anyhow::{Context, Result};
-use quish_proto::DataFrame;
+use quish_proto::{ChannelMessage, DataFrame};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -265,7 +265,13 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
     let stream = &mut *send;
     let result = with_frames(reader, |mut frames| async move {
         let to_tcp = async move {
-            while let Some(bytes) = frames.data().await? {
+            let explicit_eof = loop {
+                let bytes = match frames.recv().await? {
+                    Some(ChannelMessage::Data(bytes)) => bytes,
+                    Some(ChannelMessage::ForwardEof) => break true,
+                    None => break false,
+                    _ => anyhow::bail!("unexpected forward input"),
+                };
                 let mut remaining = bytes.as_slice();
                 while !remaining.is_empty() {
                     match tcp_write.write(remaining).await {
@@ -275,13 +281,19 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
                         Err(e) => return Err(e.into()),
                     }
                 }
-            }
+            };
             loop {
                 match tcp_write.shutdown().await {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    result => return result.context("half-closing TCP stream"),
+                    result => break result.context("half-closing TCP stream")?,
                 }
             }
+            // The request reader remains live after TCP EOF. A RESET now
+            // interrupts the other pump even if its TCP peer never writes.
+            if explicit_eof {
+                anyhow::ensure!(frames.recv().await?.is_none(), "input after forward EOF");
+            }
+            Ok::<_, anyhow::Error>(())
         };
         let to_h3 = async {
             let mut buf = [0; 8192];

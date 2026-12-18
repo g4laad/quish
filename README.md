@@ -394,7 +394,9 @@ the CLI logs to stderr and a master started with debugging sends lifecycle
 events to local syslog when available. Match the ID from `control check`.
 
 Server login expiry still limits new channels, including later files in a
-copy or new forwarded connections. Failed operations are not replayed.
+copy or new forwarded connections. If admission expires during channel
+setup, `login expired` means the server refused to start that operation.
+Failed operations are not replayed.
 Forwards belong only to the invocation that requested them. A master allows
 16 simultaneous channels, at most eight per invocation. Copies and forwards
 share up to 12 of those slots, including at most six remote listeners. A busy
@@ -528,7 +530,13 @@ cargo build --locked --release --workspace
 cargo test --locked --release -p quish-server --test e2e -- --ignored --nocapture
 dist/test/run-privsep-e2e.sh
 getconf CLK_TCK
+dist/test/measure-mux.py --samples 5 --rtt-ms 40
 ```
+
+The multiplexing probe compares separate cold, warm and direct commands on
+loopback and through a delayed UDP relay. It checks server login and connection
+IDs, reports median idle master RSS and descriptor count, and times `control
+exit` through process termination. It needs Linux and Python 3.9 or later.
 
 The Podman image runs production key logins without PAM, then the PAM suite
 with privilege separation and enforcing seccomp (including shell, exec, `cp`

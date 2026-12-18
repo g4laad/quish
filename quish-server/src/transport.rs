@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +19,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{info, warn};
 
 use crate::channel::{self, ForwardManager, FullStream as ReqStream};
+use crate::ipc::Grant;
 use crate::ratelimit::RateLimiter;
 use crate::worker::MonitorClient;
 
@@ -27,9 +29,9 @@ pub(crate) mod tls_tests;
 /// Outcome of one authentication attempt as the transport presents it.
 pub(crate) enum AuthOutcome {
     Allow {
+        grant: Grant,
         account_header: String,
-        /// Absolute deadline for opening new channels.
-        deadline: Instant,
+        deadline: Deadline,
     },
     /// Terminal failure: an identical `401`, floored to the constant-time delay.
     Deny,
@@ -102,18 +104,70 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 /// via config file / `--max-auth-fails`; this is the built-in fallback.
 pub(crate) const DEFAULT_MAX_AUTH_FAILS: u32 = 6;
 
-/// Convert the verified wall-clock cap once. Keep-alives and subsequent
-/// changes to the system clock cannot extend a login.
-pub(crate) fn admission_deadline(
-    lifetime: Duration,
+/// CLOCK_MONOTONIC pauses during suspend. Keep the verified absolute expiry
+/// too, and check both clocks before admitting work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deadline {
+    monotonic: Instant,
     expires_at: Option<SystemTime>,
-) -> Option<Instant> {
-    let now = Instant::now();
-    let remaining = match expires_at {
-        Some(expiry) => lifetime.min(expiry.duration_since(SystemTime::now()).ok()?),
-        None => lifetime,
-    };
-    (remaining >= Duration::from_millis(1)).then(|| now + remaining)
+}
+
+impl Deadline {
+    /// Anchor the shorter lifetime to monotonic time so that wall-clock
+    /// rollback cannot extend a login.
+    pub(crate) fn new(lifetime: Duration, expires_at: Option<SystemTime>) -> Option<Self> {
+        let now = Instant::now();
+        let remaining = match expires_at {
+            Some(expiry) => lifetime.min(expiry.duration_since(SystemTime::now()).ok()?),
+            None => lifetime,
+        };
+        (remaining >= Duration::from_millis(1)).then(|| Self {
+            monotonic: now + remaining,
+            expires_at,
+        })
+    }
+
+    pub(crate) fn from_remaining(remaining: Duration, expires_at: Option<SystemTime>) -> Self {
+        Self {
+            monotonic: Instant::now() + remaining,
+            expires_at,
+        }
+    }
+
+    pub(crate) fn remaining(self) -> Duration {
+        let remaining = self.monotonic.saturating_duration_since(Instant::now());
+        match self.expires_at {
+            Some(expiry) => {
+                remaining.min(expiry.duration_since(SystemTime::now()).unwrap_or_default())
+            }
+            None => remaining,
+        }
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Recheck wall expiry even when idle. This only bounds drain latency;
+    /// admission itself checks expiry synchronously.
+    pub(crate) fn next_check(self) -> Duration {
+        let remaining = self.remaining();
+        if self.expires_at.is_some() {
+            remaining.min(Duration::from_secs(1))
+        } else {
+            remaining
+        }
+    }
+
+    pub(crate) async fn wait(self) {
+        loop {
+            let delay = self.next_check();
+            if delay.is_zero() {
+                return;
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +181,7 @@ pub(crate) enum Admission {
 enum Login {
     Pending { attempts: u32 },
     Verifying,
-    Ready(Instant),
+    Ready { grant: Grant, deadline: Deadline },
     Closed,
 }
 
@@ -184,13 +238,13 @@ impl Backend {
         }
     }
 
-    async fn admit(&self, conn_id: u64, deadline: Instant) -> Result<Admission> {
-        if Instant::now() >= deadline {
+    async fn admit(&self, grant: Grant, deadline: Deadline) -> Result<Admission> {
+        if deadline.expired() {
             return Ok(Admission::Expired);
         }
         match self {
             Self::Dev { .. } => Ok(Admission::Allowed),
-            Self::Privsep { client } => client.admit(conn_id).await,
+            Self::Privsep { client } => client.admit(grant).await,
         }
     }
 
@@ -220,14 +274,19 @@ impl Backend {
                     authorization
                 };
                 match registry.authenticate(authorization, &conn).await {
-                    Verdict::Allow { user, expires_at } => admission_deadline(
-                        *admission_lifetime,
-                        expires_at,
-                    )
-                    .map_or(AuthOutcome::Deny, |deadline| AuthOutcome::Allow {
-                        account_header: quish_proto::account_header(&user),
-                        deadline,
-                    }),
+                    Verdict::Allow { user, expires_at } => {
+                        let Some(deadline) = Deadline::new(*admission_lifetime, expires_at) else {
+                            return AuthOutcome::Deny;
+                        };
+                        let Some(grant) = Grant::issue(conn_id) else {
+                            return AuthOutcome::Deny;
+                        };
+                        AuthOutcome::Allow {
+                            grant,
+                            account_header: quish_proto::account_header(&user),
+                            deadline,
+                        }
+                    }
                     Verdict::Challenge { state, prompts } => {
                         let token = state.token.clone();
                         challenges.insert(conn_id, state);
@@ -289,7 +348,7 @@ pub async fn run(
 
     let limiter = Arc::new(RateLimiter::default());
     let forwards = Arc::new(forwards);
-    let mut next_conn = 0u64;
+    let next_conn = Arc::new(AtomicU64::new(1));
     while let Some(incoming) = endpoint.accept().await {
         // Per-IP connection cap: reject before the handshake if over the limit.
         let Some(guard) = limiter.admit(incoming.remote_address().ip()) else {
@@ -299,17 +358,16 @@ pub async fn run(
         let path = path.clone();
         let backend = backend.clone();
         let limiter = limiter.clone();
-        next_conn += 1;
-        let conn_id = next_conn;
+        let next_conn = next_conn.clone();
         let forwards = forwards.clone();
         tokio::spawn(async move {
             let _guard = guard; // released when the connection ends
             if let Err(e) = handle_connection(
                 incoming,
                 path,
-                backend.clone(),
+                backend,
                 limiter,
-                conn_id,
+                next_conn,
                 max_auth_fails,
                 forwards,
             )
@@ -317,7 +375,6 @@ pub async fn run(
             {
                 warn!(error = %e, "connection ended with error");
             }
-            backend.close(conn_id).await;
         });
     }
     Ok(())
@@ -328,7 +385,7 @@ async fn handle_connection(
     path: String,
     backend: Arc<Backend>,
     limiter: Arc<RateLimiter>,
-    conn_id: u64,
+    next_conn: Arc<AtomicU64>,
     max_auth_fails: u32,
     forwards: Arc<ForwardManager>,
 ) -> Result<()> {
@@ -337,8 +394,6 @@ async fn handle_connection(
         .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
         .context("QUIC handshake")?;
     let peer_addr = conn.remote_address();
-    info!(%conn_id, peer = %peer_addr, "connection established");
-    tracing::debug!(%conn_id, required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
 
     let mut channel_binding = [0u8; quish_proto::CHANNEL_BINDING_LEN];
     conn.export_keying_material(
@@ -358,6 +413,9 @@ async fn handle_connection(
         .await
         .context("h3 handshake")?;
 
+    let conn_id = next_conn.fetch_add(1, Ordering::Relaxed);
+    info!(%conn_id, peer = %peer_addr, "connection established");
+    tracing::debug!(%conn_id, required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
     let (login, mut changes) = watch::channel(Login::Pending {
         attempts: max_auth_fails,
     });
@@ -366,7 +424,8 @@ async fn handle_connection(
         backend,
         limiter,
         conn_info,
-        conn_id,
+        conn_id: AtomicU64::new(conn_id),
+        next_conn,
         login,
         forwards,
     });
@@ -374,12 +433,12 @@ async fn handle_connection(
     // Malformed or incomplete requests cannot keep a drained login alive.
     let drained = async {
         let state = *changes
-            .wait_for(|s| matches!(s, Login::Ready(_) | Login::Closed))
+            .wait_for(|s| matches!(s, Login::Ready { .. } | Login::Closed))
             .await
             .expect("connection owns the sender");
         drop(changes);
-        if let Login::Ready(deadline) = state {
-            sleep_until(deadline).await;
+        if let Login::Ready { deadline, .. } = state {
+            deadline.wait().await;
             context.login.closed().await;
         }
     };
@@ -424,6 +483,10 @@ async fn handle_connection(
     };
     // No late task may enqueue Authenticate after Close or re-park a challenge.
     requests.shutdown().await;
+    context
+        .backend
+        .close(context.conn_id.load(Ordering::Relaxed))
+        .await;
     result
 }
 
@@ -432,7 +495,8 @@ struct Connection {
     backend: Arc<Backend>,
     limiter: Arc<RateLimiter>,
     conn_info: ConnInfo,
-    conn_id: u64,
+    conn_id: AtomicU64,
+    next_conn: Arc<AtomicU64>,
     login: watch::Sender<Login>,
     forwards: Arc<ForwardManager>,
 }
@@ -464,7 +528,9 @@ impl Connection {
             return reject(stream, StatusCode::UPGRADE_REQUIRED).await;
         }
         match single(headers, quish_proto::HEADER_PURPOSE) {
-            Some(quish_proto::PURPOSE_LOGIN) => self.login(stream, headers, accepted).await,
+            Some(quish_proto::PURPOSE_LOGIN) => {
+                self.login(stream, headers, accepted, AUTH_DEADLINE).await
+            }
             Some(quish_proto::PURPOSE_CHANNEL) => {
                 if [
                     quish_proto::HEADER_AUTHORIZATION,
@@ -498,6 +564,7 @@ impl Connection {
         mut stream: ReqStream,
         headers: &http::HeaderMap,
         accepted: Login,
+        auth_timeout: Duration,
     ) -> Result<()> {
         let Some(attempts) = begin_login(&self.login, accepted) else {
             return self.deny(stream).await;
@@ -524,72 +591,66 @@ impl Connection {
             .filter(|_| {
                 !headers.contains_key(quish_proto::HEADER_CHALLENGE_RESPONSE) || answer.is_some()
             });
+        let conn_id = self.conn_id.load(Ordering::Relaxed);
         let outcome = timeout(
-            AUTH_DEADLINE,
-            self.backend.authenticate(
-                self.conn_id,
-                authorization,
-                answer.as_ref(),
-                &self.conn_info,
-            ),
+            auth_timeout,
+            self.backend
+                .authenticate(conn_id, authorization, answer.as_ref(), &self.conn_info),
         )
         .await;
-        if !matches!(outcome, Ok(AuthOutcome::Allow { .. })) {
+        if let Ok(AuthOutcome::Challenge(challenge)) = outcome {
             sleep_until(started + self.backend.fail_delay()).await;
+            self.login.send_replace(accepted);
+            respond_challenge(&mut stream, &challenge).await?;
+            return stream.finish().await.map_err(Into::into);
         }
-        match outcome {
-            Err(_) => {
-                // The monitor may still commit. Never reuse an ambiguous login.
-                let result = reject(stream, StatusCode::UNAUTHORIZED).await;
+        let retire = !matches!(outcome, Ok(AuthOutcome::Deny));
+        if let Ok(AuthOutcome::Allow {
+            grant,
+            account_header,
+            deadline,
+        }) = outcome
+            && let Some(remaining) = std::num::NonZeroU128::new(deadline.remaining().as_millis())
+        {
+            let result = async {
+                let response = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(quish_proto::HEADER_ACCOUNT, account_header)
+                    .header(quish_proto::HEADER_LIFETIME_MS, remaining.to_string())
+                    .body(())?;
+                stream.send_response(response).await?;
+                stream.finish().await?;
+                Ok(())
+            }
+            .await;
+            if result.is_ok() {
+                self.limiter.record_success(ip);
+                info!(%conn_id, "quish session authenticated");
+                self.login.send_replace(Login::Ready { grant, deadline });
+            } else {
                 self.login.send_replace(Login::Closed);
-                result
             }
-            Ok(AuthOutcome::Deny) => {
-                self.limiter.record_failure(ip);
-                self.login.send_replace(Login::Pending {
-                    attempts: attempts - 1,
-                });
-                reject(stream, StatusCode::UNAUTHORIZED).await
-            }
-            Ok(AuthOutcome::Challenge(challenge)) => {
-                self.login.send_replace(accepted);
-                respond_challenge(&mut stream, &challenge).await?;
-                stream.finish().await.map_err(Into::into)
-            }
-            Ok(AuthOutcome::Allow {
-                account_header,
-                deadline,
-            }) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.as_millis() == 0 {
-                    let result = self.deny(stream).await;
-                    self.login.send_replace(Login::Closed);
-                    return result;
-                }
-                let result = async {
-                    let response = Response::builder()
-                        .status(StatusCode::OK)
-                        .header(quish_proto::HEADER_ACCOUNT, account_header)
-                        .header(
-                            quish_proto::HEADER_LIFETIME_MS,
-                            remaining.as_millis().to_string(),
-                        )
-                        .body(())?;
-                    stream.send_response(response).await?;
-                    stream.finish().await?;
-                    Ok(())
-                }
-                .await;
-                if result.is_ok() {
-                    self.limiter.record_success(ip);
-                    info!(conn_id = self.conn_id, "quish session authenticated");
-                    self.login.send_replace(Login::Ready(deadline));
-                } else {
-                    self.login.send_replace(Login::Closed);
-                }
-                result
-            }
+            return result;
         }
+
+        sleep_until(started + self.backend.fail_delay()).await;
+        self.limiter.record_failure(ip);
+        let reset = async {
+            if retire {
+                // Timeout or expiry in transit: a verdict may already have
+                // committed. Retire that monitor identity before permitting
+                // any retry, never reset or replace a committed principal.
+                self.backend.close(conn_id).await;
+                let fresh = self.next_conn.fetch_add(1, Ordering::Relaxed);
+                self.conn_id.store(fresh, Ordering::Relaxed);
+            }
+            self.login.send_replace(Login::Pending {
+                attempts: attempts - 1,
+            });
+        };
+        // A stalled monitor cannot hold the client's failure response hostage.
+        let ((), result) = tokio::join!(biased; reset, reject(stream, StatusCode::UNAUTHORIZED));
+        result
     }
 
     async fn channel(
@@ -598,16 +659,16 @@ impl Connection {
         accepted: Login,
         caps: quish_proto::Capabilities,
     ) -> Result<()> {
-        let Login::Ready(deadline) = accepted else {
+        let Login::Ready { grant, deadline } = accepted else {
             return self.deny(stream).await;
         };
-        match self.backend.admit(self.conn_id, deadline).await? {
+        match self.backend.admit(grant, deadline).await? {
             Admission::Denied => return self.deny(stream).await,
             Admission::Expired => return reject(stream, StatusCode::GONE).await,
             Admission::Allowed => {}
         }
         let _active = self.login.subscribe();
-        if Instant::now() >= deadline {
+        if deadline.expired() {
             return reject(stream, StatusCode::GONE).await;
         }
         let mut response = Response::builder().status(StatusCode::OK);
@@ -618,15 +679,7 @@ impl Connection {
             .send_response(response.body(())?)
             .await
             .context("send response")?;
-        channel::serve(
-            stream,
-            &self.backend,
-            self.conn_id,
-            &self.forwards,
-            caps,
-            deadline,
-        )
-        .await
+        channel::serve(stream, &self.backend, grant, &self.forwards, caps, deadline).await
     }
 }
 

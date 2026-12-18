@@ -22,10 +22,8 @@ pub(super) async fn run(
 ) -> Result<i32> {
     let (session, [stdin, stdout, stderr]) = match resources {
         Resources::Local => local(command)?,
-        Resources::Monitor { client, conn_id } => {
-            client
-                .spawn(Request::SpawnExec { conn_id, command })
-                .await?
+        Resources::Monitor { client, grant } => {
+            client.spawn(Request::SpawnExec { grant, command }).await?
         }
     };
     with_frames(reader, |frames| async move {

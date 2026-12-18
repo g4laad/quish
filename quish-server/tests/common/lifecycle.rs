@@ -243,10 +243,26 @@ impl Client {
     pub(super) async fn expect_drain(&mut self, lifetime: Duration) {
         let deadline = tokio::time::Instant::now() + lifetime;
         let (channel, mut gate, _) = self.blocked(":").await;
+        // CONNECT succeeded, but no opening frame arrived before expiry.
+        let mut pending = self
+            .requests
+            .send_request(self.request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            pending.recv_response().await.unwrap().status(),
+            StatusCode::OK
+        );
         // Allow for millisecond truncation in the lifetime header.
         tokio::time::sleep_until(deadline + Duration::from_millis(2)).await;
         let response = self.exchange(self.request.clone()).await;
         assert_eq!(response.status(), StatusCode::GONE);
+        assert!(pending.recv_data().await.unwrap().is_none());
+        let trailers = pending.recv_trailers().await.unwrap().unwrap();
+        assert_eq!(
+            trailers[quish_proto::HEADER_ADMISSION],
+            quish_proto::ADMISSION_EXPIRED
+        );
         gate.write_all(b"go\n").await.unwrap();
         expect_exit(channel, b"", 37).await;
         self.conn.closed().await;

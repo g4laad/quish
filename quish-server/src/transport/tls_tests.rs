@@ -250,17 +250,135 @@ async fn concurrent_failures_cannot_spend_the_same_attempt() {
     assert_eq!(begin_login(&login, exhausted), None);
 }
 
+/// Drive both requests on one H3 connection against the real worker and
+/// monitor pair in the control-loop tests.
+pub(crate) async fn timeout_then_retry(
+    monitor: Arc<crate::worker::MonitorClient>,
+) -> crate::ipc::Grant {
+    use super::{Backend, Connection, ForwardManager, Login, RateLimiter, StatusCode};
+    use std::sync::atomic::AtomicU64;
+
+    let (key, verifier) = identity();
+    let (client, server) = endpoints(
+        quish_tls::client(verifier).unwrap(),
+        quish_tls::server(key).unwrap(),
+    );
+    let (outgoing, incoming) = connect(&client, &server).await;
+    let (_driver, mut requests) = h3::client::builder()
+        .enable_extended_connect(true)
+        .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(outgoing.unwrap()))
+        .await
+        .unwrap();
+    let incoming = incoming.unwrap();
+    let peer = incoming.remote_address();
+    let mut server = super::h3_server()
+        .build::<_, bytes::Bytes>(h3_quinn::Connection::new(incoming))
+        .await
+        .unwrap();
+    let delay = Duration::from_millis(1);
+    let context = Connection {
+        path: "/quish".into(),
+        backend: Arc::new(Backend::Privsep { client: monitor }),
+        limiter: Arc::new(RateLimiter::new(1, delay, delay)),
+        conn_info: quish_auth::ConnInfo {
+            peer_addr: peer,
+            channel_binding: [0; 32],
+            challenge: None,
+        },
+        conn_id: AtomicU64::new(1),
+        next_conn: Arc::new(AtomicU64::new(2)),
+        login: tokio::sync::watch::Sender::new(Login::Pending { attempts: 2 }),
+        forwards: Arc::new(ForwardManager::new(false, false)),
+    };
+    for (user, timeout, status) in [
+        ("u", Duration::from_millis(50), StatusCode::UNAUTHORIZED),
+        ("retry", Duration::from_secs(2), StatusCode::OK),
+    ] {
+        let request = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("https://localhost/quish")
+            .extension(h3::ext::Protocol::WEB_TRANSPORT)
+            .header(
+                quish_proto::HEADER_VERSION,
+                quish_proto::PROTOCOL_VERSION.to_string(),
+            )
+            .header(quish_proto::HEADER_PURPOSE, quish_proto::PURPOSE_LOGIN)
+            .header(
+                quish_proto::HEADER_AUTHORIZATION,
+                quish_auth::basic_header(user, "pw"),
+            )
+            .body(())
+            .unwrap();
+        let mut stream = requests.send_request(request).await.unwrap();
+        stream.finish().await.unwrap();
+        let resolver = server.accept().await.unwrap().unwrap();
+        let (req, incoming) = resolver.resolve_request().await.unwrap();
+        let accepted = *context.login.borrow();
+        context
+            .login(incoming, req.headers(), accepted, timeout)
+            .await
+            .unwrap();
+        let response = stream.recv_response().await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::UNAUTHORIZED {
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(quish_proto::HEADER_CHALLENGE)
+            );
+            assert_eq!(context.limiter.backoff(peer.ip()), delay);
+            assert!(matches!(
+                *context.login.borrow(),
+                Login::Pending { attempts: 1 }
+            ));
+        } else {
+            assert_eq!(
+                response.headers()[quish_proto::HEADER_ACCOUNT],
+                quish_proto::account_header(user).as_str()
+            );
+            assert!(context.limiter.backoff(peer.ip()).is_zero());
+        }
+    }
+    let Login::Ready { grant, .. } = *context.login.borrow() else {
+        panic!("retry did not commit");
+    };
+    grant
+}
+
+#[tokio::test]
+async fn dev_admission_rejects_wall_expiry_even_with_a_live_monotonic_timer() {
+    use super::{Admission, Backend, ChallengeStore, Deadline, Grant, SystemTime};
+    let backend = Backend::Dev {
+        registry: Arc::new(quish_auth::Registry::new(
+            Vec::new(),
+            Duration::ZERO,
+            Default::default(),
+        )),
+        challenges: ChallengeStore::default(),
+        admission_lifetime: Duration::from_secs(60),
+    };
+    let deadline = Deadline::from_remaining(Duration::from_secs(60), Some(SystemTime::UNIX_EPOCH));
+    let grant = Grant::issue(1).unwrap();
+    assert_eq!(
+        backend.admit(grant, deadline).await.unwrap(),
+        Admission::Expired
+    );
+    assert!(deadline.next_check().is_zero());
+}
+
 #[test]
 fn verified_expiry_only_shortens_the_admission_window() {
-    use super::{Instant, SystemTime, admission_deadline};
+    use super::{Deadline, Instant, SystemTime};
     let lifetime = Duration::from_secs(3600);
-    assert!(admission_deadline(lifetime, Some(SystemTime::UNIX_EPOCH)).is_none());
+    assert!(Deadline::new(lifetime, Some(SystemTime::UNIX_EPOCH)).is_none());
     let short = Duration::from_secs(60);
     let before = Instant::now();
-    let deadline = admission_deadline(lifetime, Some(SystemTime::now() + short)).unwrap();
-    assert!(deadline > before && deadline <= Instant::now() + short);
-    let deadline = admission_deadline(short, Some(SystemTime::now() + lifetime)).unwrap();
-    assert!(deadline >= before + short && deadline <= Instant::now() + short);
+    let expiry = SystemTime::now() + short;
+    let deadline = Deadline::new(lifetime, Some(expiry)).unwrap();
+    assert_eq!(deadline.expires_at, Some(expiry));
+    assert!(deadline.monotonic > before && deadline.monotonic <= Instant::now() + short);
+    let deadline = Deadline::new(short, Some(SystemTime::now() + lifetime)).unwrap();
+    assert!(deadline.monotonic >= before + short && deadline.monotonic <= Instant::now() + short);
 }
 
 #[tokio::test]

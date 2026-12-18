@@ -6,7 +6,7 @@ use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, FrameDecoder};
 use tokio::{
     io::AsyncWriteExt,
     net::unix::{OwnedReadHalf, OwnedWriteHalf},
-    sync::{mpsc, oneshot, watch},
+    sync::watch,
     time::Instant,
 };
 
@@ -14,6 +14,7 @@ pub type Channel = (ChannelWriter, ChannelReader, Capabilities);
 
 pub trait Connection: Sync {
     fn open_channel(&self, open: &ChannelOpen) -> impl Future<Output = Result<Channel>> + Send;
+    /// Transport loss cancels work. GOAWAY only ends admission.
     fn closed(&self) -> impl Future<Output = ()> + Send;
     fn admission(&self) -> &Admission;
 }
@@ -23,37 +24,44 @@ pub trait Connection: Sync {
 #[derive(Clone)]
 pub struct Admission {
     earliest: Instant,
-    deadline: watch::Sender<Instant>,
+    deadline: Instant,
+    stopped: watch::Sender<bool>,
 }
 
 impl Admission {
     pub fn new(earliest: Instant, deadline: Instant) -> Self {
+        Self::with_stop(earliest, deadline, watch::Sender::new(false))
+    }
+
+    pub fn with_stop(earliest: Instant, deadline: Instant, stopped: watch::Sender<bool>) -> Self {
         Self {
             earliest,
-            deadline: watch::Sender::new(deadline),
+            deadline,
+            stopped,
         }
     }
 
     pub fn expire(&self) {
-        self.deadline.send_replace(Instant::now());
+        self.stopped.send_replace(true);
     }
 
     pub fn is_expired(&self) -> bool {
-        Instant::now() >= *self.deadline.borrow()
+        *self.stopped.borrow() || Instant::now() >= self.deadline
     }
 
     pub fn remaining(&self) -> std::time::Duration {
-        self.deadline
-            .borrow()
-            .saturating_duration_since(Instant::now())
+        if *self.stopped.borrow() {
+            std::time::Duration::ZERO
+        } else {
+            self.deadline.saturating_duration_since(Instant::now())
+        }
     }
 
     pub async fn expired(&self) {
-        let mut changes = self.deadline.subscribe();
-        let deadline = *changes.borrow_and_update();
+        let mut changes = self.stopped.subscribe();
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {},
-            _ = changes.changed() => {},
+            _ = tokio::time::sleep_until(self.deadline) => {},
+            _ = changes.wait_for(|stopped| *stopped) => {},
         }
     }
 
@@ -69,11 +77,8 @@ impl Admission {
 type SendHalf = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
-// A queued FIN is explicit. Losing a queue without one means cancellation,
-// never successful completion of an upload or download.
 enum Output {
     Direct(Box<SendHalf>),
-    Relay(mpsc::Sender<Option<Bytes>>, oneshot::Sender<()>),
     Unix(Option<OwnedWriteHalf>),
 }
 
@@ -112,10 +117,6 @@ impl ChannelWriter {
                 .send_data(frame)
                 .await
                 .context("transport interrupted while sending channel frame"),
-            Output::Relay(tx, _) => tx
-                .send(Some(frame))
-                .await
-                .context("relay interrupted while sending channel frame"),
             Output::Unix(slot) => {
                 // A cancelled write may have sent a partial frame. Close the
                 // socket direction rather than appending a reset to its body.
@@ -137,10 +138,6 @@ impl ChannelWriter {
                 .finish()
                 .await
                 .context("transport interrupted while finishing channel send")?,
-            Output::Relay(tx, _) => tx
-                .send(None)
-                .await
-                .context("relay interrupted while finishing channel send")?,
             Output::Unix(slot) => {
                 let mut stream = slot.take().context("interrupted local channel write")?;
                 stream.write_u32(local::FIN).await?;
@@ -157,9 +154,6 @@ impl ChannelWriter {
         match self.output.take() {
             Some(Output::Direct(mut send)) => {
                 send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED)
-            }
-            Some(Output::Relay(_, cancel)) => {
-                let _ = cancel.send(());
             }
             Some(Output::Unix(Some(stream))) => {
                 // Drop cannot wait for capacity. A short write or a full
@@ -182,9 +176,18 @@ impl Drop for ChannelWriter {
     }
 }
 
+/// Definitive refusal before any remote work, even though CONNECT succeeded.
+#[derive(Debug)]
+pub struct LoginExpired;
+
+impl std::fmt::Display for LoginExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("login expired")
+    }
+}
+
 enum Input {
-    Direct(RecvHalf, FrameDecoder),
-    Relay(mpsc::Receiver<Result<Option<Bytes>>>),
+    Direct(Box<RecvHalf>, FrameDecoder, Option<Admission>),
     Unix(OwnedReadHalf),
 }
 
@@ -193,8 +196,12 @@ enum Input {
 pub struct ChannelReader(Input);
 
 impl ChannelReader {
-    pub fn direct(recv: RecvHalf) -> Self {
-        Self(Input::Direct(recv, FrameDecoder::default()))
+    pub fn direct(recv: RecvHalf, admission: Admission) -> Self {
+        Self(Input::Direct(
+            Box::new(recv),
+            FrameDecoder::default(),
+            Some(admission),
+        ))
     }
 
     pub async fn next(&mut self) -> Result<Option<ChannelMessage>> {
@@ -209,23 +216,23 @@ impl ChannelReader {
     /// A frame body without its length prefix, or None only after clean FIN.
     pub async fn next_frame(&mut self) -> Result<Option<Bytes>> {
         match &mut self.0 {
-            Input::Relay(rx) => rx
-                .recv()
-                .await
-                .context("relay lost before FIN; outcome unknown")?,
             Input::Unix(stream) => match local::read(stream)
                 .await
                 .context("relay lost before FIN; outcome unknown")?
             {
                 local::Frame::Data(frame) => Ok(Some(frame.slice(quish_proto::LEN_PREFIX..))),
                 local::Frame::Fin => Ok(None),
+                local::Frame::Expired => Err(anyhow::Error::msg(LoginExpired)),
                 local::Frame::Reset => anyhow::bail!("remote channel reset; outcome unknown"),
             },
-            Input::Direct(recv, decoder) => loop {
+            Input::Direct(recv, decoder, admission) => loop {
                 if let Some(body) = decoder
                     .next_frame()
                     .context("protocol error: invalid frame")?
                 {
+                    // A server that already sent output cannot later claim
+                    // that the operation was never admitted.
+                    *admission = None;
                     return Ok(Some(body));
                 }
                 match recv
@@ -238,10 +245,25 @@ impl ChannelReader {
                         decoder
                             .finish()
                             .context("protocol error: truncated frame")?;
-                        // DATA may end at trailers; wait for actual stream FIN.
-                        recv.recv_trailers()
+                        let trailers = recv
+                            .recv_trailers()
                             .await
                             .context("transport interrupted while finishing channel receive")?;
+                        if let Some(trailers) = trailers {
+                            let mut values = trailers.get_all(quish_proto::HEADER_ADMISSION).iter();
+                            ensure!(
+                                values
+                                    .next()
+                                    .is_some_and(|v| v == quish_proto::ADMISSION_EXPIRED)
+                                    && values.next().is_none(),
+                                "invalid admission trailer"
+                            );
+                            admission
+                                .as_ref()
+                                .context("admission refusal after channel output")?
+                                .expire();
+                            return Err(anyhow::Error::msg(LoginExpired));
+                        }
                         return Ok(None);
                     }
                 }
@@ -251,7 +273,7 @@ impl ChannelReader {
 }
 
 /// Per-channel Unix socket framing. Ordinary frames retain their quish prefix;
-/// two lengths that cannot encode a channel message mark directional shutdown.
+/// reserved lengths carry directional shutdown or a definitive admission refusal.
 /// Socket EOF is never a clean FIN.
 pub mod local {
     use std::{io, time::Duration};
@@ -271,11 +293,13 @@ pub mod local {
 
     pub const FIN: u32 = 0;
     pub const RESET: u32 = u32::MAX;
+    pub const EXPIRED: u32 = u32::MAX - 1;
 
     pub enum Frame {
         Data(Bytes),
         Fin,
         Reset,
+        Expired,
     }
 
     pub fn channel(stream: UnixStream, caps: Capabilities) -> Channel {
@@ -289,7 +313,7 @@ pub mod local {
         )
     }
 
-    /// Client input ends at UploadEnd or StdinEof. Exec signals remain legal.
+    /// Application EOF stops data but preserves cancellation and exec signals.
     #[derive(Default)]
     pub struct InputState {
         ended: bool,
@@ -316,6 +340,10 @@ pub mod local {
                     (ChannelOpen::Shell { .. }, ChannelMessage::Resize { .. })
                     | (ChannelOpen::Exec { .. }, ChannelMessage::Signal(_)) => true,
                     (ChannelOpen::Exec { .. }, ChannelMessage::StdinEof)
+                    | (
+                        ChannelOpen::Forward { .. } | ChannelOpen::RemoteForwardData { .. },
+                        ChannelMessage::ForwardEof,
+                    )
                     | (ChannelOpen::WriteFile { .. }, ChannelMessage::UploadEnd { .. }) => {
                         !std::mem::replace(&mut self.ended, true)
                     }
@@ -350,6 +378,7 @@ pub mod local {
             match u32::from_be_bytes(prefix) {
                 FIN => return Ok(Frame::Fin),
                 RESET => return Ok(Frame::Reset),
+                EXPIRED => return Ok(Frame::Expired),
                 _ => {}
             }
             let size = parse_len(prefix)?;
@@ -395,6 +424,23 @@ pub mod local {
             input.validate(&open, &signal[LEN_PREFIX..]).unwrap();
             assert!(input.validate(&open, &eof[LEN_PREFIX..]).is_err());
             assert!(input.validate(&open, &[0, 0]).is_err());
+        }
+
+        #[test]
+        fn forward_eof_is_single_use_and_ends_input() {
+            for open in [
+                ChannelOpen::Forward {
+                    host: "localhost".into(),
+                    port: 80,
+                },
+                ChannelOpen::RemoteForwardData { conn_ref: 1 },
+            ] {
+                let mut input = InputState::default();
+                let eof = encode(&ChannelMessage::ForwardEof).unwrap();
+                input.validate(&open, &eof[LEN_PREFIX..]).unwrap();
+                assert!(input.validate(&open, &eof[LEN_PREFIX..]).is_err());
+                assert!(input.validate(&open, &[0, 0]).is_err());
+            }
         }
 
         #[tokio::test]
@@ -447,7 +493,7 @@ pub mod local {
             };
             for body in [
                 &[][..],
-                &[7],          // unknown tag
+                &[8],          // unknown tag
                 &[0, 2, 1],    // short data
                 &[0, 0, 1],    // trailing data
                 &[0x80, 0, 0], // overlong data tag
@@ -512,119 +558,5 @@ pub mod local {
             }
             assert!(validate(&listener, body).is_err());
         }
-    }
-}
-
-/// Typed local handoff. The owner drives each accepted request independently;
-/// only the open handshake shares a queue. No credentials or local resources
-/// cross this boundary.
-pub struct Relay {
-    opens: mpsc::Sender<RelayRequest>,
-    admission: Admission,
-}
-
-pub struct RelayRequest {
-    open: ChannelOpen,
-    reply: oneshot::Sender<Result<Channel>>,
-}
-
-impl Relay {
-    pub fn new(admission: Admission) -> (Self, mpsc::Receiver<RelayRequest>) {
-        let (opens, incoming) = mpsc::channel(16);
-        (Self { opens, admission }, incoming)
-    }
-}
-
-impl Connection for Relay {
-    fn admission(&self) -> &Admission {
-        &self.admission
-    }
-
-    async fn closed(&self) {
-        self.opens.closed().await;
-    }
-
-    async fn open_channel(&self, open: &ChannelOpen) -> Result<Channel> {
-        let slot = self
-            .opens
-            .reserve()
-            .await
-            .context("relay closed before channel open")?;
-        ensure!(!self.admission.is_expired(), "login expired");
-        let (reply, result) = oneshot::channel();
-        slot.send(RelayRequest {
-            open: open.clone(),
-            reply,
-        });
-        result
-            .await
-            .context("relay lost during channel open; outcome unknown")?
-    }
-}
-
-impl RelayRequest {
-    pub async fn serve(mut self, connection: &impl Connection) -> Result<()> {
-        let result = tokio::select! {
-            biased;
-            _ = self.reply.closed() => return Ok(()),
-            result = connection.open_channel(&self.open) => result,
-        };
-        let (mut writer, mut reader, caps) = match result {
-            Ok(channel) => channel,
-            Err(error) => {
-                let _ = self.reply.send(Err(error));
-                return Ok(());
-            }
-        };
-        let (tx, mut outgoing) = mpsc::channel(2);
-        let (incoming, rx) = mpsc::channel(2);
-        let (cancel, cancelled) = oneshot::channel();
-        let channel = (
-            ChannelWriter {
-                output: Some(Output::Relay(tx, cancel)),
-            },
-            ChannelReader(Input::Relay(rx)),
-            caps,
-        );
-        if self.reply.send(Ok(channel)).is_err() {
-            return Ok(());
-        }
-        let up = async move {
-            while let Some(frame) = outgoing.recv().await {
-                match frame {
-                    Some(frame) => writer.send_frame(frame).await?,
-                    None => return writer.finish().await,
-                }
-            }
-            Ok(())
-        };
-        // A reset can interrupt a blocked send even when its queue is full.
-        // On normal FIN the cancel sender drops without signalling.
-        let up = async move {
-            tokio::select! {
-                biased;
-                Ok(()) = cancelled => Ok(()),
-                result = up => result,
-            }
-        };
-        let down = async move {
-            // Cancel the whole dedicated pump, never resume a partial frame read.
-            let pump = async {
-                loop {
-                    let frame = reader.next_frame().await;
-                    let last = !matches!(frame, Ok(Some(_)));
-                    if incoming.send(frame).await.is_err() || last {
-                        return;
-                    }
-                }
-            };
-            tokio::select! {
-                _ = incoming.closed() => {},
-                _ = pump => {},
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(up, down)?;
-        Ok(())
     }
 }

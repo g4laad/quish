@@ -12,7 +12,6 @@ use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
 use rustix::process;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
-use tokio::time::Instant;
 use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
 use tracing::{info, warn};
 
@@ -20,8 +19,8 @@ use super::sessions::{
     observe_exit, spawn_exec, spawn_mkdir, spawn_shell, spawn_transfer, spawn_transfer_write,
     supervise_child,
 };
-use crate::ipc::{self, Request, Response};
-use crate::transport::admission_deadline;
+use crate::ipc::{self, Grant, Request, Response};
+use crate::transport::Deadline;
 
 /// The control loop owns the session until collection or disconnect; its
 /// supervisor owns all process operations and closes PAM before publishing exit.
@@ -32,8 +31,9 @@ struct Session {
 }
 
 struct Login {
+    grant: Grant,
     user: String,
-    deadline: Instant,
+    deadline: Deadline,
 }
 
 #[derive(Default)]
@@ -119,8 +119,7 @@ async fn control_loop(
                 channel_binding,
                 challenge_answer,
             } => {
-                // Never queue a login or a spawn behind authentication. The
-                // latter must see the membership that exists at dispatch.
+                // Never queue a second login behind authentication.
                 if active.contains_key(&conn_id)
                     || st.logins.contains_key(&conn_id)
                     || st.is_closed(conn_id)
@@ -162,47 +161,39 @@ async fn control_loop(
                 });
                 active.insert(conn_id, task.id());
             }
-            Request::Admit { conn_id } => {
-                let response = match st.login(conn_id) {
+            Request::Admit { grant } => {
+                let response = match st.login(grant) {
                     Ok(_) => Response::Admitted,
                     Err(denial) => denial,
                 };
                 reply(&sock, id, response).await?;
             }
-            Request::SpawnShell { conn_id, term } => {
-                st.spawn(&sock, id, conn_id, true, |user, env| {
+            Request::SpawnShell { grant, term } => {
+                st.spawn(&sock, id, grant, true, |user, env| {
                     spawn_shell(user, &term, env)
                 })
                 .await?;
             }
-            Request::SpawnExec { conn_id, command } => {
-                st.spawn(&sock, id, conn_id, true, |user, env| {
+            Request::SpawnExec { grant, command } => {
+                st.spawn(&sock, id, grant, true, |user, env| {
                     spawn_exec(user, &command, env)
                 })
                 .await?;
             }
-            Request::SpawnTransfer { conn_id, path } => {
-                st.spawn(&sock, id, conn_id, false, |user, _| {
+            Request::SpawnTransfer { grant, path } => {
+                st.spawn(&sock, id, grant, false, |user, _| {
                     spawn_transfer(user, &path)
                 })
                 .await?;
             }
-            Request::SpawnTransferWrite {
-                conn_id,
-                path,
-                mode,
-            } => {
-                st.spawn(&sock, id, conn_id, false, |user, _| {
+            Request::SpawnTransferWrite { grant, path, mode } => {
+                st.spawn(&sock, id, grant, false, |user, _| {
                     spawn_transfer_write(user, &path, mode)
                 })
                 .await?;
             }
-            Request::SpawnMkdir {
-                conn_id,
-                path,
-                mode,
-            } => {
-                st.spawn(&sock, id, conn_id, false, |user, _| {
+            Request::SpawnMkdir { grant, path, mode } => {
+                st.spawn(&sock, id, grant, false, |user, _| {
                     spawn_mkdir(user, &path, mode)
                 })
                 .await?;
@@ -263,9 +254,13 @@ impl State {
             .retain(|_, session| session.conn_id != conn_id);
     }
 
-    fn login(&self, conn_id: u64) -> Result<&Login, Response> {
-        let login = self.logins.get(&conn_id).ok_or(Response::Denied)?;
-        if Instant::now() >= login.deadline {
+    fn login(&self, grant: Grant) -> Result<&Login, Response> {
+        let login = self
+            .logins
+            .get(&grant.conn_id)
+            .filter(|login| login.grant == grant)
+            .ok_or(Response::Denied)?;
+        if login.deadline.expired() {
             return Err(Response::Expired);
         }
         Ok(login)
@@ -275,11 +270,12 @@ impl State {
         &mut self,
         sock: &UnixSeqpacket,
         id: u64,
-        conn_id: u64,
+        grant: Grant,
         _login: bool,
         spawn: impl FnOnce(&str, Option<&str>) -> Result<(Child, [OwnedFd; N])>,
     ) -> Result<()> {
-        let login = match self.login(conn_id) {
+        let conn_id = grant.conn_id;
+        let login = match self.login(grant) {
             Ok(login) => login,
             Err(denial) => return reply(sock, id, denial).await,
         };
@@ -307,7 +303,7 @@ impl State {
 
         // PAM may have blocked past the admission deadline.
         #[cfg(feature = "pam")]
-        if _login && Instant::now() >= login.deadline {
+        if _login && login.deadline.expired() {
             return reply(sock, id, Response::Expired).await;
         }
         let (child, fds) = match spawn(user, env.as_deref()) {
@@ -355,14 +351,24 @@ impl State {
         };
         match verdict {
             Verdict::Allow { user, expires_at } => {
-                let Some(deadline) = admission_deadline(lifetime, expires_at) else {
+                let Some(deadline) = Deadline::new(lifetime, expires_at) else {
                     return Response::Denied;
                 };
-                let login = slot.insert(Login { user, deadline });
+                let Some(grant) = Grant::issue(conn_id) else {
+                    warn!("cannot generate login grant");
+                    return Response::Denied;
+                };
+                let login = slot.insert(Login {
+                    grant,
+                    user,
+                    deadline,
+                });
                 info!(%conn_id, "authenticated");
                 Response::Authenticated {
+                    grant,
                     account_header: quish_proto::account_header(&login.user),
-                    remaining: deadline.saturating_duration_since(Instant::now()),
+                    remaining: deadline.remaining(),
+                    expires_at,
                 }
             }
             Verdict::Challenge { state, prompts } => {
@@ -442,12 +448,14 @@ mod tests {
                 .unwrap();
             ready.read_exact(&mut [0]).unwrap();
             children.push((process::Pid::from_child(&child), ready));
-            st.logins.entry(conn_id).or_insert_with(|| Login {
+            let login = st.logins.entry(conn_id).or_insert_with(|| Login {
+                grant: Grant::issue(conn_id).unwrap(),
                 user: String::new(),
-                deadline: Instant::now() + LIFETIME,
+                deadline: Deadline::new(LIFETIME, None).unwrap(),
             });
+            let grant = login.grant;
             local
-                .run_until(st.spawn(&monitor, 0, conn_id, false, |_, _| Ok((child, []))))
+                .run_until(st.spawn(&monitor, 0, grant, false, |_, _| Ok((child, []))))
                 .await
                 .unwrap();
             let ipc::Recv::Msg((0, Response::Spawned { session_id }), _) =
@@ -494,8 +502,8 @@ mod tests {
         fn name(&self) -> &'static str {
             "gate"
         }
-        fn supports(&self, _: &quish_auth::Credentials) -> bool {
-            true
+        fn supports(&self, creds: &quish_auth::Credentials) -> bool {
+            matches!(creds, quish_auth::Credentials::Password { username, .. } if username == "u")
         }
         async fn authenticate(&self, conn: &ConnInfo, _: &quish_auth::Credentials) -> Verdict {
             if conn.challenge.is_some() {
@@ -567,7 +575,10 @@ mod tests {
         let Response::Challenge { challenge } = state.finish_auth(1, first, LIFETIME) else {
             panic!("expected a second factor");
         };
-        assert!(matches!(state.login(1), Err(Response::Denied)));
+        assert!(matches!(
+            state.login(Grant::issue(1).unwrap()),
+            Err(Response::Denied)
+        ));
         assert!(state.challenges.take(2, &challenge.token).is_none());
         let parked = state.challenges.take(1, &challenge.token).unwrap();
         assert!(state.challenges.take(1, &challenge.token).is_none());
@@ -581,11 +592,15 @@ mod tests {
             Verdict::Deny
         );
         let final_verdict = registry.verdict(Some(&header), &conn).await;
-        assert!(matches!(
-            state.finish_auth(1, final_verdict, LIFETIME),
-            Response::Authenticated { account_header, .. }
-                if account_header == quish_proto::account_header("alice")
-        ));
+        let Response::Authenticated {
+            grant,
+            account_header,
+            ..
+        } = state.finish_auth(1, final_verdict, LIFETIME)
+        else {
+            panic!("second factor denied");
+        };
+        assert_eq!(account_header, quish_proto::account_header("alice"));
         let relogin = registry
             .verdict(
                 Some(&switched),
@@ -600,7 +615,7 @@ mod tests {
             state.finish_auth(1, relogin, LIFETIME),
             Response::Denied
         ));
-        assert_eq!(state.login(1).unwrap().user, "alice");
+        assert_eq!(state.login(grant).unwrap().user, "alice");
     }
 
     #[tokio::test]
@@ -636,14 +651,21 @@ mod tests {
                     call(&client, round(false)).await,
                     Response::Challenge { .. }
                 ));
-                assert!(matches!(client.admit(2).await.unwrap(), Admission::Denied));
-                assert!(matches!(
-                    call(&client, round(true)).await,
-                    Response::Authenticated { account_header, .. }
-                        if account_header == quish_proto::account_header("verified")
-                ));
+                assert_eq!(
+                    client.admit(Grant::issue(2).unwrap()).await.unwrap(),
+                    Admission::Denied
+                );
+                let Response::Authenticated {
+                    grant,
+                    account_header,
+                    ..
+                } = call(&client, round(true)).await
+                else {
+                    panic!("challenge reply rejected");
+                };
+                assert_eq!(account_header, quish_proto::account_header("verified"));
                 assert!(matches!(call(&client, round(true)).await, Response::Denied));
-                assert!(matches!(client.admit(2).await.unwrap(), Admission::Allowed));
+                assert_eq!(client.admit(grant).await.unwrap(), Admission::Allowed);
                 gate.release.notify_one();
             };
             let (held, ()) = tokio::join!(call(&client, auth(1)), control);
@@ -670,13 +692,14 @@ mod tests {
                 channel_binding: [0; 32],
                 challenge: None,
             };
-            assert!(matches!(client.admit(1).await.unwrap(), Admission::Denied));
+            let unverified = Grant::issue(1).unwrap();
+            assert_eq!(client.admit(unverified).await.unwrap(), Admission::Denied);
             let race = async {
                 gate.entered.notified().await;
                 assert!(matches!(call(&client, auth(1)).await, Response::Denied));
-                assert!(matches!(client.admit(1).await.unwrap(), Admission::Denied));
+                assert_eq!(client.admit(unverified).await.unwrap(), Admission::Denied);
                 let spawn = Request::SpawnExec {
-                    conn_id: 1,
+                    grant: unverified,
                     command: "true".into(),
                 };
                 assert!(matches!(call(&client, spawn).await, Response::Denied));
@@ -686,17 +709,90 @@ mod tests {
                 client.authenticate(1, Some("Basic dTpw"), None, &conn),
                 race
             );
-            assert!(matches!(
-                login.unwrap(),
-                AuthOutcome::Allow { account_header, deadline }
-                    if account_header == quish_proto::account_header("late")
-                        && deadline > Instant::now()
-                        && deadline <= Instant::now() + LIFETIME
-            ));
+            let AuthOutcome::Allow {
+                grant,
+                account_header,
+                deadline,
+            } = login.unwrap()
+            else {
+                panic!("login denied");
+            };
+            assert_eq!(account_header, quish_proto::account_header("late"));
+            assert!(!deadline.expired() && deadline.remaining() <= LIFETIME);
             assert!(matches!(call(&client, auth(1)).await, Response::Denied));
-            assert!(matches!(client.admit(1).await.unwrap(), Admission::Allowed));
+            assert_eq!(client.admit(grant).await.unwrap(), Admission::Allowed);
             client.close(1).await;
-            assert!(matches!(client.admit(1).await.unwrap(), Admission::Denied));
+            assert_eq!(client.admit(grant).await.unwrap(), Admission::Denied);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn opens_queued_before_commit_are_denied_even_when_dispatched_after_it() {
+        let (monitor, worker) = UnixSeqpacket::pair().unwrap();
+        let grant = Grant::issue(1).unwrap();
+        let queued = [
+            Request::Admit { grant },
+            Request::SpawnTransfer {
+                grant,
+                path: "file".into(),
+            },
+        ];
+        for (i, request) in queued.into_iter().enumerate() {
+            ipc::ctrl_send(&worker, &(i as u64, request), &[])
+                .await
+                .unwrap();
+        }
+
+        // Force the ordering where select! collects the verdict before it
+        // reads either of the already complete packets.
+        let mut st = State::default();
+        let verdict = Verdict::Allow {
+            user: "verified".into(),
+            expires_at: None,
+        };
+        let Response::Authenticated { grant, .. } = st.finish_auth(1, verdict, LIFETIME) else {
+            panic!("login denied");
+        };
+        let registry = build_registry(false, false, Default::default(), None).unwrap();
+        let test = async move {
+            for id in 0..2 {
+                let ipc::Recv::Msg((reply_id, Response::Denied), fds) =
+                    ipc::ctrl_recv::<ipc::Packet<Response>>(&worker)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("pre-commit open accepted");
+                };
+                assert_eq!(reply_id, id);
+                assert!(fds.is_empty());
+            }
+            let client = MonitorClient::new(worker);
+            assert_eq!(client.admit(grant).await.unwrap(), Admission::Allowed);
+        };
+        let (result, ()) = tokio::join!(control_loop(monitor, registry, st, LIFETIME), test);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_login_retires_monitor_identity_and_allows_retry_on_same_connection() {
+        let gate = Arc::new(Gate::default());
+        let registry = Arc::new(Registry::new(
+            vec![
+                Box::new(Delayed(gate.clone())),
+                Box::new(quish_auth::DevInsecureBackend::new("retry".into())),
+            ],
+            Duration::ZERO,
+            Default::default(),
+        ));
+        run_sessions([], registry, async |mut client, []| {
+            client.fail_delay = Duration::from_millis(5);
+            let client = Arc::new(client);
+            let grant = crate::transport::tls_tests::timeout_then_retry(client.clone()).await;
+            gate.entered.notified().await;
+            gate.release.notify_one();
+            assert!(matches!(call(&client, auth(1)).await, Response::Denied));
+            assert_eq!(client.admit(grant).await.unwrap(), Admission::Allowed);
         })
         .await;
     }
@@ -717,7 +813,10 @@ mod tests {
             };
             let (first, ()) = tokio::join!(call(&client, auth(3)), cancel);
             assert!(matches!(first, Response::Denied));
-            assert!(matches!(client.admit(3).await.unwrap(), Admission::Denied));
+            assert_eq!(
+                client.admit(Grant::issue(3).unwrap()).await.unwrap(),
+                Admission::Denied
+            );
             assert!(matches!(call(&client, auth(3)).await, Response::Denied));
         })
         .await;
@@ -748,25 +847,49 @@ mod tests {
             st.finish_auth(1, allow(SystemTime::UNIX_EPOCH), LIFETIME),
             Response::Denied
         ));
-        assert!(matches!(st.login(1), Err(Response::Denied)));
+        assert!(!st.logins.contains_key(&1));
         let cap = Duration::from_secs(60);
-        let verdict = allow(SystemTime::now() + cap);
-        assert!(matches!(
-            st.finish_auth(1, verdict, LIFETIME),
-            Response::Authenticated { remaining, .. } if !remaining.is_zero() && remaining <= cap
-        ));
-        st.logins.get_mut(&1).unwrap().deadline = Instant::now();
+        let expiry = SystemTime::now() + cap;
+        let mut grants = Vec::new();
+        for id in [1, 2] {
+            let Response::Authenticated {
+                grant,
+                remaining,
+                expires_at,
+                ..
+            } = st.finish_auth(id, allow(expiry), LIFETIME)
+            else {
+                panic!("login denied");
+            };
+            assert_eq!(expires_at, Some(expiry));
+            assert!(!remaining.is_zero() && remaining <= cap);
+            grants.push(grant);
+        }
+        // Either clock can expire first: e.g. suspend advances the wall
+        // clock while CLOCK_MONOTONIC remains paused.
+        st.logins.get_mut(&1).unwrap().deadline =
+            Deadline::from_remaining(Duration::ZERO, Some(expiry));
+        st.logins.get_mut(&2).unwrap().deadline =
+            Deadline::from_remaining(cap, Some(SystemTime::UNIX_EPOCH));
         let (monitor, worker) = UnixSeqpacket::pair().unwrap();
         let registry = build_registry(false, false, Default::default(), None).unwrap();
         let test = async move {
-            let client = MonitorClient::new(worker);
-            assert!(matches!(client.admit(1).await.unwrap(), Admission::Expired));
-            let spawn = Request::SpawnTransfer {
-                conn_id: 1,
-                path: "file".into(),
-            };
-            assert!(matches!(call(&client, spawn).await, Response::Expired));
-            assert!(matches!(call(&client, auth(1)).await, Response::Denied));
+            let client = Arc::new(MonitorClient::new(worker));
+            for grant in grants {
+                assert_eq!(client.admit(grant).await.unwrap(), Admission::Expired);
+                let spawn = Request::SpawnTransfer {
+                    grant,
+                    path: "file".into(),
+                };
+                assert!(matches!(
+                    client.spawn::<1>(spawn).await,
+                    Err(error) if error.is::<crate::worker::Expired>()
+                ));
+                assert!(matches!(
+                    call(&client, auth(grant.conn_id)).await,
+                    Response::Denied
+                ));
+            }
         };
         let (result, ()) = tokio::join!(control_loop(monitor, registry, st, LIFETIME), test);
         result.unwrap();

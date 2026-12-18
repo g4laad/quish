@@ -30,6 +30,11 @@ use zeroize::Zeroizing;
 
 const STARTUP: Duration = Duration::from_secs(120);
 const HANDSHAKE: Duration = Duration::from_secs(5);
+const DRAIN: u8 = 2;
+type TicketRequest = oneshot::Sender<Option<wire::Token>>;
+
+#[cfg(test)]
+pub(crate) use service::with_lease;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -280,7 +285,7 @@ pub(crate) async fn run(
         .checked_add(lifetime)
         .context("invalid admission lifetime")?;
     let (closed, rx) = tokio::sync::watch::channel(false);
-    let (tickets, mut requests) = mpsc::channel::<oneshot::Sender<Option<wire::Token>>>(8);
+    let (tickets, requests) = mpsc::channel(8);
     let shared = relay::Shared::new(
         Admission::new(deadline, deadline),
         move || {
@@ -290,14 +295,7 @@ pub(crate) async fn run(
             Box::pin(async move {
                 timeout(HANDSHAKE, async {
                     let mut socket = runtime.connect(&id).await?.context("master disappeared")?;
-                    let (reply, issued) = oneshot::channel();
-                    tickets
-                        .try_send(reply)
-                        .context("lease ticket queue unavailable")?;
-                    let ticket = issued
-                        .await
-                        .context("lease closed before channel open")?
-                        .context("lease busy")?;
+                    let ticket = ticket(&tickets).await?;
                     wire::send(
                         &mut socket,
                         &Request::Channel {
@@ -319,21 +317,7 @@ pub(crate) async fn run(
         rx,
     );
     let monitor = async {
-        // Keep ticket exchanges serialized even when a pending dial is cancelled.
-        loop {
-            let reply = tokio::select! {
-                _ = lease.read_u8() => break,
-                Some(reply) = requests.recv() => reply,
-            };
-            let issue = async {
-                lease.write_u8(wire::TICKET).await?;
-                wire::recv::<Option<wire::Token>>(&mut lease).await
-            };
-            let Ok(Ok(ticket)) = timeout(HANDSHAKE, issue).await else {
-                break;
-            };
-            let _ = reply.send(ticket);
-        }
+        monitor_lease(&mut lease, requests, shared.admission()).await;
         closed.send_replace(true);
     };
     let session = Session::Shared(&shared);
@@ -349,6 +333,52 @@ pub(crate) async fn run(
                 Err(anyhow::anyhow!("master lost; operation outcome unknown"))
             })
         }
+    }
+}
+
+async fn ticket(tickets: &mpsc::Sender<TicketRequest>) -> Result<wire::Token> {
+    let (reply, issued) = oneshot::channel();
+    tickets
+        .try_send(reply)
+        .context("lease ticket queue unavailable")?;
+    issued
+        .await
+        .context("lease closed before channel open")?
+        .context("lease busy")
+}
+
+// Only the one-byte event tag races a new request. Once a ticket is requested,
+// read the entire response even if the foreground cancels its dial.
+async fn monitor_lease(
+    lease: &mut UnixStream,
+    mut requests: mpsc::Receiver<TicketRequest>,
+    admission: &Admission,
+) {
+    loop {
+        let reply = tokio::select! {
+            event = lease.read_u8() => match event {
+                Ok(DRAIN) => {
+                    admission.expire();
+                    continue;
+                }
+                _ => return,
+            },
+            Some(reply) = requests.recv() => reply,
+        };
+        let issue = async {
+            lease.write_u8(wire::TICKET).await?;
+            let mut tag = lease.read_u8().await?;
+            if tag == DRAIN {
+                admission.expire();
+                tag = lease.read_u8().await?;
+            }
+            ensure!(tag == wire::TICKET, "invalid lease event");
+            wire::recv::<Option<wire::Token>>(lease).await
+        };
+        let Ok(Ok(ticket)) = timeout(HANDSHAKE, issue).await else {
+            return;
+        };
+        let _ = reply.send(ticket);
     }
 }
 
@@ -384,6 +414,29 @@ async fn acquire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn drain_during_ticket_exchange_does_not_signal_lease_loss() -> Result<()> {
+        let (mut lease, mut master) = UnixStream::pair()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let admission = Admission::new(deadline, deadline);
+        let (tickets, requests) = mpsc::channel(1);
+        let exchange = async {
+            let (reply, issued) = oneshot::channel();
+            tickets.send(reply).await?;
+            assert_eq!(master.read_u8().await?, wire::TICKET);
+            master.write_u8(DRAIN).await?;
+            master.write_u8(wire::TICKET).await?;
+            wire::send(&mut master, &None::<wire::Token>).await?;
+            assert_eq!(issued.await?, None);
+            assert!(admission.is_expired());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _ = monitor_lease(&mut lease, requests, &admission) => panic!("lease lost"),
+            result = timeout(HANDSHAKE, exchange) => result?,
+        }
+    }
+
     #[test]
     fn bounded_persistence() {
         for (text, secs) in [

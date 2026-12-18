@@ -47,36 +47,58 @@ enum Resources<'a> {
     Local,
     Monitor {
         client: &'a Arc<MonitorClient>,
-        conn_id: u64,
+        grant: crate::ipc::Grant,
     },
+}
+
+async fn expired(mut send: SendHalf) -> Result<()> {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        quish_proto::HEADER_ADMISSION,
+        http::HeaderValue::from_static(quish_proto::ADMISSION_EXPIRED),
+    );
+    send.send_trailers(trailers).await?;
+    send.finish().await?;
+    Ok(())
 }
 
 pub(crate) async fn serve(
     stream: FullStream,
     backend: &crate::transport::Backend,
-    conn_id: u64,
+    grant: crate::ipc::Grant,
     forwards: &ForwardManager,
     caps: quish_proto::Capabilities,
-    deadline: tokio::time::Instant,
+    deadline: crate::transport::Deadline,
 ) -> Result<()> {
-    use crate::transport::Backend;
+    use crate::transport::{Admission, Backend};
+    let conn_id = grant.conn_id;
     let resources = match backend {
         Backend::Dev { .. } => Resources::Local,
-        Backend::Privsep { client } => Resources::Monitor { client, conn_id },
+        Backend::Privsep { client } => Resources::Monitor { client, grant },
     };
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
 
     // A CONNECT is not a reservation to start work after admission expires.
-    let Some(body) = tokio::time::timeout_at(deadline, reader.next_frame()).await?? else {
-        // Client opened the channel then said nothing; nothing to do.
+    let body = {
+        let read = reader.next_frame();
+        tokio::pin!(read);
+        // A wall-clock check must never restart a partially consumed frame.
+        loop {
+            match tokio::time::timeout(deadline.next_check(), &mut read).await {
+                Ok(result) => break result?,
+                Err(_) if deadline.expired() => return expired(send).await,
+                Err(_) => continue,
+            }
+        }
+    };
+    let Some(body) = body else {
         return Ok(());
     };
     let open = quish_proto::decode::<ChannelOpen>(&body).context("decoding ChannelOpen")?;
-    anyhow::ensure!(
-        tokio::time::Instant::now() < deadline,
-        "channel admission expired"
-    );
+    if deadline.expired() {
+        return expired(send).await;
+    }
     let arg = match &open {
         ChannelOpen::Shell { term, .. } => term,
         ChannelOpen::Exec { command } => command,
@@ -96,18 +118,22 @@ pub(crate) async fn serve(
         ChannelOpen::Forward { .. }
             | ChannelOpen::RemoteForwardListen { .. }
             | ChannelOpen::RemoteForwardData { .. }
-    ) && let Resources::Monitor { client, conn_id } = &resources
-        && client.admit(*conn_id).await? != crate::transport::Admission::Allowed
+    ) && let Resources::Monitor { client, grant } = &resources
     {
-        anyhow::bail!("forward admission expired");
+        match client.admit(*grant).await? {
+            Admission::Denied => anyhow::bail!("forward admission denied"),
+            Admission::Expired => return expired(send).await,
+            Admission::Allowed if deadline.expired() => return expired(send).await,
+            Admission::Allowed => {}
+        }
     }
     let mut send = send;
     let code = match open {
         ChannelOpen::Shell { term, cols, rows } => {
-            shell::run(resources, &mut send, reader, term, cols, rows).await?
+            shell::run(resources, &mut send, reader, term, cols, rows).await
         }
         ChannelOpen::Exec { command } => {
-            exec::run(resources, &mut send, reader, command, caps.exec_stdin_eof).await?
+            exec::run(resources, &mut send, reader, command, caps.exec_stdin_eof).await
         }
         ChannelOpen::Forward { host, port } => {
             return forwards.connect(send, reader, host, port).await;
@@ -119,13 +145,17 @@ pub(crate) async fn serve(
             return forwards.pair(send, reader, conn_id, conn_ref).await;
         }
         ChannelOpen::ReadFile { path } => {
-            transfer::download(resources, &mut send, reader, path).await?
+            transfer::download(resources, &mut send, reader, path).await
         }
-        ChannelOpen::WriteFile { .. } if !caps.upload_end => 1,
+        ChannelOpen::WriteFile { .. } if !caps.upload_end => Ok(1),
         ChannelOpen::WriteFile { path, mode } => {
-            transfer::upload(resources, reader, path, mode).await?
+            transfer::upload(resources, reader, path, mode).await
         }
-        ChannelOpen::MkDir { path, mode } => transfer::mkdir(resources, reader, path, mode).await?,
+        ChannelOpen::MkDir { path, mode } => transfer::mkdir(resources, reader, path, mode).await,
+    };
+    let code = match code {
+        Err(err) if err.is::<crate::worker::Expired>() => return expired(send).await,
+        result => result?,
     };
     send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
     send.finish().await.map_err(Into::into)
@@ -301,20 +331,6 @@ impl Frames {
             .await
             .context("channel reader stopped before FIN")
     }
-
-    async fn data(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.recv().await?.map(data_bytes).transpose()?)
-    }
-}
-
-fn data_bytes(msg: ChannelMessage) -> io::Result<Vec<u8>> {
-    match msg {
-        ChannelMessage::Data(bytes) => Ok(bytes),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected Data frame",
-        )),
-    }
 }
 
 async fn with_frames<T, O>(reader: FrameReader, run: impl FnOnce(Frames) -> T) -> Result<O>
@@ -413,9 +429,12 @@ mod tests {
                 panic!("injected channel reader failure");
             },
             |mut frames| async move {
-                assert_eq!(frames.data().await?.unwrap(), b"abc");
+                assert_eq!(
+                    frames.recv().await?,
+                    Some(ChannelMessage::Data(b"abc".to_vec()))
+                );
                 received.send(()).unwrap();
-                assert!(frames.data().await?.is_none());
+                assert!(frames.recv().await?.is_none());
                 Ok(())
             },
         )

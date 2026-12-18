@@ -39,10 +39,8 @@ pub(super) async fn download(
     path: String,
 ) -> Result<i32> {
     with_frames(reader, |frames| async move {
-        if let Resources::Monitor { client, conn_id } = resources {
-            let (session, [out]) = client
-                .spawn(Request::SpawnTransfer { conn_id, path })
-                .await?;
+        if let Resources::Monitor { client, grant } = resources {
+            let (session, [out]) = client.spawn(Request::SpawnTransfer { grant, path }).await?;
             return session
                 .complete(
                     no_input(frames),
@@ -84,13 +82,9 @@ pub(super) async fn upload(
     mode: u32,
 ) -> Result<i32> {
     with_frames(reader, |frames| async move {
-        if let Resources::Monitor { client, conn_id } = resources {
+        if let Resources::Monitor { client, grant } = resources {
             let (session, [stdin]) = client
-                .spawn(Request::SpawnTransferWrite {
-                    conn_id,
-                    path,
-                    mode,
-                })
+                .spawn(Request::SpawnTransferWrite { grant, path, mode })
                 .await?;
             let mut frames = frames;
             let upload = async move {
@@ -127,13 +121,9 @@ pub(super) async fn mkdir(
     mode: u32,
 ) -> Result<i32> {
     with_frames(reader, |frames| async move {
-        if let Resources::Monitor { client, conn_id } = resources {
+        if let Resources::Monitor { client, grant } = resources {
             let (session, []) = client
-                .spawn(Request::SpawnMkdir {
-                    conn_id,
-                    path,
-                    mode,
-                })
+                .spawn(Request::SpawnMkdir { grant, path, mode })
                 .await?;
             return session
                 .complete(std::future::pending(), no_input(frames))

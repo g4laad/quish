@@ -28,6 +28,10 @@ pub const PURPOSE_CHANNEL: &str = "channel";
 /// Successful login response: remaining channel admission time in milliseconds.
 pub const HEADER_LIFETIME_MS: &str = "quish-lifetime-ms";
 
+/// Response trailer when admission expires after CONNECT but before remote work.
+pub const HEADER_ADMISSION: &str = "quish-admission";
+pub const ADMISSION_EXPIRED: &str = "expired";
+
 /// Successful login response: authenticated account, encoded by [`account_header`].
 pub const HEADER_ACCOUNT: &str = "quish-account";
 
@@ -202,6 +206,8 @@ pub enum ChannelMessage {
     UploadEnd { bytes: u64 },
     /// Negotiated exec only: close stdin, leaving the stream open for signals.
     StdinEof,
+    /// Half-close forwarded TCP input. Keep the request cancellable until output ends.
+    ForwardEof,
 }
 
 /// Standalone control-plane frame the server sends on a
@@ -384,12 +390,15 @@ pub fn decode_challenge(value: &str) -> Option<Challenge> {
 
 /// Encode a [`ChallengeAnswer`] into its [`HEADER_CHALLENGE_RESPONSE`] value.
 pub fn encode_challenge_answer(answer: &ChallengeAnswer) -> String {
-    BASE64_STANDARD.encode(postcard::to_allocvec(answer).expect("answer encodes"))
+    // Size first: growing a Vec during serialization can leave plaintext copies.
+    let len = postcard::experimental::serialized_size(answer).expect("answer encodes");
+    let mut bytes = zeroize::Zeroizing::new(vec![0; len]);
+    BASE64_STANDARD.encode(postcard::to_slice(answer, &mut bytes).expect("answer encodes"))
 }
 
 /// Decode a [`HEADER_CHALLENGE_RESPONSE`] value. `None` on any malformed input.
 pub fn decode_challenge_answer(value: &str) -> Option<ChallengeAnswer> {
-    let bytes = BASE64_STANDARD.decode(value.trim()).ok()?;
+    let bytes = zeroize::Zeroizing::new(BASE64_STANDARD.decode(value.trim()).ok()?);
     postcard::from_bytes(&bytes).ok()
 }
 
@@ -566,6 +575,7 @@ mod tests {
             ChannelMessage::Signal(Signal::Int),
             ChannelMessage::UploadEnd { bytes: 0 },
             ChannelMessage::StdinEof,
+            ChannelMessage::ForwardEof,
         ]
         .iter()
         .enumerate()

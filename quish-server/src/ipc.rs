@@ -157,6 +157,30 @@ pub(crate) const AUTH_LIMIT: usize = 8;
 pub(crate) const SPAWN_LIMIT: usize = 32;
 pub(crate) const WAIT_LIMIT: usize = 128;
 
+/// Proof that the worker received the successful login reply. A predictable
+/// connection ID alone cannot distinguish a request queued before commitment.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Grant {
+    pub conn_id: u64,
+    nonce: [u8; 16],
+}
+
+impl Grant {
+    pub(crate) fn issue(conn_id: u64) -> Option<Self> {
+        let mut nonce = [0; 16];
+        quish_tls::PROVIDER.secure_random.fill(&mut nonce).ok()?;
+        Some(Self { conn_id, nonce })
+    }
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("conn_id", &self.conn_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Control-channel request (worker → monitor).
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub enum Request {
@@ -174,11 +198,11 @@ pub enum Request {
         challenge_answer: Option<quish_proto::ChallengeAnswer>,
     },
     /// Check membership for every channel, including forwards without a helper.
-    Admit { conn_id: u64 },
-    /// Open a PTY shell for `conn_id`'s authed user (response passes the master fd).
-    SpawnShell { conn_id: u64, term: String },
-    /// Run a command for `conn_id`'s authed user (response passes stdin/out/err fds).
-    SpawnExec { conn_id: u64, command: String },
+    Admit { grant: Grant },
+    /// Open a PTY shell for the authenticated user (response passes the master fd).
+    SpawnShell { grant: Grant, term: String },
+    /// Run a command for the authenticated user (response passes stdin/out/err fds).
+    SpawnExec { grant: Grant, command: String },
     /// Defer the reply until exit; signals and cancellation remain available.
     Status { session_id: u64 },
     /// Relinquish a session and request asynchronous teardown if still live.
@@ -190,22 +214,22 @@ pub enum Request {
         session_id: u64,
         signal: quish_proto::Signal,
     },
-    /// Open `path` for `conn_id`'s authed user and stream it back: the session
+    /// Open `path` for the authenticated user and stream it back: the session
     /// helper drops to the user, then open()s the file (response passes the
     /// helper's stdout read fd). The worker never resolves or opens the path.
-    SpawnTransfer { conn_id: u64, path: String },
-    /// Spawn an UPLOAD transfer helper for the authed user of `conn_id`. The
-    /// response passes the helper's stdin WRITE fd (SCM_RIGHTS); the worker pumps
-    /// client bytes into it. The worker never resolves or opens the path.
+    SpawnTransfer { grant: Grant, path: String },
+    /// Spawn an UPLOAD transfer helper for the authenticated user. The response
+    /// passes the helper's stdin WRITE fd (SCM_RIGHTS); the worker pumps client
+    /// bytes into it. The worker never resolves or opens the path.
     SpawnTransferWrite {
-        conn_id: u64,
+        grant: Grant,
         path: String,
         mode: u32,
     },
-    /// Create a directory after dropping to `conn_id`'s user. No fds are
-    /// returned; the worker collects the result via `Status`.
+    /// Create a directory after dropping to the authenticated user. No fds
+    /// are returned; the worker collects the result via `Status`.
     SpawnMkdir {
-        conn_id: u64,
+        grant: Grant,
         path: String,
         mode: u32,
     },
@@ -217,8 +241,10 @@ pub enum Response {
     /// Login committed. Relay the account header; only the monitor's stored
     /// identity authorizes subsequent requests.
     Authenticated {
+        grant: Grant,
         account_header: String,
         remaining: std::time::Duration,
+        expires_at: Option<std::time::SystemTime>,
     },
     /// The connection may open a channel.
     Admitted,

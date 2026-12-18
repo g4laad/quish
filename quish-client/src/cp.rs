@@ -494,27 +494,41 @@ async fn upload_one(
         }
         Ok(bytes)
     });
-    while let Some((frame, len)) = rx.recv().await {
+    let send = async {
+        while let Some((frame, len)) = rx.recv().await {
+            writer
+                .send_frame(frame)
+                .await
+                .with_context(|| format!("sending upload data for {remote:?}"))?;
+            progress.advance(len);
+        }
+        let bytes = source.await??;
         writer
-            .send_frame(frame)
+            .send(&ChannelMessage::UploadEnd { bytes })
             .await
-            .with_context(|| format!("sending upload data for {remote:?}"))?;
-        progress.advance(len);
+            .with_context(|| format!("sending upload-end for {remote:?}"))
+    };
+    // Read a definitive admission refusal even while upload data is blocked.
+    // Keep the same reader through FIN; never restart a partial frame read.
+    let response = receive_transfer(async || reader.next().await, None);
+    tokio::pin!(response);
+    tokio::select! {
+        biased;
+        result = &mut response => {
+            result?;
+            bail!("upload status before request FIN");
+        }
+        result = send => result?,
     }
-    let bytes = source.await??;
-    writer
-        .send(&ChannelMessage::UploadEnd { bytes })
-        .await
-        .with_context(|| format!("sending upload-end for {remote:?}"))?;
-
     // Once FIN is attempted the server may publish even if its reply is lost.
     let unknown =
         || format!("upload outcome unknown for {remote:?}; check the destination before retrying");
     progress.awaiting_publication = true;
     writer.finish().await.with_context(unknown)?;
-    let code = receive_transfer(async || reader.next().await, None)
-        .await
-        .with_context(unknown)?;
+    let code = match response.await {
+        Err(err) if err.is::<quish_client::LoginExpired>() => return Err(err),
+        result => result.with_context(unknown)?,
+    };
     progress.awaiting_publication = false;
     progress.clear();
     Ok(remote_status("upload", remote, code))

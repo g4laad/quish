@@ -22,8 +22,8 @@ pub(super) async fn run(
 ) -> Result<i32> {
     match resources {
         Resources::Local => local(send, reader, term, cols, rows).await,
-        Resources::Monitor { client, conn_id } => {
-            let (session, [master]) = client.spawn(Request::SpawnShell { conn_id, term }).await?;
+        Resources::Monitor { client, grant } => {
+            let (session, [master]) = client.spawn(Request::SpawnShell { grant, term }).await?;
             let input = descriptor(master)?;
             resize(input.get_ref(), cols, rows)?;
             let output = descriptor(input.get_ref().try_clone()?.into())?;

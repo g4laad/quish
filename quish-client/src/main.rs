@@ -779,11 +779,13 @@ async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) 
             .await
             .context("closing forwarded TCP output")
     };
-    let up = async move {
+    // Keep the request open after TCP EOF: dropping the bridge must still
+    // reset a server pump blocked on a silent destination.
+    let up = async {
         let mut buf = vec![0u8; 8192];
         loop {
             match tcp_read.read(&mut buf).await {
-                Ok(0) => return writer.finish().await,
+                Ok(0) => return writer.send(&ChannelMessage::ForwardEof).await,
                 Ok(n) => writer.send_data(&buf[..n]).await?,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e).context("reading forwarded data"),
@@ -791,7 +793,7 @@ async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) 
         }
     };
     tokio::try_join!(down, up)?;
-    Ok(())
+    writer.finish().await
 }
 
 /// Read one chunk for a Data frame. Only a successful zero-length read is EOF.

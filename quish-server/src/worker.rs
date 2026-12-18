@@ -20,7 +20,7 @@ use tokio_seqpacket::UnixSeqpacket;
 use tracing::info;
 
 use crate::channel::{ForwardManager, Session};
-use crate::ipc::{self, Request, Response};
+use crate::ipc::{self, Grant, Request, Response};
 use crate::signproxy::ProxySigningKey;
 
 /// `--internal-worker` entry. Connects to the monitor, drops privileges, then
@@ -99,6 +99,18 @@ pub fn run() -> Result<()> {
         }
     })
 }
+
+/// A channel CONNECT succeeded but admission expired before the helper spawn.
+#[derive(Debug)]
+pub(crate) struct Expired;
+
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("login expired")
+    }
+}
+
+impl std::error::Error for Expired {}
 
 type Reply = (Response, Vec<OwnedFd>);
 
@@ -226,20 +238,23 @@ impl MonitorClient {
         };
         match self.exchange(req, permit).await?.0 {
             Response::Authenticated {
+                grant,
                 account_header,
                 remaining,
+                expires_at,
             } => Ok(AuthOutcome::Allow {
+                grant,
                 account_header,
-                deadline: tokio::time::Instant::now() + remaining,
+                deadline: crate::transport::Deadline::from_remaining(remaining, expires_at),
             }),
             Response::Challenge { challenge } => Ok(AuthOutcome::Challenge(challenge)),
             _ => Ok(AuthOutcome::Deny),
         }
     }
 
-    pub(crate) async fn admit(&self, conn_id: u64) -> Result<crate::transport::Admission> {
+    pub(crate) async fn admit(&self, grant: Grant) -> Result<crate::transport::Admission> {
         use crate::transport::Admission;
-        match self.call(Request::Admit { conn_id }).await?.0 {
+        match self.call(Request::Admit { grant }).await?.0 {
             Response::Admitted => Ok(Admission::Allowed),
             Response::Denied => Ok(Admission::Denied),
             Response::Expired => Ok(Admission::Expired),
@@ -259,7 +274,7 @@ impl MonitorClient {
             let (response, fds) = client.exchange(request, permit).await?;
             let session_id = match response {
                 Response::Spawned { session_id } => session_id,
-                Response::Expired => bail!("login expired"),
+                Response::Expired => bail!(Expired),
                 _ => bail!("monitor refused session"),
             };
             let (signals, rx) = mpsc::channel(8);
@@ -427,7 +442,7 @@ mod tests {
             let request = async |conn_id| {
                 let (reply, mut fds) = client
                     .call(Request::SpawnTransfer {
-                        conn_id,
+                        grant: Grant::issue(conn_id).unwrap(),
                         path: "file".into(),
                     })
                     .await
@@ -442,9 +457,10 @@ mod tests {
             let serve = async move {
                 let packets = [receive(&monitor).await, receive(&monitor).await];
                 for (id, req) in packets.into_iter().rev() {
-                    let Request::SpawnTransfer { conn_id, .. } = req else {
+                    let Request::SpawnTransfer { grant, .. } = req else {
                         panic!()
                     };
+                    let conn_id = grant.conn_id;
                     let (mut tx, rx) = UnixStream::pair().unwrap();
                     tx.write_all(&[conn_id as u8]).unwrap();
                     ipc::ctrl_send(&monitor, &(0u64, Response::Failed), &[rx.as_fd()])
@@ -485,7 +501,7 @@ mod tests {
                 async move {
                     client
                         .spawn::<0>(Request::SpawnMkdir {
-                            conn_id: 1,
+                            grant: Grant::issue(1).unwrap(),
                             path: "dir".into(),
                             mode: 0o700,
                         })

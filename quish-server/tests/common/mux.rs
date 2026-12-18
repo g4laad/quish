@@ -299,6 +299,47 @@ async fn silent_network_loss_releases_forward_and_restart_needs_new_trust() {
     .unwrap();
 }
 
+#[tokio::test]
+#[ignore]
+async fn foreground_death_releases_half_closed_forward_on_persistent_master() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = lifecycle_server_with_args(&["--allow-forward"]);
+        server.seed_pin(home);
+        std::fs::write(
+            home.join(".config/quish/config.toml"),
+            format!(
+                "[hosts.work]\nhost='127.0.0.1'\nport={}\nuser='testuser'\ncontrol_master='auto'\ncontrol_persist='30s'\n",
+                server.addr.port()
+            ),
+        ).unwrap();
+        ok(client(home).args(["work", "true"]));
+        let sockets = || {
+            std::fs::read_dir(format!("/proc/{}/fd", server.worker_pid()))
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.as_os_str().as_encoded_bytes().starts_with(b"socket:["))
+                .count()
+        };
+        let baseline = sockets();
+        let (mut owner, mut caller, mut silent) = forward(home, "-L").await;
+        caller.shutdown().await.unwrap();
+        assert_eq!(silent.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(sockets(), baseline + 1);
+        owner.kill().await.unwrap();
+        // Keep the destination's write half open: cleanup cannot depend on
+        // another byte arriving from that peer, or on closing the login.
+        while sockets() != baseline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ok(client(home).args(["--control-master", "require", "work", "echo alive"])), "alive\n");
+        ok(client(home).args(["control", "exit", "work"]));
+        drop(silent);
+    }).await;
+}
+
 async fn exec_after_eof(home: &Path) {
     use nix::sys::signal::Signal;
     use tokio::io::AsyncWriteExt;

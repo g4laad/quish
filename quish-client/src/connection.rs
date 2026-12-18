@@ -33,7 +33,6 @@ pub(crate) struct Driver {
 
 pub(crate) struct Direct {
     socket: Transport,
-    closing: tokio::sync::watch::Receiver<()>,
     requests: Requests,
     request: Request<()>,
     admission: Admission,
@@ -111,16 +110,17 @@ impl Driver {
             .context("h3 handshake")?;
         // JoinSet aborts the driver if the owner is cancelled, including mid-login.
         let mut task = JoinSet::new();
-        let (live, closing) = tokio::sync::watch::channel(());
+        let stopped = tokio::sync::watch::Sender::new(false);
+        let mut goaway = Some(stopped.clone());
         task.spawn(async move {
             use h3::ConnectionState;
-            // GOAWAY forbids new requests but need not close QUIC. Wake the
-            // owner while continuing to drive H3 until it drops SendRequest.
-            let mut live = Some(live);
+            // GOAWAY forbids new requests, not delivery of outstanding responses.
             std::future::poll_fn(|cx| {
                 let result = driver.poll_close(cx);
-                if driver.is_closing() {
-                    live.take();
+                if driver.is_closing()
+                    && let Some(stop) = goaway.take()
+                {
+                    stop.send_replace(true);
                 }
                 result
             })
@@ -138,10 +138,9 @@ impl Driver {
         Ok(Self {
             channels: Direct {
                 socket,
-                closing,
                 requests,
                 request,
-                admission: Admission::new(earliest, deadline),
+                admission: Admission::with_stop(earliest, deadline, stopped),
             },
             task,
         })
@@ -285,9 +284,15 @@ impl std::fmt::Display for OpenOutcomeUnknown {
 
 impl Connection for Direct {
     async fn closed(&self) {
-        tokio::select! {
-            _ = self.socket.transport.closed() => {}
-            _ = async { let _ = self.closing.clone().changed().await; } => {}
+        let reason = self.socket.transport.closed().await;
+        // A graceful close can follow GOAWAY before a slow local reader
+        // consumes buffered QUIC data. Let each stream report its own FIN
+        // or truncation; only unexpected connection loss aborts every pump.
+        if matches!(&reason, quinn::ConnectionError::ApplicationClosed(app)
+            if app.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value())
+            && self.admission.is_expired()
+        {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -304,19 +309,27 @@ impl Connection for Direct {
         };
         ensure!(!self.admission.is_expired(), "login expired");
         let req = channel_request(&self.request, requested);
-        let mut stream = self
-            .requests
-            .clone()
-            .send_request(req)
-            .await
-            .with_context(|| {
+        let connect = async {
+            let mut stream = self
+                .requests
+                .clone()
+                .send_request(req)
+                .await
+                .with_context(|| {
+                    self.admission
+                        .error("transport interrupted while sending channel CONNECT")
+                })?;
+            let resp = stream.recv_response().await.with_context(|| {
                 self.admission
-                    .error("transport interrupted while sending channel CONNECT")
+                    .error("transport interrupted awaiting channel response")
             })?;
-        let resp = stream.recv_response().await.with_context(|| {
-            self.admission
-                .error("transport interrupted awaiting channel response")
-        })?;
+            Ok::<_, anyhow::Error>((stream, resp))
+        };
+        let (stream, resp) = tokio::select! {
+            biased;
+            _ = self.admission.expired() => bail!("login expired"),
+            result = connect => result?,
+        };
         match resp.status() {
             StatusCode::OK => {}
             StatusCode::GONE => {
@@ -328,8 +341,13 @@ impl Connection for Direct {
         let caps = negotiate(requested, resp.headers())?;
         let (send, recv) = stream.split();
         let mut writer = ChannelWriter::direct(send);
+        ensure!(!self.admission.is_expired(), "login expired");
         writer.send(open).await.context(OpenOutcomeUnknown)?;
-        Ok((writer, ChannelReader::direct(recv), caps))
+        Ok((
+            writer,
+            ChannelReader::direct(recv, self.admission.clone()),
+            caps,
+        ))
     }
 }
 

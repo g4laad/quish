@@ -428,7 +428,7 @@ async fn goaway_wakes_idle_owner_before_quic_close() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair().await;
         let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            conn.closed().await;
+            conn.admission().expired().await;
             assert!(conn.socket.transport.close_reason().is_none());
             Ok(0)
         });
@@ -436,6 +436,95 @@ async fn goaway_wakes_idle_owner_before_quic_close() {
             peer.login(None).await;
             peer.requests.shutdown(0).await.unwrap();
             peer.expect_clean_close().await;
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transport_failure_still_interrupts_a_draining_lease() {
+    timeout(DEADLINE, async {
+        let (transport, host, mut peer) = pair().await;
+        let server = peer.transport.clone();
+        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+            mux::with_lease(conn, async |shared| {
+                shared.admission().expired().await;
+                server.close(0x102u32.into(), b"server failure");
+                std::future::pending().await
+            })
+            .await?;
+            Ok(0)
+        });
+        let server = async {
+            peer.login(None).await;
+            peer.requests.shutdown(0).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result.unwrap_err().to_string(), "transport lost");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn goaway_stops_shared_opens_but_drains_a_stalled_unix_reader() {
+    use quish_proto::ChannelMessage;
+
+    timeout(DEADLINE, async {
+        let (transport, host, mut peer) = pair().await;
+        let payload = ChannelMessage::Data(vec![42; 32 * 1024]);
+        let status = ChannelMessage::ExitStatus(37);
+        let server = peer.transport.clone();
+        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+            mux::with_lease(conn, async |shared| {
+                let open = ChannelOpen::Exec {
+                    command: "large-output".into(),
+                };
+                let (mut input, mut output, _) = shared.open_channel(&open).await?;
+                input.finish().await?;
+                // Do not drain even the first frame until the owner has
+                // received GOAWAY and notified this lease.
+                shared.admission().expired().await;
+                assert!(shared.open_channel(&open).await.is_err());
+                let code = h3::error::Code::H3_NO_ERROR.value();
+                server.close(quinn::VarInt::from_u64(code)?, b"");
+                assert!(matches!(
+                    conn.socket.transport.closed().await,
+                    quinn::ConnectionError::ApplicationClosed(app)
+                        if app.error_code.into_inner() == code
+                ));
+                for _ in 0..16 {
+                    assert_eq!(output.next().await?.as_ref(), Some(&payload));
+                }
+                assert_eq!(output.next().await?.as_ref(), Some(&status));
+                assert_eq!(output.next().await?, None);
+                Ok(())
+            })
+            .await?;
+            Ok(0)
+        });
+        let server = async {
+            peer.login(None).await;
+            let mut stream = peer.channel().await;
+            stream.send_response(Response::new(())).await.unwrap();
+            assert!(stream.recv_data().await.unwrap().is_some());
+            assert!(stream.recv_data().await.unwrap().is_none());
+            let frame = Bytes::from(quish_proto::encode(&payload).unwrap());
+            for _ in 0..16 {
+                stream.send_data(frame.clone()).await.unwrap();
+            }
+            stream
+                .send_data(Bytes::from(quish_proto::encode(&status).unwrap()))
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            // Require acknowledgement of the queued response before sending
+            // GOAWAY so the test closes over buffered, not in-flight, data.
+            peer.transport.set_send_window(1);
+            peer.requests.shutdown(0).await.unwrap();
         };
         let (result, ()) = tokio::join!(client, server);
         assert_eq!(result.unwrap(), 0);
@@ -609,6 +698,52 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
 }
 
 #[tokio::test]
+async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
+    async fn operation(conn: &impl Connection) -> Result<()> {
+        let open = ChannelOpen::Exec {
+            command: "true".into(),
+        };
+        let (_writer, mut reader, _) = conn.open_channel(&open).await?;
+        let err = reader.next().await.unwrap_err();
+        assert!(err.is::<quish_client::LoginExpired>(), "{err:#}");
+        Ok(())
+    }
+
+    timeout(DEADLINE, async {
+        for relayed in [false, true] {
+            let (socket, host, mut peer) = pair().await;
+            let client = run_h3(socket, host, request(), authorization(), async |conn| {
+                if relayed {
+                    mux::with_lease(conn, async |shared| operation(shared).await).await?;
+                } else {
+                    operation(conn).await?;
+                }
+                assert!(conn.admission().is_expired());
+                Ok(0)
+            });
+            let server = async {
+                peer.login(None).await;
+                let mut stream = peer.channel().await;
+                stream.send_response(Response::new(())).await.unwrap();
+                assert!(stream.recv_data().await.unwrap().is_some());
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert(
+                    quish_proto::HEADER_ADMISSION,
+                    HeaderValue::from_static(quish_proto::ADMISSION_EXPIRED),
+                );
+                stream.send_trailers(trailers).await.unwrap();
+                stream.finish().await.unwrap();
+                peer.expect_clean_close().await;
+            };
+            let (result, ()) = tokio::join!(client, server);
+            assert_eq!(result.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
     use quish_proto::ChannelMessage;
 
@@ -643,16 +778,9 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                     .unwrap();
                 let direct = driver.channels();
                 if relayed {
-                    use futures_util::{StreamExt, stream};
-                    let (relay, opens) = quish_client::Relay::new(direct.admission().clone());
-                    let service = stream::unfold(opens, |mut opens| async move {
-                        opens.recv().await.map(|request| (request, opens))
-                    })
-                    .for_each_concurrent(None, |request| async move {
-                        request.serve(direct).await.unwrap();
-                    });
-                    let foreground = async move { operations(&relay).await.unwrap() };
-                    tokio::join!(service, foreground);
+                    mux::with_lease(direct, async |shared| operations(shared).await)
+                        .await
+                        .unwrap();
                 } else {
                     operations(direct).await.unwrap();
                 }
