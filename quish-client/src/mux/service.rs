@@ -82,6 +82,7 @@ impl<C: Connection> Master<'_, C> {
                             relay::serve(stream, self.conn, &self.limits, claims, sequence).await
                         });
                     } else {
+                        tracing::debug!(master = %quish_proto::lowercase_hex(&self.generation), "channel admission denied");
                         let _ = wire::send(&mut stream, &Reply::Refused).await;
                     }
                 }
@@ -120,7 +121,7 @@ pub(super) async fn run(
     let mut active = HashMap::new();
     let mut leases = FuturesUnordered::new();
     let mut pending = FuturesUnordered::new();
-    let mut draining = false;
+    let mut drain_reason = None;
     let mut idle = None;
     let (mut socket, request) = handshake(first).await?;
     ensure!(
@@ -134,14 +135,20 @@ pub(super) async fn run(
     let (tx, rx) = mpsc::channel(PER_LEASE);
     active.insert(next, tx);
     leases.push(master.lease(socket, next, rx));
-    loop {
-        if draining && active.is_empty() {
-            return Ok(());
+    tracing::debug!(master = %id, "cold start");
+    let reason = loop {
+        if let Some(reason) = drain_reason
+            && active.is_empty()
+        {
+            break reason;
         }
         let (mut socket, request) = tokio::select! {
-            _ = conn.closed() => return Ok(()),
-            _ = conn.admission().expired(), if !draining => { draining = true; continue; }
-            _ = async { if let Some(deadline) = idle { sleep_until(deadline).await; } }, if idle.is_some() => return Ok(()),
+            _ = conn.closed() => break "transport closed",
+            _ = conn.admission().expired(), if drain_reason.is_none() => {
+                drain_reason = Some("login expired");
+                continue;
+            }
+            _ = async { if let Some(deadline) = idle { sleep_until(deadline).await; } }, if idle.is_some() => break "idle timeout",
             Some(lease) = leases.next(), if !leases.is_empty() => {
                 active.remove(&lease);
                 if active.is_empty() { idle = Some(Instant::now() + persist); }
@@ -160,24 +167,33 @@ pub(super) async fn run(
                 age: started.elapsed(),
                 active: active.len(),
                 idle: idle.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                draining,
+                draining: drain_reason.is_some() || conn.admission().is_expired(),
             }),
             Request::Exit(generation) if generation == id => {
                 let _ = wire::send(&mut socket, &Reply::Ok).await;
-                return Ok(());
+                break "exit";
             }
             Request::Stop(generation) if generation == id => {
-                draining = true;
+                drain_reason = Some("stop");
                 Reply::Ok
             }
             Request::Attach(k)
-                if k == key && !draining && !conn.admission().is_expired() && active.len() < 64 =>
+                if k == key
+                    && drain_reason.is_none()
+                    && !conn.admission().is_expired()
+                    && active.len() < 64 =>
             {
                 if host.revalidate().is_err() {
                     Reply::Untrusted
+                } else if idle.is_some_and(|deadline| Instant::now() >= deadline) {
+                    // A ready handshake can win select! against an elapsed timer.
+                    break "idle timeout";
+                } else if conn.admission().is_expired() {
+                    Reply::Refused
                 } else {
                     next += 1;
                     if master.attach(&mut socket, next).await.is_ok() {
+                        tracing::debug!(master = %id, "warm attach");
                         idle = None;
                         let (tx, rx) = mpsc::channel(PER_LEASE);
                         active.insert(next, tx);
@@ -201,8 +217,13 @@ pub(super) async fn run(
             }
             _ => Reply::Refused,
         };
+        if matches!(response, Reply::Refused | Reply::Untrusted) {
+            tracing::debug!(master = %id, "admission denied");
+        }
         let _ = wire::send(&mut socket, &response).await;
-    }
+    };
+    tracing::debug!(master = %id, reason, active = active.len(), "master shutdown");
+    Ok(())
 }
 
 #[cfg(test)]

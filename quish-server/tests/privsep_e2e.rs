@@ -585,6 +585,94 @@ async fn lifecycle_concurrent_logins_commit_only_the_winning_identity() {
 
 #[tokio::test]
 #[ignore]
+async fn shared_exit_and_monitor_shutdown_reap_and_close_each_pam_session() {
+    use tokio::io::AsyncBufReadExt;
+    for terminate_monitor in [false, true] {
+        lifecycle::bounded(async {
+            let mut server = PrivsepServer::start_with_args(&["--allow-remote-forward"]);
+            let runtime = private_dir();
+            let home = server.client_home();
+            let target = format!("{}@{}", test_user(), server.addr);
+            let client = || {
+                let mut cmd = tokio::process::Command::new(quish_client());
+                cmd.env("HOME", &home)
+                    .env("XDG_RUNTIME_DIR", runtime.path())
+                    .env("QUISH_PASSWORD", test_password())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true);
+                cmd
+            };
+            let mut exec = client()
+                .args([
+                    "--control-master",
+                    "auto",
+                    &target,
+                    "echo $$; exec sleep 60",
+                ])
+                .spawn()
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(exec.stdout.take().unwrap()).lines();
+            let pid = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+            let port = free_local_port();
+            let mut forward = client()
+                .args([
+                    "--control-master",
+                    "require",
+                    "-R",
+                    &format!("{port}:127.0.0.1:80"),
+                    &target,
+                ])
+                .spawn()
+                .unwrap();
+            drop(connect_retry(port, Duration::from_secs(5)));
+            assert_eq!(server.pam_events(), "open_session\n");
+            if terminate_monitor {
+                nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(server.child.id() as i32),
+                    nix::sys::signal::Signal::SIGTERM,
+                )
+                .unwrap();
+            } else {
+                assert!(
+                    client()
+                        .args(["control", "exit", &target])
+                        .output()
+                        .await
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+            assert!(!exec.wait().await.unwrap().success());
+            assert!(!forward.wait().await.unwrap().success());
+            lifecycle::reaped(pid).await;
+            while server.pam_events() == "open_session\n" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if terminate_monitor {
+                while server.child.try_wait().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            assert_eq!(server.pam_events(), "open_session\nclose_session\n");
+            drop(TcpListener::bind(("127.0.0.1", port)).unwrap());
+            assert!(
+                client()
+                    .args(["control", "list"])
+                    .output()
+                    .await
+                    .unwrap()
+                    .stdout
+                    .is_empty()
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
 async fn lifecycle_worker_loss_reaps_session_and_closes_pam() {
     lifecycle::bounded(async {
         let mut server = lifecycle_server();

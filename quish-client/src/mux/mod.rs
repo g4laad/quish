@@ -78,10 +78,15 @@ impl std::str::FromStr for Persist {
 
 #[derive(Debug, Default, clap::Args, Deserialize)]
 pub(crate) struct Options {
-    /// Share a live login with processes of this UID. Default: no. Require never starts one.
+    /// Share a live login: no (default, fresh login), auto (reuse or start), require (reuse only).
+    ///
+    /// Any process with this UID can use the login. Attach checks host trust, not a new
+    /// password. Use `control exit` to revoke reuse, or `control list` then `control exit
+    /// --id ID` after trust or identity changes. Lost work is never replayed.
     #[arg(long, value_enum)]
     control_master: Option<Mode>,
-    /// Starter's idle timeout (0, 30s, 10m, 1h; maximum 24h).
+    /// Idle time after the last invocation ends (default 0; 30s, 10m, 1h; max 24h).
+    /// Only the starter sets it. Does not extend the server login lifetime.
     #[arg(long)]
     control_persist: Option<Persist>,
     /// Non-secret OIDC account label required for sharing bearer logins.
@@ -264,7 +269,13 @@ pub(crate) async fn run(
         }
     })
     .await
-    .context("master startup timed out")??;
+    .context("master startup timed out")?
+    .inspect_err(|_| tracing::debug!("master admission denied"))?;
+    tracing::debug!(
+        master = %quish_proto::lowercase_hex(&generation),
+        event = if lease_id == 0 { "cold start" } else { "warm attach" },
+        "shared login"
+    );
     let deadline = Instant::now()
         .checked_add(lifetime)
         .context("invalid admission lifetime")?;
@@ -328,7 +339,17 @@ pub(crate) async fn run(
     let session = Session::Shared(&shared);
     let work = operation(&session);
     tokio::pin!(work);
-    tokio::select! { result = &mut work => result, _ = monitor => work.await }
+    tokio::select! {
+        result = &mut work => result,
+        _ = monitor => {
+            // Give ready channel errors (in particular ambiguous uploads) priority,
+            // but never wait for unrelated local I/O after losing the lease.
+            use futures_util::FutureExt;
+            work.now_or_never().unwrap_or_else(|| {
+                Err(anyhow::anyhow!("master lost; operation outcome unknown"))
+            })
+        }
+    }
 }
 
 async fn acquire(

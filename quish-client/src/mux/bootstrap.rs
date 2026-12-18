@@ -21,6 +21,7 @@ struct Start<T, M> {
     target: T,
     method: M,
     persist: Duration,
+    debug: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Prompt {
@@ -66,6 +67,7 @@ pub(super) async fn start(
             target,
             method,
             persist,
+            debug: tracing::enabled!(tracing::Level::DEBUG),
         },
     )
     .await?;
@@ -136,6 +138,37 @@ async fn watch_starter(socket: Socket) -> Result<()> {
     Ok(())
 }
 
+// A persistent master must not retain the caller's stderr or block behind a
+// log reader. Forward only mux diagnostics to local syslog (user.debug).
+fn enable_debug() {
+    use std::os::unix::net::UnixDatagram;
+
+    struct Syslog(UnixDatagram);
+    impl Write for Syslog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(&[b"<15>quish: ", buf].concat());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return;
+    };
+    if socket.set_nonblocking(true).is_err() || socket.connect("/dev/log").is_err() {
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter("quish::mux=debug")
+        .with_ansi(false)
+        .without_time()
+        .with_writer(std::sync::Mutex::new(Syslog(socket)))
+        .init();
+}
+
 pub(crate) fn master() -> Result<()> {
     rustix::process::setsid()?;
     let lock = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
@@ -149,6 +182,9 @@ pub(crate) fn master() -> Result<()> {
     socket.set_read_timeout(Some(STARTUP))?;
     socket.set_write_timeout(Some(STARTUP))?;
     let start: Start<Target, Method> = wire::decode(&read(&mut socket)?)?;
+    if start.debug {
+        enable_debug();
+    }
     let id = start.method.id(&start.target)?;
     let runtime = Runtime::open()?;
     runtime.verify_lock(&id, &lock)?;

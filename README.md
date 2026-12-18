@@ -372,12 +372,26 @@ or changing a password does not terminate an existing login.
 ```sh
 quish --control-master auto --control-persist 10m prod uptime
 quish cp --control-master require report prod:/tmp/report
+quish --control-master no prod id  # independent login, even with a running master
 quish control check prod
 quish control stop prod      # drain active invocations
 quish control exit prod      # revoke immediately
 quish control list           # local IDs, no credentials or paths
 quish control exit --id ID   # works after changing identity or host trust
 ```
+
+The idle clock starts after the last invocation and its channels have been
+cleaned up. An unused forwarding listener or a copy between files still counts
+as active. QUIC keep-alives do not reset this clock. `stop` refuses new
+invocations but lets existing ones finish; use `exit` to interrupt them too.
+
+After a crash or network loss, check remote effects before retrying a command
+or upload. Once the old master is gone, a new `auto` invocation can replace
+its stale socket and log in again. A changed or removed host pin blocks reuse:
+verify the host independently before updating trust. Use `control list` and
+`exit --id` to retire the old login. For diagnostics set `RUST_LOG=quish::mux=debug`;
+the CLI logs to stderr and a master started with debugging sends lifecycle
+events to local syslog when available. Match the ID from `control check`.
 
 Server login expiry still limits new channels, including later files in a
 copy or new forwarded connections. Failed operations are not replayed.

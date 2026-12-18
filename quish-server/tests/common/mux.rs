@@ -85,6 +85,9 @@ fn cold_race_warm_copy_and_pin_revocation() {
     assert!(ok(client(home).args(["control", "list"])).starts_with(id));
     ok(client(home).args(["control", "exit", "--id", id]));
     assert_eq!(server.handshakes.load(Ordering::Relaxed), 1);
+    let ids = server.connection_ids.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
     assert_eq!(server.logins.load(Ordering::Relaxed), 1);
 }
 
@@ -119,6 +122,181 @@ async fn forward(
     let caller = tokio::net::TcpStream::from_std(caller).unwrap();
     let (peer, _) = service.accept().await.unwrap();
     (child, caller, peer)
+}
+
+fn master_pid(home: &Path, target: &str) -> nix::unistd::Pid {
+    let status = ok(client(home).args(["control", "check", target]));
+    let pid = status
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("pid="))
+        .unwrap();
+    nix::unistd::Pid::from_raw(pid.parse().unwrap())
+}
+
+async fn wait_for_unlink(home: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    while std::fs::read_dir(home.join("quish"))
+        .unwrap()
+        .any(|e| e.unwrap().file_type().unwrap().is_socket())
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn idle_forward_survives_persist_and_stop_serializes_attachment() {
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = DevServer::start("testuser");
+        server.seed_pin(home);
+        let target = format!("testuser@{}", server.addr);
+        let port = free_local_port();
+        let mut listener = foreground(home)
+            .args([
+                "--control-master",
+                "auto",
+                "--control-persist",
+                "1s",
+                "-L",
+                &format!("{port}:127.0.0.1:80"),
+                &target,
+            ])
+            .spawn()
+            .unwrap();
+        drop(connect_retry(port, Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(ok(client(home).args(["control", "check", &target])).contains("active=1 idle=-"));
+        let mut stop = foreground(home);
+        stop.args(["control", "stop", &target]);
+        let mut attach = foreground(home);
+        attach.args(["--control-master", "require", &target, "echo admitted"]);
+        let (stopped, raced) = tokio::join!(stop.output(), attach.output());
+        let raced = raced.unwrap();
+        assert!(stopped.unwrap().status.success());
+        if raced.status.success() {
+            assert_eq!(raced.stdout, b"admitted\n");
+        } else {
+            assert!(raced.stdout.is_empty());
+        }
+        let denied = attach.output().await.unwrap();
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        let status = client(home)
+            .args(["control", "check", &target])
+            .output()
+            .unwrap();
+        assert!(!status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).contains("draining=true"));
+        assert!(listener.try_wait().unwrap().is_none());
+        listener.kill().await.unwrap();
+        wait_for_unlink(home).await;
+        ok(client(home).args([
+            "--control-master",
+            "auto",
+            "--control-persist",
+            "1s",
+            &target,
+            "true",
+        ]));
+        assert!(ok(client(home).args(["control", "check", &target])).contains("active=0"));
+        wait_for_unlink(home).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn crashed_master_does_not_replay_and_auto_recovers_stale_socket() {
+    use tokio::io::AsyncBufReadExt;
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = DevServer::start("testuser");
+        server.seed_pin(home);
+        let target = format!("testuser@{}", server.addr);
+        let marker = home.join("effects");
+        let mut cmd = foreground(home)
+            .args([
+                "--control-master",
+                "auto",
+                &target,
+                &format!(
+                    "echo once >> {}; echo ready; exec sleep 1",
+                    marker.display()
+                ),
+            ])
+            .spawn()
+            .unwrap();
+        let mut output = tokio::io::BufReader::new(cmd.stdout.take().unwrap()).lines();
+        assert_eq!(output.next_line().await.unwrap().as_deref(), Some("ready"));
+        nix::sys::signal::kill(master_pid(home, &target), nix::sys::signal::Signal::SIGKILL)
+            .unwrap();
+        assert!(!cmd.wait().await.unwrap().success());
+        assert!(
+            !client(home)
+                .args(["--control-master", "require", &target, "true"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            ok(client(home).args(["--control-master", "auto", &target, "echo fresh"])),
+            "fresh\n"
+        );
+        wait_for_unlink(home).await;
+        assert_eq!(std::fs::read(marker).unwrap(), b"once\n");
+        assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn silent_network_loss_releases_forward_and_restart_needs_new_trust() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let home = private_home();
+        let home = home.path();
+        let server = DevServer::start("testuser");
+        server.seed_pin(home);
+        let addr = server.addr.to_string();
+        let target = format!("testuser@{addr}");
+        let port = free_local_port();
+        let mut listener = foreground(home)
+            .args([
+                "--control-master",
+                "auto",
+                "--control-persist",
+                "1h",
+                "-L",
+                &format!("{port}:127.0.0.1:80"),
+                &target,
+            ])
+            .spawn()
+            .unwrap();
+        drop(connect_retry(port, Duration::from_secs(5)));
+        // Blackhole both data and keep-alive responses, without a QUIC close.
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(server.child.id() as i32),
+            nix::sys::signal::Signal::SIGSTOP,
+        )
+        .unwrap();
+        assert!(!listener.wait().await.unwrap().success());
+        wait_for_unlink(home).await;
+        drop(TcpListener::bind(("127.0.0.1", port)).unwrap());
+        drop(server);
+        let restarted = DevServer::listen("testuser", &[], home, &addr);
+        let args = ["--control-master", "auto", &target, "echo fresh"];
+        assert!(!client(home).args(args).output().unwrap().status.success());
+        assert_eq!(restarted.logins.load(Ordering::Relaxed), 0);
+        std::fs::remove_file(home.join(".config/quish/known_hosts")).unwrap();
+        restarted.seed_pin(home);
+        assert_eq!(ok(client(home).args(args)), "fresh\n");
+        wait_for_unlink(home).await;
+    })
+    .await
+    .unwrap();
 }
 
 async fn exec_after_eof(home: &Path) {

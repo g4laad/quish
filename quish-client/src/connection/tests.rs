@@ -424,6 +424,27 @@ async fn login_with_channel_data_cannot_confirm_a_rotated_pin() {
 }
 
 #[tokio::test]
+async fn goaway_wakes_idle_owner_before_quic_close() {
+    timeout(DEADLINE, async {
+        let (transport, host, mut peer) = pair().await;
+        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+            conn.closed().await;
+            assert!(conn.socket.transport.close_reason().is_none());
+            Ok(0)
+        });
+        let server = async {
+            peer.login(None).await;
+            peer.requests.shutdown(0).await.unwrap();
+            peer.expect_clean_close().await;
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn advertised_expiry_blocks_opens_even_if_transport_stays_up() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair().await;

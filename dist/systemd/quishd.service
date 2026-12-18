@@ -26,6 +26,8 @@ StateDirectoryMode=0700
 #     ExecStart=/usr/bin/quishd --listen [::]:443 --privsep-user quish --privsep-dir /run/quishd --host-key /var/lib/quishd/host_key.der --allow-forward
 # (Or pass --config /etc/quish/server.toml with `allow_forward = true`; note
 # the default ExecStart above does not load a config file.)
+# Let the monitor revoke sessions and the worker notify clients before SIGKILL.
+KillMode=mixed
 Restart=on-failure
 RestartSec=2
 

@@ -53,6 +53,7 @@ fn extract_fingerprint(line: &str) -> Option<String> {
 /// A running dev-mode `quishd`, killed on drop so no daemon leaks if a test
 /// panics.
 struct DevServer {
+    connection_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     handshakes: std::sync::Arc<AtomicU32>,
     logins: std::sync::Arc<AtomicU32>,
     child: Child,
@@ -95,12 +96,16 @@ impl DevServer {
     }
 
     fn start_full(user: &str, extra_args: &[&str], home: &Path) -> DevServer {
+        Self::listen(user, extra_args, home, "127.0.0.1:0")
+    }
+
+    fn listen(user: &str, extra_args: &[&str], home: &Path, listen: &str) -> DevServer {
         let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
 
         // quishd's tracing writer defaults to stdout (unlike the client, which
         // sets stderr), so the readiness line arrives on stdout.
         let mut cmd = Command::new(&quishd);
-        cmd.args(["--listen", "127.0.0.1:0", "--dev-insecure-user", user])
+        cmd.args(["--listen", listen, "--dev-insecure-user", user])
             .args(extra_args)
             .env("HOME", home)
             // Match the Podman login shell. A fresh HOME can otherwise launch
@@ -114,6 +119,8 @@ impl DevServer {
         let handshakes = std::sync::Arc::new(AtomicU32::new(0));
         let logins = std::sync::Arc::new(AtomicU32::new(0));
         let connections = handshakes.clone();
+        let connection_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = connection_ids.clone();
         let authenticated = logins.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -124,6 +131,14 @@ impl DevServer {
                     Ok(l) => l,
                     Err(_) => break,
                 };
+                if (line.contains("connection established")
+                    || line.contains("quish session authenticated"))
+                    && let Some(id) = line
+                        .split_whitespace()
+                        .find_map(|s| s.strip_prefix("conn_id="))
+                {
+                    observed.lock().unwrap().push(id.to_owned());
+                }
                 if line.contains("connection established") {
                     connections.fetch_add(1, Ordering::Relaxed);
                 }
@@ -157,6 +172,7 @@ impl DevServer {
 
         DevServer {
             child,
+            connection_ids,
             handshakes,
             logins,
             addr,

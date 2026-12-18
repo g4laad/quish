@@ -88,8 +88,15 @@ pub fn run() -> Result<()> {
                 .context("building endpoint from bound socket")?;
 
         let client = Arc::new(MonitorClient::new(ctrl));
-        let backend = Arc::new(crate::transport::Backend::Privsep { client });
-        crate::transport::run(endpoint, path, backend, max_auth_fails, forwards).await
+        let backend = Arc::new(crate::transport::Backend::Privsep { client: client.clone() });
+        tokio::select! {
+            result = crate::transport::run(endpoint.clone(), path, backend, max_auth_fails, forwards) => result,
+            _ = client.outgoing.closed() => {
+                endpoint.close(0u32.into(), b"monitor disconnected");
+                let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+                Ok(())
+            }
+        }
     })
 }
 

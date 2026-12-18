@@ -74,6 +74,10 @@ pub fn run(cfg: Config) -> Result<()> {
     let result = rt.block_on(async move {
         let ctrl_listener = UnixSeqpacketListener::bind(&ctrl_path).context("bind ctrl socket")?;
 
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+
         // Re-exec the worker with everything it needs.
         let worker = Command::new(&exe)
             .arg("--internal-worker")
@@ -101,16 +105,25 @@ pub fn run(cfg: Config) -> Result<()> {
         // control loop (including send/recv errors) drops every session sender.
         // Drain even supervisors already detached by a Close or Terminate.
         let sessions = tokio::task::LocalSet::new();
-        let result = sessions
-            .run_until(serve_control(
-                ctrl_listener,
-                registry,
-                process::Pid::from_child(&worker),
-                cfg.admission_lifetime,
-            ))
-            .await;
-        let _ = worker.kill();
-        sessions.await;
+        let pid = process::Pid::from_child(&worker);
+        let result = sessions.run_until(async {
+            tokio::select! {
+                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime) => result,
+                _ = term.recv() => Ok(()),
+                _ = interrupt.recv() => Ok(()),
+            }
+        }).await;
+        // Closing control revokes all sessions. Let the worker send QUIC
+        // CONNECTION_CLOSE, but never trust it to exit voluntarily.
+        let stop_worker = async {
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), sessions::observe_exit(pid)).await,
+                Ok(Ok(()))
+            ) {
+                let _ = worker.kill();
+            }
+        };
+        tokio::join!(sessions, stop_worker);
         let _ = worker.wait();
         result
     });

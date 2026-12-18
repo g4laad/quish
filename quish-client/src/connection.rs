@@ -33,6 +33,7 @@ pub(crate) struct Driver {
 
 pub(crate) struct Direct {
     socket: Transport,
+    closing: tokio::sync::watch::Receiver<()>,
     requests: Requests,
     request: Request<()>,
     admission: Admission,
@@ -110,7 +111,21 @@ impl Driver {
             .context("h3 handshake")?;
         // JoinSet aborts the driver if the owner is cancelled, including mid-login.
         let mut task = JoinSet::new();
-        task.spawn(async move { driver.wait_idle().await });
+        let (live, closing) = tokio::sync::watch::channel(());
+        task.spawn(async move {
+            use h3::ConnectionState;
+            // GOAWAY forbids new requests but need not close QUIC. Wake the
+            // owner while continuing to drive H3 until it drops SendRequest.
+            let mut live = Some(live);
+            std::future::poll_fn(|cx| {
+                let result = driver.poll_close(cx);
+                if driver.is_closing() {
+                    live.take();
+                }
+                result
+            })
+            .await
+        });
         let (earliest, deadline) =
             match login(&mut requests, host, &request, authorization, shared_user).await {
                 Ok(bounds) => bounds,
@@ -123,6 +138,7 @@ impl Driver {
         Ok(Self {
             channels: Direct {
                 socket,
+                closing,
                 requests,
                 request,
                 admission: Admission::new(earliest, deadline),
@@ -269,7 +285,10 @@ impl std::fmt::Display for OpenOutcomeUnknown {
 
 impl Connection for Direct {
     async fn closed(&self) {
-        self.socket.transport.closed().await;
+        tokio::select! {
+            _ = self.socket.transport.closed() => {}
+            _ = async { let _ = self.closing.clone().changed().await; } => {}
+        }
     }
 
     fn admission(&self) -> &Admission {
