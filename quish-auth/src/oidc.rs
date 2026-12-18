@@ -162,10 +162,7 @@ impl OidcConfig {
             self.max_token_age_secs > 0,
             "OIDC max_token_age_secs is zero"
         );
-        for key in self.read_keys()?.values() {
-            let vk = verifying_key(key).context("invalid Ed25519 public key in OIDC JWKS")?;
-            ensure!(!vk.is_weak(), "weak Ed25519 public key in OIDC JWKS");
-        }
+        self.read_keys()?;
         Ok(())
     }
 
@@ -202,6 +199,8 @@ impl OidcConfig {
                 "OIDC JWKS needs a nonblank kid for each key during rotation"
             );
             let key = DecodingKey::from_ed_components(&pin.okp.x).context("invalid OIDC JWKS x")?;
+            let vk = verifying_key(&key).context("invalid Ed25519 public key in OIDC JWKS")?;
+            ensure!(!vk.is_weak(), "weak Ed25519 public key in OIDC JWKS");
             ensure!(keys.insert(kid, key).is_none(), "duplicate OIDC JWKS kid");
         }
         Ok(keys)
@@ -539,14 +538,19 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_or_missing_kid_invalidates_inventory_even_if_first_key_matches() {
+    fn invalid_replacement_rejects_even_a_token_matching_the_first_pin() {
         let idp = idp("k1");
         let backend = OidcBackend::new(cfg_for(&idp));
         let token = mint(&idp.signing, Some("k1"), &valid_claims());
         let next = SigningKey::from_bytes(&[9u8; 32]);
         let mut unnamed = pin(&next, "k2");
         unnamed.as_object_mut().unwrap().remove("kid");
-        for second in [pin(&next, "k1"), pin(&next, " "), unnamed] {
+        let mut weak = pin(&next, "k2");
+        weak["x"] = serde_json::json!(b64url(&[0; 32]));
+        let mut truncated = pin(&next, "k2");
+        truncated["x"] = serde_json::json!(b64url(&[0; 31]));
+        assert!(backend.verify(&token).is_some());
+        for second in [pin(&next, "k1"), pin(&next, " "), unnamed, weak, truncated] {
             idp.publish(&[pin(&idp.signing, "k1"), second]);
             assert!(backend.cfg.validate().is_err());
             assert_eq!(backend.verify(&token), None);
