@@ -302,6 +302,34 @@ async fn silent_network_loss_releases_forward_and_restart_needs_new_trust() {
     .unwrap();
 }
 
+fn persistent_forward_server(home: &Path) -> DevServer {
+    let server = lifecycle_server_with_args(&["--allow-forward", "--allow-remote-forward"]);
+    server.seed_pin(home);
+    std::fs::write(
+        home.join(".config/quish/config.toml"),
+        format!(
+            "[hosts.work]\nhost='127.0.0.1'\nport={}\nuser='testuser'\ncontrol_master='auto'\ncontrol_persist='30s'\n",
+            server.addr.port()
+        ),
+    )
+    .unwrap();
+    ok(client(home).args(["work", "true"]));
+    server
+}
+
+fn worker_sockets(server: &DevServer) -> usize {
+    std::fs::read_dir(format!("/proc/{}/fd", server.worker_pid()))
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| {
+            target
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(b"socket:[")
+        })
+        .count()
+}
+
 #[tokio::test]
 #[ignore]
 async fn foreground_death_releases_half_closed_forward_on_persistent_master() {
@@ -309,38 +337,79 @@ async fn foreground_death_releases_half_closed_forward_on_persistent_master() {
     lifecycle::bounded(async {
         let home = private_home();
         let home = home.path();
-        let server = lifecycle_server_with_args(&["--allow-forward"]);
-        server.seed_pin(home);
-        std::fs::write(
-            home.join(".config/quish/config.toml"),
-            format!(
-                "[hosts.work]\nhost='127.0.0.1'\nport={}\nuser='testuser'\ncontrol_master='auto'\ncontrol_persist='30s'\n",
-                server.addr.port()
-            ),
-        ).unwrap();
-        ok(client(home).args(["work", "true"]));
-        let sockets = || {
-            std::fs::read_dir(format!("/proc/{}/fd", server.worker_pid()))
-                .unwrap()
-                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-                .filter(|target| target.as_os_str().as_encoded_bytes().starts_with(b"socket:["))
-                .count()
-        };
-        let baseline = sockets();
+        let server = persistent_forward_server(home);
+        let baseline = worker_sockets(&server);
         let (mut owner, mut caller, mut silent) = forward(home, "-L").await;
         caller.shutdown().await.unwrap();
         assert_eq!(silent.read(&mut [0]).await.unwrap(), 0);
-        assert_eq!(sockets(), baseline + 1);
+        assert_eq!(worker_sockets(&server), baseline + 1);
         owner.kill().await.unwrap();
         // Keep the destination's write half open: cleanup cannot depend on
         // another byte arriving from that peer, or on closing the login.
-        while sockets() != baseline {
+        while worker_sockets(&server) != baseline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(ok(client(home).args(["--control-master", "require", "work", "echo alive"])), "alive\n");
+        assert_eq!(
+            ok(client(home).args(["--control-master", "require", "work", "echo alive"])),
+            "alive\n"
+        );
         ok(client(home).args(["control", "exit", "work"]));
         drop(silent);
-    }).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn foreground_death_releases_backpressured_forwards_on_persistent_master() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = persistent_forward_server(home);
+        let baseline = worker_sockets(&server);
+        for flag in ["-L", "-R"] {
+            let (mut owner, caller, service) = forward(home, flag).await;
+            let (mut source, mut sink, sockets) = if flag == "-L" {
+                (caller, service, 1)
+            } else {
+                // The worker owns both the listener and its accepted socket.
+                (service, caller, 2)
+            };
+            if flag == "-R" {
+                // Even when the destination sends EOF first, its read half
+                // can still stall the request indefinitely.
+                sink.shutdown().await.unwrap();
+                assert_eq!(source.read(&mut [0]).await.unwrap(), 0);
+            }
+
+            // Fill the entire path, including the bounded server queue, without
+            // assuming a particular kernel socket buffer or QUIC window size.
+            let chunk = [0; 8192];
+            let stall = Duration::from_secs(1);
+            while let Ok(n) = tokio::time::timeout(stall, source.write(&chunk)).await {
+                assert_ne!(n.unwrap(), 0);
+            }
+            assert_eq!(sink.peek(&mut [0]).await.unwrap(), 1);
+            if flag == "-L" {
+                // Backpressure alone must not cancel a healthy reverse path.
+                sink.write_all(b"x").await.unwrap();
+                assert_eq!(source.read_u8().await.unwrap(), b'x');
+            }
+            assert_eq!(worker_sockets(&server), baseline + sockets);
+            owner.kill().await.unwrap();
+            // Neither draining the sink nor closing the login can help cleanup.
+            while worker_sockets(&server) != baseline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(
+            ok(client(home).args(["--control-master", "require", "work", "echo alive"])),
+            "alive\n"
+        );
+        ok(client(home).args(["control", "exit", "work"]));
+    })
+    .await;
 }
 
 #[tokio::test]

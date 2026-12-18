@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use nix::unistd::User;
 use quish_auth::pubkey::PubkeyBackend;
 use quish_auth::totp::{Secret, TotpBackend, Verifier};
-use quish_auth::{AuthBackend, Registry};
+use quish_auth::{AccountRegistry, AuthBackend, Registry};
 use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer};
@@ -137,7 +137,7 @@ pub(super) fn build_registry(
     pubkey_totp: bool,
     policy: quish_auth::UserPolicy,
     oidc: Option<quish_auth::oidc::OidcConfig>,
-) -> Result<Arc<Registry>> {
+) -> Result<Arc<AccountRegistry>> {
     ensure!(
         !totp || cfg!(feature = "pam"),
         "totp requires a build with the pam feature"

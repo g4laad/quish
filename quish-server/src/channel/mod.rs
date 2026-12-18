@@ -354,40 +354,50 @@ where
     supervise_frames(|tx| read_frames(reader, tx, None), run).await
 }
 
-// A saturated stdin queue prevents the reader from observing RESET_STREAM.
-// h3-quinn exposes STOP_SENDING only on writes. While the queue stays full,
-// probe the independent response direction with a zero-byte stdout message.
-// Never time out the process or interrupt a partially written output frame.
+// A full queue prevents the reader from observing RESET_STREAM. h3-quinn
+// exposes STOP_SENDING only on writes, so signal the response pump to send
+// an empty Data frame while input stays blocked. Never time out a healthy peer.
+async fn with_stall_signal<T, O>(
+    reader: FrameReader,
+    run: impl FnOnce(Frames, Arc<Notify>) -> T,
+) -> Result<O>
+where
+    T: Future<Output = Result<O>>,
+{
+    let blocked = Arc::new(Notify::new());
+    let reader_signal = blocked.clone();
+    supervise_frames(
+        |tx| read_frames(reader, tx, Some(reader_signal)),
+        |frames| run(frames, blocked),
+    )
+    .await
+}
+
 async fn with_terminal<T: Future<Output = Result<i32>>>(
     reader: FrameReader,
     output: &Mutex<&mut SendHalf>,
     run: impl FnOnce(Frames) -> T,
 ) -> Result<i32> {
-    let blocked = Arc::new(Notify::new());
-    let reader_signal = blocked.clone();
-    supervise_frames(
-        |tx| read_frames(reader, tx, Some(reader_signal)),
-        |frames| async move {
-            let probe = async {
-                loop {
-                    blocked.notified().await;
-                    if let Ok(mut stream) = output.try_lock() {
-                        send_frame(&mut stream, DataFrame::Data(&[]).encode()?).await?;
-                    }
+    with_stall_signal(reader, |frames, blocked| async move {
+        let probe = async {
+            loop {
+                blocked.notified().await;
+                if let Ok(mut stream) = output.try_lock() {
+                    send_frame(&mut stream, DataFrame::Data(&[]).encode()?).await?;
                 }
-            };
-            let session = async {
-                let code = run(frames).await?;
-                // Finish any probe before the caller writes ExitStatus.
-                drop(output.lock().await);
-                Ok(code)
-            };
-            tokio::select! {
-                result = session => result,
-                result = probe => result,
             }
-        },
-    )
+        };
+        let session = async {
+            let code = run(frames).await?;
+            // Finish any probe before the caller writes ExitStatus.
+            drop(output.lock().await);
+            Ok(code)
+        };
+        tokio::select! {
+            result = session => result,
+            result = probe => result,
+        }
+    })
     .await
 }
 

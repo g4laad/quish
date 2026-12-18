@@ -65,6 +65,8 @@ fork+exec — `nix::fork` is `unsafe`, which the workspace forbids):
 - **monitor** (root) — owns the host private key (signs TLS handshakes on the
   worker's behalf, so the key never enters the worker), the auth registry (PAM +
   pubkey), and session spawning (setuids each session to its authenticated user).
+  A login is bound to the account's numeric UID. If the name disappears or
+  resolves to another UID, new sessions and file operations require a fresh login.
   With `--features pam`, a password shell login also runs the PAM **session**
   stack (`pam_open_session`/`setcred`, held for the session and closed at logout)
   so the login integrates with the host — `pam_limits`, `pam_env`, and utmp/wtmp
@@ -397,10 +399,13 @@ Server login expiry still limits new channels, including later files in a
 copy or new forwarded connections. If admission expires during channel
 setup, `login expired` means the server refused to start that operation.
 Failed operations are not replayed.
-Forwards belong only to the invocation that requested them. A master allows
-16 simultaneous channels, at most eight per invocation. Copies and forwards
-share up to 12 of those slots, including at most six remote listeners. A busy
-master can refuse new channels; it never falls back to another login.
+Forwards belong only to the invocation that requested them. When admission
+expires, listeners release their ports while established bridges drain.
+Upgrade both endpoints together for bidirectional TCP half-close support.
+A master allows 16 simultaneous channels, at most eight per invocation.
+Copies and forwards share up to 12 of those slots, including at most six
+remote listeners. A busy master can refuse new channels; it never falls
+back to another login.
 
 ## File transfer
 

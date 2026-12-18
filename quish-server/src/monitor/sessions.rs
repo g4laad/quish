@@ -151,11 +151,10 @@ pub(crate) async fn supervise_child(
 /// session (see `ipc::encode_pam_env`); it is handed to the session helper via
 /// `ENV_SESS_PAM_ENV`. Always `None` in no-PAM builds.
 pub(super) fn spawn_shell(
-    user: &str,
+    user: &User,
     term: &str,
     pam_env: Option<&str>,
 ) -> Result<(Child, [OwnedFd; 1])> {
-    let u = crate::privdrop::lookup_user(user)?;
     let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY).context("posix_openpt")?;
     grantpt(&master).context("grantpt")?;
     unlockpt(&master).context("unlockpt")?;
@@ -169,7 +168,7 @@ pub(super) fn spawn_shell(
     let s1 = s0.try_clone()?;
     let s2 = s0.try_clone()?;
 
-    let mut cmd = session_command(&u);
+    let mut cmd = session_command(user);
     cmd.env(ipc::ENV_SESS_TERM, term)
         .env(ipc::ENV_SESS_TTY, &slave_path)
         .stdin(Stdio::from(s0))
@@ -189,12 +188,11 @@ pub(super) fn spawn_shell(
 /// session (see `ipc::encode_pam_env`); it is handed to the session helper via
 /// `ENV_SESS_PAM_ENV`. Always `None` in no-PAM builds.
 pub(super) fn spawn_exec(
-    user: &str,
+    user: &User,
     command: &str,
     pam_env: Option<&str>,
 ) -> Result<(Child, [OwnedFd; 3])> {
-    let u = crate::privdrop::lookup_user(user)?;
-    let mut cmd = session_command(&u);
+    let mut cmd = session_command(user);
     cmd.env(ipc::ENV_SESS_COMMAND, command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -212,9 +210,8 @@ pub(super) fn spawn_exec(
 /// Spawn a transfer helper for `user` that opens `path` (as the user) and copies
 /// it to its stdout. Only stdout is piped; the helper never reads stdin. Returns
 /// the child (for reaping) and the stdout read fd passed to the worker.
-pub(super) fn spawn_transfer(user: &str, path: &str) -> Result<(Child, [OwnedFd; 1])> {
-    let u = crate::privdrop::lookup_user(user)?;
-    let mut child = session_command(&u)
+pub(super) fn spawn_transfer(user: &User, path: &str) -> Result<(Child, [OwnedFd; 1])> {
+    let mut child = session_command(user)
         .env(ipc::ENV_SESS_TRANSFER_PATH, path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -225,9 +222,8 @@ pub(super) fn spawn_transfer(user: &str, path: &str) -> Result<(Child, [OwnedFd;
 }
 
 /// Spawn a mkdir helper for `user` with no worker-facing pipes.
-pub(super) fn spawn_mkdir(user: &str, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 0])> {
-    let u = crate::privdrop::lookup_user(user)?;
-    let child = session_command(&u)
+pub(super) fn spawn_mkdir(user: &User, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 0])> {
+    let child = session_command(user)
         .env(ipc::ENV_SESS_MKDIR_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
         .stdin(Stdio::null())
@@ -239,12 +235,11 @@ pub(super) fn spawn_mkdir(user: &str, path: &str, mode: u32) -> Result<(Child, [
 
 /// Spawn an upload helper; stdin carries framed chunks and a counted commit.
 pub(super) fn spawn_transfer_write(
-    user: &str,
+    user: &User,
     path: &str,
     mode: u32,
 ) -> Result<(Child, [OwnedFd; 1])> {
-    let u = crate::privdrop::lookup_user(user)?;
-    let mut child = session_command(&u)
+    let mut child = session_command(user)
         .env(ipc::ENV_SESS_TRANSFER_WRITE_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
         .stdin(Stdio::piped())

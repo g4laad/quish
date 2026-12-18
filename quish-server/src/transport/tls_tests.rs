@@ -227,6 +227,35 @@ fn expired_or_incorrect_challenge_tokens_consume_the_round() {
 }
 
 #[tokio::test]
+async fn login_admission_tracks_completion_of_the_response() {
+    use super::{Deadline, Grant, Login, publish_login};
+    for success in [true, false] {
+        let login = tokio::sync::watch::Sender::new(Login::Verifying);
+        let ready = Login::Ready {
+            grant: Grant::issue(1).unwrap(),
+            deadline: Deadline::new(Duration::from_secs(60), None).unwrap(),
+        };
+        let (finish, fin) = tokio::sync::oneshot::channel();
+        let response = publish_login(&login, ready, async {
+            fin.await?;
+            anyhow::ensure!(success, "response reset");
+            Ok(())
+        });
+        tokio::pin!(response);
+        tokio::select! {
+            biased;
+            _ = &mut response => panic!("finished before FIN"),
+            () = std::future::ready(()) => {}
+        }
+        let racing = *login.borrow();
+        finish.send(()).unwrap();
+        assert_eq!(response.await.is_ok(), success);
+        assert!(matches!(racing, Login::Verifying));
+        assert!(*login.borrow() == if success { ready } else { Login::Closed });
+    }
+}
+
+#[tokio::test]
 async fn concurrent_failures_cannot_spend_the_same_attempt() {
     use super::{Login, MAX_CHANNELS_PER_CONN, begin_login};
     let pending = Login::Pending { attempts: 1 };

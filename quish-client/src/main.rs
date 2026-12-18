@@ -695,7 +695,7 @@ async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) 
     );
 
     let lhost = spec.lhost.as_str();
-    stream::try_unfold(recv, |mut reader| async move {
+    let incoming = stream::try_unfold((control, recv), |(control, mut reader)| async move {
         let body = match reader.next_frame().await {
             // Admission can be refused by trailer after a successful CONNECT.
             Err(err) if err.is::<quish_client::LoginExpired>() => return Ok(None),
@@ -704,18 +704,12 @@ async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) 
         let quish_proto::AcceptedSignal { conn_ref } =
             quish_proto::decode::<quish_proto::AcceptedSignal>(&body)
                 .context("decoding remote-forward accept signal")?;
-        Ok(Some((conn_ref, reader)))
-    })
-    .take_until(async {
-        conn.admission().expired().await;
-        // Release the remote port even while an accepted bridge drains.
-        drop(control);
-    })
-    .try_for_each_concurrent(16, |conn_ref| async move {
+        Ok(Some((conn_ref, (control, reader))))
+    });
+    serve_forwards(conn.admission(), incoming, |conn_ref| async move {
         if let Err(e) = remote_forward_data(conn, lhost, spec.lport, conn_ref).await {
             warn!(error = %e, "remote-forward connection ended");
         }
-        Ok(())
     })
     .await
 }
@@ -746,19 +740,45 @@ async fn accept_loop(
         host: spec.rhost,
         port: spec.rport,
     };
-    stream::try_unfold(listener, |listener| async move {
+    let incoming = stream::try_unfold(listener, |listener| async move {
         let (tcp, peer) = listener.accept().await.context("accepting local forward")?;
         info!(%peer, "forward connection accepted");
         Ok(Some((tcp, listener)))
-    })
-    .take_until(conn.admission().expired())
-    .try_for_each_concurrent(16, |tcp| async {
+    });
+    serve_forwards(conn.admission(), incoming, |tcp| async {
         if let Err(e) = bridge(conn, tcp, &open).await {
             warn!(error = %e, "forward connection ended");
         }
-        Ok(())
     })
     .await
+}
+
+/// Expiry must remain observable even when all bridge slots are occupied.
+/// Drop the listener (including any pending accept) before draining bridges.
+async fn serve_forwards<T, F: Future<Output = ()>>(
+    admission: &quish_client::Admission,
+    incoming: impl stream::Stream<Item = Result<T>>,
+    start: impl Fn(T) -> F,
+) -> Result<()> {
+    let mut bridges = stream::FuturesUnordered::new();
+    {
+        tokio::pin!(incoming);
+        let expired = admission.expired();
+        tokio::pin!(expired);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut expired => break,
+                _ = bridges.next(), if !bridges.is_empty() => {}
+                next = incoming.next(), if bridges.len() < 16 => match next {
+                    Some(item) => bridges.push(start(item?)),
+                    None => break,
+                },
+            }
+        }
+    }
+    while bridges.next().await.is_some() {}
+    Ok(())
 }
 
 /// Each EOF half-closes only its destination. The dedicated receive loop stays
@@ -767,18 +787,25 @@ async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) 
     let (mut writer, mut reader, _) = conn.open_channel(open).await?;
     let (mut tcp_read, mut tcp_write) = tcp.split();
     let down = async move {
+        let mut eof = false;
         while let Some(msg) = reader.next().await? {
-            let ChannelMessage::Data(data) = msg else {
-                bail!("unexpected message on forward channel");
-            };
-            write_chunk(&mut tcp_write, &data)
-                .await
-                .context("writing forwarded data")?;
+            match msg {
+                // A zero-byte probe keeps cancellation observable after TCP EOF.
+                ChannelMessage::Data(data) if data.is_empty() => {}
+                ChannelMessage::Data(data) if !eof => write_chunk(&mut tcp_write, &data)
+                    .await
+                    .context("writing forwarded data")?,
+                ChannelMessage::ForwardEof if !eof => {
+                    tcp_write.shutdown().await?;
+                    eof = true;
+                }
+                _ => bail!("unexpected message on forward channel"),
+            }
         }
-        tcp_write
-            .shutdown()
-            .await
-            .context("closing forwarded TCP output")
+        if !eof {
+            tcp_write.shutdown().await?;
+        }
+        Ok::<_, anyhow::Error>(())
     };
     // Keep the request open after TCP EOF: dropping the bridge must still
     // reset a server pump blocked on a silent destination.

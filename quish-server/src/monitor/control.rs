@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use nix::unistd::Pid;
-use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
+use nix::unistd::{Pid, Uid, User};
+use quish_auth::{Account, AccountRegistry, ChallengeResponse, ConnInfo, Verdict};
 use rustix::process;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
@@ -32,7 +32,7 @@ struct Session {
 
 struct Login {
     grant: Grant,
-    user: String,
+    user: Account,
     deadline: Deadline,
 }
 
@@ -49,7 +49,7 @@ struct State {
 
 pub(super) async fn serve_control(
     mut listener: UnixSeqpacketListener,
-    registry: Arc<Registry>,
+    registry: Arc<AccountRegistry>,
     worker: process::Pid,
     lifetime: Duration,
 ) -> Result<()> {
@@ -70,11 +70,11 @@ async fn reply(sock: &UnixSeqpacket, id: u64, response: Response) -> Result<()> 
 
 async fn control_loop(
     sock: UnixSeqpacket,
-    registry: Arc<Registry>,
+    registry: Arc<AccountRegistry>,
     mut st: State,
     lifetime: Duration,
 ) -> Result<()> {
-    let mut auth = JoinSet::<(u64, u64, Verdict)>::new();
+    let mut auth = JoinSet::<(u64, u64, Verdict<Account>)>::new();
     let mut active = HashMap::<u64, Id>::new();
     let mut waits = JoinSet::new();
     // Keep one receive alive across completions. Never cancel a partial read.
@@ -272,14 +272,22 @@ impl State {
         id: u64,
         grant: Grant,
         _login: bool,
-        spawn: impl FnOnce(&str, Option<&str>) -> Result<(Child, [OwnedFd; N])>,
+        spawn: impl FnOnce(&User, Option<&str>) -> Result<(Child, [OwnedFd; N])>,
     ) -> Result<()> {
         let conn_id = grant.conn_id;
         let login = match self.login(grant) {
             Ok(login) => login,
             Err(denial) => return reply(sock, id, denial).await,
         };
-        let user = &login.user;
+        // A persistent login can outlive a passwd entry. Verify the binding
+        // before PAM and use this very record for the helper's credentials.
+        let user = &login.user.name;
+        let Ok(account) = crate::privdrop::session_user(user, Uid::from_raw(login.user.uid)) else {
+            return reply(sock, id, Response::Denied).await;
+        };
+        if login.deadline.expired() {
+            return reply(sock, id, Response::Expired).await;
+        }
         // Open only after authentication, before spawning, so login modules
         // can set limits and environment. Session failures remain fail-soft.
         #[cfg(feature = "pam")]
@@ -306,7 +314,7 @@ impl State {
         if _login && login.deadline.expired() {
             return reply(sock, id, Response::Expired).await;
         }
-        let (child, fds) = match spawn(user, env.as_deref()) {
+        let (child, fds) = match spawn(&account, env.as_deref()) {
             Ok(result) => result,
             Err(e) => {
                 warn!(error = %e, "session spawn failed");
@@ -345,7 +353,12 @@ impl State {
         .await
     }
 
-    fn finish_auth(&mut self, conn_id: u64, verdict: Verdict, lifetime: Duration) -> Response {
+    fn finish_auth(
+        &mut self,
+        conn_id: u64,
+        verdict: Verdict<Account>,
+        lifetime: Duration,
+    ) -> Response {
         let Entry::Vacant(slot) = self.logins.entry(conn_id) else {
             return Response::Denied;
         };
@@ -366,7 +379,7 @@ impl State {
                 info!(%conn_id, "authenticated");
                 Response::Authenticated {
                     grant,
-                    account_header: quish_proto::account_header(&login.user),
+                    account_header: quish_proto::account_header(&login.user.name),
                     remaining: deadline.remaining(),
                     expires_at,
                 }
@@ -392,6 +405,7 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
+    use quish_auth::{AuthBackend, Registry};
     use rustix::io::Errno;
     use rustix::process::{WaitId, WaitIdOptions};
 
@@ -401,6 +415,31 @@ mod tests {
     use crate::worker::MonitorClient;
 
     const LIFETIME: Duration = Duration::from_secs(3600);
+
+    fn current_account() -> Account {
+        let uid = nix::unistd::geteuid();
+        Account {
+            name: User::from_uid(uid).unwrap().unwrap().name,
+            uid: uid.as_raw(),
+        }
+    }
+
+    fn test_uid(name: &str) -> Result<u32> {
+        match name {
+            "alice" | "verified" => Ok(1000),
+            "bob" | "late" => Ok(1001),
+            "retry" => Ok(1002),
+            _ => anyhow::bail!("unknown test account"),
+        }
+    }
+
+    fn test_registry(backends: Vec<Box<dyn AuthBackend>>) -> Arc<AccountRegistry> {
+        Arc::new(
+            Registry::new(backends, Duration::ZERO, Default::default())
+                .with_account_ids(test_uid)
+                .unwrap(),
+        )
+    }
 
     async fn call(worker: &MonitorClient, request: Request) -> Response {
         worker.call(request).await.unwrap().0
@@ -423,7 +462,7 @@ mod tests {
 
     async fn run_sessions<const N: usize>(
         connections: [u64; N],
-        registry: Arc<Registry>,
+        registry: Arc<AccountRegistry>,
         client: impl AsyncFnOnce(MonitorClient, [u64; N]),
     ) {
         let local = tokio::task::LocalSet::new();
@@ -450,7 +489,7 @@ mod tests {
             children.push((process::Pid::from_child(&child), ready));
             let login = st.logins.entry(conn_id).or_insert_with(|| Login {
                 grant: Grant::issue(conn_id).unwrap(),
-                user: String::new(),
+                user: current_account(),
                 deadline: Deadline::new(LIFETIME, None).unwrap(),
             });
             let grant = login.grant;
@@ -564,7 +603,9 @@ mod tests {
                 require_composite_users: vec!["alice".into()],
                 ..Default::default()
             },
-        );
+        )
+        .with_account_ids(test_uid)
+        .unwrap();
         let mut state = State::default();
         let mut conn = ConnInfo {
             peer_addr: "127.0.0.1:1234".parse().unwrap(),
@@ -615,17 +656,15 @@ mod tests {
             state.finish_auth(1, relogin, LIFETIME),
             Response::Denied
         ));
-        assert_eq!(state.login(grant).unwrap().user, "alice");
+        let user = &state.login(grant).unwrap().user;
+        assert_eq!(user.name, "alice");
+        assert_eq!(user.uid, 1000);
     }
 
     #[tokio::test]
     async fn independent_challenge_rounds_are_ordered_and_single_use_during_slow_auth() {
         let gate = Arc::new(Gate::default());
-        let registry = Arc::new(Registry::new(
-            vec![Box::new(Delayed(gate.clone()))],
-            Duration::ZERO,
-            Default::default(),
-        ));
+        let registry = test_registry(vec![Box::new(Delayed(gate.clone()))]);
         run_sessions([], registry, async |client, []| {
             let round = |answer: bool| {
                 let mut req = auth(2);
@@ -681,11 +720,7 @@ mod tests {
     #[tokio::test]
     async fn racing_login_and_opens_do_not_wait_for_commit() {
         let gate = Arc::new(Gate::default());
-        let registry = Arc::new(Registry::new(
-            vec![Box::new(Delayed(gate.clone()))],
-            Duration::ZERO,
-            Default::default(),
-        ));
+        let registry = test_registry(vec![Box::new(Delayed(gate.clone()))]);
         run_sessions([], registry, async |client, []| {
             let conn = ConnInfo {
                 peer_addr: "127.0.0.1:1234".parse().unwrap(),
@@ -748,7 +783,7 @@ mod tests {
         // reads either of the already complete packets.
         let mut st = State::default();
         let verdict = Verdict::Allow {
-            user: "verified".into(),
+            user: current_account(),
             expires_at: None,
         };
         let Response::Authenticated { grant, .. } = st.finish_auth(1, verdict, LIFETIME) else {
@@ -777,14 +812,10 @@ mod tests {
     #[tokio::test]
     async fn timed_out_login_retires_monitor_identity_and_allows_retry_on_same_connection() {
         let gate = Arc::new(Gate::default());
-        let registry = Arc::new(Registry::new(
-            vec![
-                Box::new(Delayed(gate.clone())),
-                Box::new(quish_auth::DevInsecureBackend::new("retry".into())),
-            ],
-            Duration::ZERO,
-            Default::default(),
-        ));
+        let registry = test_registry(vec![
+            Box::new(Delayed(gate.clone())),
+            Box::new(quish_auth::DevInsecureBackend::new("retry".into())),
+        ]);
         run_sessions([], registry, async |mut client, []| {
             client.fail_delay = Duration::from_millis(5);
             let client = Arc::new(client);
@@ -800,11 +831,7 @@ mod tests {
     #[tokio::test]
     async fn close_invalidates_late_verdict_and_prevents_reopening() {
         let gate = Arc::new(Gate::default());
-        let registry = Arc::new(Registry::new(
-            vec![Box::new(Delayed(gate.clone()))],
-            Duration::ZERO,
-            Default::default(),
-        ));
+        let registry = test_registry(vec![Box::new(Delayed(gate.clone()))]);
         run_sessions([], registry, async |client, []| {
             let cancel = async {
                 gate.entered.notified().await;
@@ -836,11 +863,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replaced_account_cannot_spawn_under_an_existing_grant() {
+        let mut st = State::default();
+        let mut user = current_account();
+        // Model the UID that owned this same login name before replacement.
+        user.uid ^= 1;
+        let verdict = Verdict::Allow {
+            user,
+            expires_at: None,
+        };
+        let Response::Authenticated { grant, .. } = st.finish_auth(1, verdict, LIFETIME) else {
+            panic!("login denied");
+        };
+        let (monitor, worker) = UnixSeqpacket::pair().unwrap();
+        st.spawn::<0>(&monitor, 1, grant, false, |_, _| {
+            panic!("spawned as replacement account")
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            ipc::ctrl_recv::<ipc::Packet<Response>>(&worker).await.unwrap(),
+            ipc::Recv::Msg((1, Response::Denied), fds) if fds.is_empty()
+        ));
+    }
+
+    #[tokio::test]
     async fn verified_expiry_caps_reuse_and_blocks_admission_and_spawn() {
         use std::time::SystemTime;
         let mut st = State::default();
         let allow = |expires_at| Verdict::Allow {
-            user: "alice".into(),
+            user: current_account(),
             expires_at: Some(expires_at),
         };
         assert!(matches!(
@@ -898,11 +950,7 @@ mod tests {
     #[tokio::test]
     async fn saturated_auth_reserves_control_and_shutdown_cancels_jobs() {
         let gate = Arc::new(Gate::default());
-        let registry = Arc::new(Registry::new(
-            vec![Box::new(Delayed(gate.clone()))],
-            Duration::ZERO,
-            Default::default(),
-        ));
+        let registry = test_registry(vec![Box::new(Delayed(gate.clone()))]);
         run_sessions([1], registry, async |client, [session_id]| {
             let client = Arc::new(client);
             let mut jobs = JoinSet::new();

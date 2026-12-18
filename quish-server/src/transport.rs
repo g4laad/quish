@@ -203,6 +203,32 @@ fn begin_login(login: &watch::Sender<Login>, accepted: Login) -> Option<u32> {
     .then_some(attempts)
 }
 
+/// Serialize the poll that emits FIN with the accept loop's login snapshot.
+/// Pending writes release the lock without granting admission.
+async fn publish_login(
+    login: &watch::Sender<Login>,
+    ready: Login,
+    response: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    use std::task::Poll;
+
+    tokio::pin!(response);
+    std::future::poll_fn(|cx| {
+        let mut result = Poll::Pending;
+        login.send_if_modified(|state| {
+            result = response.as_mut().poll(cx);
+            match &result {
+                Poll::Pending => return false,
+                Poll::Ready(Ok(())) => *state = ready,
+                Poll::Ready(Err(_)) => *state = Login::Closed,
+            }
+            true
+        });
+        result
+    })
+    .await
+}
+
 fn h3_server() -> h3::server::Builder {
     let mut builder = h3::server::builder();
     builder
@@ -607,7 +633,7 @@ impl Connection {
         }) = outcome
             && let Some(remaining) = std::num::NonZeroU128::new(deadline.remaining().as_millis())
         {
-            let result = async {
+            publish_login(&self.login, Login::Ready { grant, deadline }, async {
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(quish_proto::HEADER_ACCOUNT, account_header)
@@ -616,16 +642,11 @@ impl Connection {
                 stream.send_response(response).await?;
                 stream.finish().await?;
                 Ok(())
-            }
-            .await;
-            if result.is_ok() {
-                self.limiter.record_success(ip);
-                info!(%conn_id, "quish session authenticated");
-                self.login.send_replace(Login::Ready { grant, deadline });
-            } else {
-                self.login.send_replace(Login::Closed);
-            }
-            return result;
+            })
+            .await?;
+            self.limiter.record_success(ip);
+            info!(%conn_id, "quish session authenticated");
+            return Ok(());
         }
 
         sleep_until(started + self.backend.fail_delay()).await;

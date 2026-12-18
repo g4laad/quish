@@ -700,6 +700,12 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
 async fn refuse_after_connect(stream: &mut RequestStream) {
     stream.send_response(Response::new(())).await.unwrap();
     assert!(stream.recv_data().await.unwrap().is_some());
+    send_expiry(stream).await;
+}
+
+async fn send_expiry(
+    stream: &mut h3::server::RequestStream<impl h3::quic::SendStream<Bytes>, Bytes>,
+) {
     let mut trailers = http::HeaderMap::new();
     trailers.insert(
         quish_proto::HEADER_ADMISSION,
@@ -737,6 +743,54 @@ async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
                 peer.login(None).await;
                 let mut stream = peer.channel().await;
                 refuse_after_connect(&mut stream).await;
+                peer.expect_clean_close().await;
+            };
+            let (result, ()) = tokio::join!(client, server);
+            assert_eq!(result.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stopped_upload_waits_for_a_delayed_admission_trailer() {
+    timeout(DEADLINE, async {
+        for relayed in [false, true] {
+            let (socket, host, mut peer) = pair().await;
+            let client = run_h3(socket, host, request(), authorization(), async |conn| {
+                if relayed {
+                    mux::with_lease(conn, async |shared| crate::cp::expect_refusal(shared).await)
+                        .await?;
+                } else {
+                    crate::cp::expect_refusal(conn).await?;
+                }
+                assert!(conn.admission().is_expired());
+                Ok(0)
+            });
+            let server = async {
+                peer.login(None).await;
+                let mut stream = peer.channel().await;
+                stream
+                    .send_response(
+                        Response::builder()
+                            .header(quish_proto::HEADER_CAPABILITIES, "upload-end")
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(stream.recv_data().await.unwrap().is_some());
+                // Drop the receive half to send STOP_SENDING even if h3-quinn
+                // has moved the underlying stream into a pending read.
+                let (mut stream, input) = stream.split();
+                drop(input);
+                // Don't release the refusal until the failed request writer has
+                // reset its half. The response cannot win the initial race.
+                while peer.transport.stats().frame_rx.reset_stream == 0 {
+                    tokio::task::yield_now().await;
+                }
+                send_expiry(&mut stream).await;
                 peer.expect_clean_close().await;
             };
             let (result, ()) = tokio::join!(client, server);
@@ -888,6 +942,60 @@ async fn failed_remote_listener_cancels_pending_data_connect_before_join() {
             result.unwrap_err().to_string(),
             "remote-forward control channel closed"
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn saturated_forward_releases_listener_before_bridges_drain() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let spec = crate::parse_forward(&format!("{}:localhost:80", addr.port())).unwrap();
+        let (transport, host, mut peer) = pair().await;
+        let (full, saturated) = tokio::sync::oneshot::channel();
+        let (released, drain) = tokio::sync::oneshot::channel();
+        let (finished, drained) = tokio::sync::oneshot::channel();
+        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+            let serving = crate::accept_loop(conn, listener, spec);
+            tokio::pin!(serving);
+            tokio::select! {
+                result = &mut serving => panic!("early exit: {result:?}"),
+                result = saturated => result?,
+            }
+            conn.admission().expire();
+            assert!(futures_util::poll!(&mut serving).is_pending());
+            let _replacement = TcpListener::bind(addr).await?;
+            released.send(()).unwrap();
+            serving.await?;
+            drained.await?;
+            Ok(0)
+        });
+        let server = async {
+            peer.login(None).await;
+            let mut active = Vec::new();
+            for _ in 0..16 {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut stream = peer.channel().await;
+                stream.send_response(Response::new(())).await.unwrap();
+                assert!(stream.recv_data().await.unwrap().is_some());
+                active.push((tcp, stream));
+            }
+            full.send(()).unwrap();
+            drain.await.unwrap();
+            for (tcp, mut stream) in active {
+                drop(tcp);
+                stream.finish().await.unwrap();
+                while stream.recv_data().await.unwrap().is_some() {}
+            }
+            finished.send(()).unwrap();
+            peer.expect_clean_close().await;
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result.unwrap(), 0);
     })
     .await
     .unwrap();

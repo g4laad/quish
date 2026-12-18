@@ -2,6 +2,7 @@
 //! local codec; channel traffic keeps the original length-prefixed bodies.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     HANDSHAKE,
@@ -179,7 +180,8 @@ async fn bridge(
     listener: Option<Listener<'_>>,
 ) -> Result<()> {
     let (mut rx, mut tx) = stream.split();
-    let down = async move {
+    let upload_failed = AtomicBool::new(false);
+    let down = async {
         loop {
             match reader.next_frame().await {
                 Ok(Some(body)) => {
@@ -193,6 +195,11 @@ async fn bridge(
                         .await?;
                 }
                 Ok(None) => {
+                    // A status and FIN cannot confirm an interrupted upload.
+                    if upload_failed.load(Ordering::Relaxed) {
+                        tx.write_u32(local::RESET).await?;
+                        bail!("upload interrupted before request FIN");
+                    }
                     tx.write_u32(local::FIN).await?;
                     return Ok(());
                 }
@@ -232,10 +239,16 @@ async fn bridge(
                     }
                 };
                 if let Err(error) = result {
-                    // A short-lived command can stop accepting stdin before
-                    // its status and FIN reach the reader.
-                    if !matches!(open, ChannelOpen::Shell { .. } | ChannelOpen::Exec { .. }) {
-                        return Err(error);
+                    match open {
+                        // A short-lived command can stop accepting stdin before
+                        // its status and FIN reach the reader.
+                        ChannelOpen::Shell { .. } | ChannelOpen::Exec { .. } => {}
+                        // STOP_SENDING can precede a definitive expiry trailer.
+                        // Drain local input until the reply or client cancellation.
+                        ChannelOpen::WriteFile { .. } => {
+                            upload_failed.store(true, Ordering::Relaxed);
+                        }
+                        _ => return Err(error),
                     }
                     writer.cancel();
                 }
@@ -246,15 +259,7 @@ async fn bridge(
         };
         tokio::pin!(up);
         tokio::select! {
-            result = &mut up => {
-                if let Err(error) = result {
-                    // An early rejection may already be waiting on the reply
-                    // stream. Forward it before dropping the failed channel.
-                    use futures_util::FutureExt;
-                    let _ = down.as_mut().now_or_never();
-                    return Err(error);
-                }
-            }
+            result = &mut up => result?,
             result = &mut down => {
                 result?;
                 return up.await;

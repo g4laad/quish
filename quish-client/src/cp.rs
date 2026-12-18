@@ -496,39 +496,56 @@ async fn upload_one(
     });
     let send = async {
         while let Some((frame, len)) = rx.recv().await {
-            writer
+            if let Err(error) = writer
                 .send_frame(frame)
                 .await
-                .with_context(|| format!("sending upload data for {remote:?}"))?;
+                .with_context(|| format!("sending upload data for {remote:?}"))
+            {
+                return Ok::<_, anyhow::Error>(Err(error));
+            }
             progress.advance(len);
         }
+        // Local source failures abort immediately. Only a transport write
+        // failure can be the other half of a pending server refusal.
         let bytes = source.await??;
-        writer
+        Ok(writer
             .send(&ChannelMessage::UploadEnd { bytes })
             .await
-            .with_context(|| format!("sending upload-end for {remote:?}"))
+            .with_context(|| format!("sending upload-end for {remote:?}")))
     };
     // Read a definitive admission refusal even while upload data is blocked.
     // Keep the same reader through FIN; never restart a partial frame read.
     let response = receive_transfer(async || reader.next().await, None);
     tokio::pin!(response);
-    tokio::select! {
+    let sent = tokio::select! {
         biased;
         result = &mut response => {
             result?;
             bail!("upload status before request FIN");
         }
         result = send => result?,
-    }
+    };
+    drop(rx);
     // Once FIN is attempted the server may publish even if its reply is lost.
     let unknown =
         || format!("upload outcome unknown for {remote:?}; check the destination before retrying");
-    progress.awaiting_publication = true;
-    writer.finish().await.with_context(unknown)?;
-    let code = match response.await {
-        Err(err) if err.is::<quish_client::LoginExpired>() => return Err(err),
-        result => result.with_context(unknown)?,
+    let sent = match sent {
+        Ok(()) => {
+            progress.awaiting_publication = true;
+            writer.finish().await.with_context(unknown)
+        }
+        Err(error) => Err(error),
     };
+    if sent.is_err() {
+        writer.cancel();
+    }
+    let reply = response.await;
+    if matches!(&reply, Err(err) if err.is::<quish_client::LoginExpired>()) {
+        progress.awaiting_publication = false;
+        return reply;
+    }
+    sent?;
+    let code = reply.with_context(unknown)?;
     progress.awaiting_publication = false;
     progress.clear();
     Ok(remote_status("upload", remote, code))
@@ -603,6 +620,19 @@ async fn receive_transfer(
             _ => bail!("unexpected transfer message"),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn expect_refusal(conn: &impl Connection) -> Result<()> {
+    let source = tempfile::NamedTempFile::new()?;
+    // A sparse file larger than the transport window keeps the upload in flight.
+    source.as_file().set_len(64 * 1024 * 1024)?;
+    let mut progress = Progress::new(true);
+    let error = upload_one(conn, source.path().into(), "dst", &mut progress)
+        .await
+        .unwrap_err();
+    assert!(error.is::<quish_client::LoginExpired>(), "{error:#}");
+    Ok(())
 }
 
 #[cfg(test)]

@@ -23,6 +23,26 @@ pub fn lookup_user(name: &str) -> Result<User> {
         .with_context(|| format!("no such user: {name}"))
 }
 
+/// Resolve current account details without ever changing the login's UID.
+pub(crate) fn session_user(name: &str, uid: Uid) -> Result<User> {
+    let user = lookup_user(name)?;
+    if user.uid != uid {
+        bail!("login account changed");
+    }
+    Ok(user)
+}
+
+fn drop_to_session(user: &str, uid: Uid, gid: Gid) -> Result<()> {
+    let cuser = CString::new(user).context("user cstring")?;
+    initgroups(&cuser, gid).context("initgroups")?;
+    // initgroups is name-based. Reject replacement during PAM or re-exec
+    // before allowing those groups to be used with the monitor's numeric IDs.
+    session_user(user, uid)?;
+    setgid(gid).context("setgid")?;
+    setuid(uid).context("setuid")?;
+    Ok(())
+}
+
 /// Worker privilege drop: chroot into `chroot_dir`, then irrevocably drop to
 /// `username` (fixed unprivileged account) and set `no_new_privs`. Must run while
 /// still root, after all root-only setup (binding, socket connect) is done.
@@ -250,11 +270,7 @@ pub fn run_session_helper() -> Result<()> {
         nix::unistd::dup2_stderr(&ctty).context("dup2 stderr")?;
     }
 
-    // Full credential drop for the target user (supplementary groups included).
-    let cuser = CString::new(user.clone()).context("user cstring")?;
-    initgroups(&cuser, gid).context("initgroups")?;
-    setgid(gid).context("setgid")?;
-    setuid(uid).context("setuid")?;
+    drop_to_session(&user, uid, gid)?;
     let _ = chdir(home.as_str());
 
     let shell_c = CString::new(shell.clone()).context("shell cstring")?;
@@ -329,12 +345,7 @@ fn run_transfer_helper(path: String) -> Result<()> {
     let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
     let user = ipc::env(ipc::ENV_SESS_USER)?;
 
-    // Identity boundary (reuse the shell/exec ordering verbatim): supplementary
-    // groups, then gid, then uid last while still privileged.
-    let cuser = CString::new(user).context("user cstring")?;
-    initgroups(&cuser, gid).context("initgroups")?;
-    setgid(gid).context("setgid")?;
-    setuid(uid).context("setuid")?;
+    drop_to_session(&user, uid, gid)?;
     if let Ok(home) = ipc::env(ipc::ENV_SESS_HOME) {
         let _ = chdir(home.as_str());
     }
@@ -365,11 +376,7 @@ fn run_transfer_write_helper(path: String) -> Result<()> {
     let user = ipc::env(ipc::ENV_SESS_USER)?;
     let mode = ipc::env_u32(ipc::ENV_SESS_TRANSFER_MODE)?;
 
-    // Identity boundary (reuse the shell/exec/download ordering verbatim).
-    let cuser = CString::new(user).context("user cstring")?;
-    initgroups(&cuser, gid).context("initgroups")?;
-    setgid(gid).context("setgid")?;
-    setuid(uid).context("setuid")?;
+    drop_to_session(&user, uid, gid)?;
     if let Ok(home) = ipc::env(ipc::ENV_SESS_HOME) {
         let _ = chdir(home.as_str());
     }
@@ -392,11 +399,7 @@ fn run_mkdir_helper(path: String) -> Result<()> {
     let user = ipc::env(ipc::ENV_SESS_USER)?;
     let mode = ipc::env_u32(ipc::ENV_SESS_TRANSFER_MODE)?;
 
-    // Identity boundary (reuse the shell/exec/transfer ordering verbatim).
-    let cuser = CString::new(user).context("user cstring")?;
-    initgroups(&cuser, gid).context("initgroups")?;
-    setgid(gid).context("setgid")?;
-    setuid(uid).context("setuid")?;
+    drop_to_session(&user, uid, gid)?;
     if let Ok(home) = ipc::env(ipc::ENV_SESS_HOME) {
         let _ = chdir(home.as_str());
     }

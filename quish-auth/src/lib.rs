@@ -91,9 +91,9 @@ impl Credentials {
 /// identity — the server binds this to the connection, never a client-supplied
 /// username.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Verdict {
+pub enum Verdict<U = String> {
     Allow {
-        user: String,
+        user: U,
         /// Exclusive deadline for new channels from the verified credential.
         /// `None` leaves only the server's admission lifetime in effect.
         expires_at: Option<SystemTime>,
@@ -195,9 +195,39 @@ impl UserPolicy {
     }
 }
 
-struct CompositeAccounts {
+/// A local login name and the numeric identity checked by account policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub name: String,
+    pub uid: u32,
+}
+
+/// A monitor must never commit a name-only verdict or resolve the name again
+/// between checking UID-based policy and committing the login.
+pub struct AccountRegistry {
+    registry: Registry,
     lookup: fn(&str) -> anyhow::Result<u32>,
-    uids: HashSet<u32>,
+    composite_uids: HashSet<u32>,
+}
+
+impl AccountRegistry {
+    /// Raw verdict for the privileged monitor. The worker applies the delay floor.
+    pub async fn verdict(&self, authorization: Option<&str>, conn: &ConnInfo) -> Verdict<Account> {
+        self.registry
+            .evaluate(authorization, conn, async |name, composite| {
+                // NSS may block. Unresolved users cannot own a login, even if
+                // the proof is composite or there are no protected accounts.
+                let lookup = self.lookup;
+                let account = tokio::task::spawn_blocking(move || {
+                    lookup(&name).map(|uid| Account { name, uid })
+                })
+                .await
+                .ok()?
+                .ok()?;
+                (composite || !self.composite_uids.contains(&account.uid)).then_some(account)
+            })
+            .await
+    }
 }
 
 /// The compiled-in set of backends + the centralized failure contract.
@@ -205,7 +235,6 @@ pub struct Registry {
     backends: Vec<Box<dyn AuthBackend>>,
     fail_delay: Duration,
     policy: UserPolicy,
-    composite_accounts: Option<CompositeAccounts>,
 }
 
 impl Registry {
@@ -222,26 +251,26 @@ impl Registry {
             backends,
             fail_delay,
             policy,
-            composite_accounts: None,
         }
     }
 
-    /// Protect every login name sharing a UID with a composite-required account.
-    /// Fail startup if any configured name cannot be resolved.
+    /// Bind each successful login to a UID and protect every alias of a
+    /// composite-required account. Fail startup if a configured name is missing.
     pub fn with_account_ids(
-        mut self,
+        self,
         lookup: fn(&str) -> anyhow::Result<u32>,
-    ) -> anyhow::Result<Self> {
-        if !self.policy.require_composite_users.is_empty() {
-            let uids = self
-                .policy
-                .require_composite_users
-                .iter()
-                .map(|user| lookup(user))
-                .collect::<anyhow::Result<_>>()?;
-            self.composite_accounts = Some(CompositeAccounts { lookup, uids });
-        }
-        Ok(self)
+    ) -> anyhow::Result<AccountRegistry> {
+        let composite_uids = self
+            .policy
+            .require_composite_users
+            .iter()
+            .map(|user| lookup(user))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(AccountRegistry {
+            registry: self,
+            lookup,
+            composite_uids,
+        })
     }
 
     /// Parse the `Authorization` header, dispatch, and enforce anti-enumeration:
@@ -262,11 +291,19 @@ impl Registry {
         verdict
     }
 
-    /// Raw verdict without the timing floor. Used across the privsep boundary: the
-    /// monitor returns this, and the worker applies [`Self::fail_delay`] itself so
-    /// a slow PAM never stalls the monitor's serial RPC loop. Still uniform in
-    /// outcome — the caller maps every `Deny` to the same 401.
+    /// Raw name-only verdict, without the timing floor. Use [`AccountRegistry`]
+    /// instead when running sessions as local users.
     pub async fn verdict(&self, authorization: Option<&str>, conn: &ConnInfo) -> Verdict {
+        self.evaluate(authorization, conn, async |name, _| Some(name))
+            .await
+    }
+
+    async fn evaluate<U>(
+        &self,
+        authorization: Option<&str>,
+        conn: &ConnInfo,
+        resolve: impl AsyncFnOnce(String, bool) -> Option<U>,
+    ) -> Verdict<U> {
         let Some(creds) = parse_authorization(authorization) else {
             return denied("malformed");
         };
@@ -282,10 +319,14 @@ impl Registry {
         };
         let (user, expires_at) = match backend.authenticate(conn, &creds).await {
             Verdict::Allow { user, expires_at } => (user, expires_at),
-            challenge @ Verdict::Challenge { .. } => return challenge,
+            Verdict::Challenge { state, prompts } => return Verdict::Challenge { state, prompts },
             Verdict::Deny => return denied("verification"),
         };
-        let Some(user) = self.authorize(user, factor == FirstFactor::Composite).await else {
+        let composite = factor == FirstFactor::Composite;
+        if !self.policy.permits(&user, composite) {
+            return denied("policy");
+        }
+        let Some(user) = resolve(user, composite).await else {
             return denied("policy");
         };
         // Account lookup may have blocked past the verified expiry.
@@ -301,31 +342,13 @@ impl Registry {
         Verdict::Allow { user, expires_at }
     }
 
-    async fn authorize(&self, user: String, composite: bool) -> Option<String> {
-        if !self.policy.permits(&user, composite) {
-            return None;
-        }
-        if !composite && let Some(accounts) = &self.composite_accounts {
-            // NSS may block. Do not admit unresolved names: we cannot rule out
-            // an alias of a protected account.
-            let lookup = accounts.lookup;
-            let resolved =
-                tokio::task::spawn_blocking(move || lookup(&user).map(|uid| (user, uid))).await;
-            return match resolved {
-                Ok(Ok((user, uid))) if !accounts.uids.contains(&uid) => Some(user),
-                _ => None,
-            };
-        }
-        Some(user)
-    }
-
     /// The constant-time failure floor (for callers applying it themselves).
     pub fn fail_delay(&self) -> Duration {
         self.fail_delay
     }
 }
 
-fn denied(failure_category: &'static str) -> Verdict {
+fn denied<U>(failure_category: &'static str) -> Verdict<U> {
     tracing::debug!(failure_category, "authentication denied");
     Verdict::Deny
 }
@@ -591,7 +614,10 @@ mod tests {
             (
                 "bob",
                 Verdict::Allow {
-                    user: "bob".into(),
+                    user: Account {
+                        name: "bob".into(),
+                        uid: 1001,
+                    },
                     expires_at: None,
                 },
             ),
@@ -606,6 +632,22 @@ mod tests {
             let h = basic_header(name, "whatever");
             assert_eq!(reg.verdict(Some(&h), &conn()).await, expected, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn local_login_requires_a_uid_even_without_composite_policy() {
+        let registry = Registry::new(
+            vec![Box::new(DevInsecureBackend::new("alice".into()))],
+            Duration::ZERO,
+            UserPolicy::default(),
+        )
+        .with_account_ids(|_| anyhow::bail!("account removed"))
+        .unwrap();
+        let header = basic_header("alice", "pw");
+        assert_eq!(
+            registry.verdict(Some(&header), &conn()).await,
+            Verdict::Deny
+        );
     }
 
     #[test]

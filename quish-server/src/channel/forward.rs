@@ -1,5 +1,5 @@
 //! One forwarding policy and bounded rendezvous table per server.
-use super::{FrameReader, SendHalf, send_frame, send_msg, with_frames};
+use super::{FrameReader, SendHalf, send_frame, send_msg, with_frames, with_stall_signal};
 use anyhow::{Context, Result};
 use quish_proto::{ChannelMessage, DataFrame};
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -263,8 +264,9 @@ impl ForwardManager {
 async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStream) -> Result<()> {
     let (mut tcp_read, mut tcp_write) = tcp.split();
     let stream = &mut *send;
-    let result = with_frames(reader, |mut frames| async move {
-        let to_tcp = async move {
+    let result = with_stall_signal(reader, |mut frames, blocked| async move {
+        let input_closed = Notify::new();
+        let to_tcp = async {
             let explicit_eof = loop {
                 let bytes = match frames.recv().await? {
                     Some(ChannelMessage::Data(bytes)) => bytes,
@@ -288,8 +290,8 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
                     result => break result.context("half-closing TCP stream")?,
                 }
             }
-            // The request reader remains live after TCP EOF. A RESET now
-            // interrupts the other pump even if its TCP peer never writes.
+            // The client waits for response FIN before finishing its request.
+            input_closed.notify_one();
             if explicit_eof {
                 anyhow::ensure!(frames.recv().await?.is_none(), "input after forward EOF");
             }
@@ -297,13 +299,27 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
         };
         let to_h3 = async {
             let mut buf = [0; 8192];
+            let mut output_eof = false;
             loop {
-                match tcp_read.read(&mut buf).await {
-                    Ok(0) => return stream.finish().await.context("finishing forward stream"),
-                    Ok(n) => send_frame(stream, DataFrame::Data(&buf[..n]).encode()?).await?,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                }
+                // Keep probing after TCP EOF. Finish each frame before
+                // selecting again, including when both halves close together.
+                let n = tokio::select! {
+                    _ = input_closed.notified(), if output_eof => {
+                        return stream.finish().await.context("finishing forward stream");
+                    }
+                    _ = blocked.notified() => 0,
+                    read = tcp_read.read(&mut buf), if !output_eof => match read {
+                        Ok(0) => {
+                            send_msg(stream, &ChannelMessage::ForwardEof).await?;
+                            output_eof = true;
+                            continue;
+                        }
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                };
+                send_frame(stream, DataFrame::Data(&buf[..n]).encode()?).await?;
             }
         };
         tokio::try_join!(to_tcp, to_h3)?;

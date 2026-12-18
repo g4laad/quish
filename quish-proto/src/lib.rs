@@ -213,7 +213,9 @@ pub enum ChannelMessage {
     UploadEnd { bytes: u64 },
     /// Negotiated exec only: close stdin, leaving the stream open for signals.
     StdinEof,
-    /// Half-close forwarded TCP input. Keep the request cancellable until output ends.
+    /// Half-close forwarded TCP in this direction. Keep both H3 halves open
+    /// for cancellation until both TCP directions end. The server may still
+    /// send empty `Data` probes after its `ForwardEof`.
     ForwardEof,
 }
 
