@@ -545,16 +545,27 @@ async fn upload_one(
             .await
             .with_context(|| format!("sending upload-end for {remote:?}")))
     };
-    // Read a definitive admission refusal even while upload data is blocked.
-    // Keep the same reader through FIN; never restart a partial frame read.
+    let refused = || {
+        format!(
+            "the server ended the upload of {remote:?} without a result; check the \
+             destination's permissions and that the account may copy files"
+        )
+    };
+    // Read a refusal even while upload data is blocked. Keep the same reader
+    // through FIN; never restart a partial frame read.
     let response = receive_transfer(async || reader.next().await, None);
     tokio::pin!(response);
     let sent = tokio::select! {
         biased;
-        result = &mut response => {
-            result?;
-            bail!("upload status before request FIN");
-        }
+        result = &mut response => return match result {
+            Ok(0) => bail!("upload status before request FIN"),
+            Ok(code) => {
+                progress.clear();
+                Ok(remote_status("upload", remote, code))
+            }
+            Err(error) if error.is::<crate::NoStatus>() => Err(error.context(refused())),
+            Err(error) => Err(error),
+        },
         result = send => result?,
     };
     drop(rx);
@@ -571,12 +582,20 @@ async fn upload_one(
     if sent.is_err() {
         writer.cancel();
     }
-    let reply = response.await;
-    if matches!(&reply, Err(err) if err.is::<quish_client::LoginExpired>()) {
-        progress.awaiting_publication = false;
-        return reply;
+    // A refusal also stops the upload, and we may notice that first.
+    let reply = match response.await {
+        Err(error) if error.is::<quish_client::LoginExpired>() => {
+            progress.awaiting_publication = false;
+            return Err(error);
+        }
+        Err(error) if !progress.awaiting_publication && error.is::<crate::NoStatus>() => {
+            return Err(error.context(refused()));
+        }
+        reply => reply,
+    };
+    if !matches!(reply, Ok(code) if code != 0) {
+        sent?;
     }
-    sent?;
     let code = reply.with_context(unknown)?;
     progress.awaiting_publication = false;
     progress.clear();
@@ -655,17 +674,14 @@ async fn receive_transfer(
     }
 }
 
+/// Upload a file larger than the transport window, so that a server that stops
+/// reading keeps the upload in flight.
 #[cfg(test)]
-pub(crate) async fn expect_refusal(conn: &impl Connection) -> Result<()> {
+pub(crate) async fn upload_large(conn: &impl Connection) -> Result<i32> {
     let source = tempfile::NamedTempFile::new()?;
-    // A sparse file larger than the transport window keeps the upload in flight.
     source.as_file().set_len(64 * 1024 * 1024)?;
     let mut progress = Progress::new(true);
-    let error = upload_one(conn, source.path().into(), "dst", &mut progress)
-        .await
-        .unwrap_err();
-    assert!(error.is::<quish_client::LoginExpired>(), "{error:#}");
-    Ok(())
+    upload_one(conn, source.path().into(), "dst", &mut progress).await
 }
 
 #[cfg(test)]

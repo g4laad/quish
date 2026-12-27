@@ -4,6 +4,7 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::{forward, known_hosts::Action};
+use quish_proto::ChannelMessage;
 
 fn request() -> Request<()> {
     build_connect_request("https://localhost/quish".into()).unwrap()
@@ -872,18 +873,81 @@ async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
     .unwrap();
 }
 
+async fn upload(conn: &Direct, relayed: bool) -> Result<i32> {
+    if !relayed {
+        return crate::cp::upload_large(conn).await;
+    }
+    let mut result = None;
+    mux::with_lease(conn, async |shared| {
+        result = Some(crate::cp::upload_large(shared).await);
+        Ok(())
+    })
+    .await?;
+    result.unwrap()
+}
+
+/// The remote side can give up before it has read the whole file. It may stop
+/// reading before, or never say why.
+#[tokio::test]
+async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() {
+    timeout(DEADLINE, async {
+        for status in [Some(7), Some(0), None] {
+            for (relayed, stopped) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (socket, host, mut peer) = pair().await;
+                let client = run_h3(socket, host, request(), authorization(), async |conn| {
+                    let result = upload(conn, relayed).await;
+                    match status {
+                        Some(7) => assert_eq!(result.unwrap(), 7),
+                        Some(_) => drop(result.unwrap_err()),
+                        None => {
+                            let error = result.unwrap_err().to_string();
+                            assert!(error.contains("without a result"), "{error}");
+                        }
+                    }
+                    Ok(0)
+                });
+                let server = async {
+                    peer.login(None).await;
+                    let mut stream = peer.channel().await;
+                    stream
+                        .send_response(
+                            Response::builder()
+                                .header(quish_proto::HEADER_CAPABILITIES, "upload-end")
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(stream.recv_data().await.unwrap().is_some());
+                    let (mut stream, input) = stream.split();
+                    let _input = (!stopped).then_some(input);
+                    while stopped && peer.transport.stats().frame_rx.reset_stream == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    if let Some(code) = status {
+                        let frame = quish_proto::encode(&ChannelMessage::ExitStatus(code));
+                        stream.send_data(frame.unwrap().into()).await.unwrap();
+                    }
+                    stream.finish().await.unwrap();
+                    peer.expect_clean_close().await;
+                };
+                let (result, ()) = tokio::join!(client, server);
+                assert_eq!(result.unwrap(), 0);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn stopped_upload_waits_for_a_delayed_admission_trailer() {
     timeout(DEADLINE, async {
         for relayed in [false, true] {
             let (socket, host, mut peer) = pair().await;
             let client = run_h3(socket, host, request(), authorization(), async |conn| {
-                if relayed {
-                    mux::with_lease(conn, async |shared| crate::cp::expect_refusal(shared).await)
-                        .await?;
-                } else {
-                    crate::cp::expect_refusal(conn).await?;
-                }
+                let error = upload(conn, relayed).await.unwrap_err();
+                assert!(error.is::<quish_client::LoginExpired>(), "{error:#}");
                 assert!(conn.admission().is_expired());
                 Ok(0)
             });

@@ -593,12 +593,22 @@ async fn write_chunk(
     }
 }
 
+/// The peer finished a channel properly, but never said how the work ended.
+#[derive(Debug)]
+pub(crate) struct NoStatus;
+
+impl std::fmt::Display for NoStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("channel ended without an exit status")
+    }
+}
+
 /// A terminal status is valid only as the last frame before a clean FIN.
 async fn validate_output(
     msg: Result<Option<ChannelMessage>>,
     next: impl Future<Output = Result<Option<ChannelMessage>>>,
 ) -> Result<ChannelMessage> {
-    let msg = msg?.context("channel ended without an exit status")?;
+    let msg = msg?.ok_or_else(|| anyhow::Error::msg(NoStatus))?;
     if matches!(msg, ChannelMessage::ExitStatus(_)) && next.await?.is_some() {
         bail!("unexpected frame after exit status");
     }

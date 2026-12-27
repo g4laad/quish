@@ -13,7 +13,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Buf;
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection, local};
-use quish_proto::{Capabilities, ChannelOpen, LEN_PREFIX};
+use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, LEN_PREFIX};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -181,6 +181,7 @@ async fn bridge(
 ) -> Result<()> {
     let (mut rx, mut tx) = stream.split();
     let upload_failed = AtomicBool::new(false);
+    let mut confirmed = false;
     let down = async {
         loop {
             match reader.next_frame().await {
@@ -190,13 +191,18 @@ async fn bridge(
                         let signal = quish_proto::decode::<quish_proto::AcceptedSignal>(&body)?;
                         listener.accepted(signal.conn_ref)?;
                     }
+                    if matches!(open, ChannelOpen::WriteFile { .. }) {
+                        confirmed = quish_proto::decode::<ChannelMessage>(&body)?
+                            == ChannelMessage::ExitStatus(0);
+                    }
                     let prefix = (body.len() as u32).to_be_bytes();
                     tx.write_all_buf(&mut Buf::chain(prefix.as_slice(), body))
                         .await?;
                 }
                 Ok(None) => {
-                    // A status and FIN cannot confirm an interrupted upload.
-                    if upload_failed.load(Ordering::Relaxed) {
+                    // Success and FIN cannot confirm an interrupted upload.
+                    // Anything else is a refusal that the client must see.
+                    if confirmed && upload_failed.load(Ordering::Relaxed) {
                         tx.write_u32(local::RESET).await?;
                         bail!("upload interrupted before request FIN");
                     }
@@ -281,7 +287,6 @@ async fn bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quish_proto::ChannelMessage;
     use std::time::Duration;
 
     #[tokio::test]
