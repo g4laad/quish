@@ -461,7 +461,9 @@ After a crash or network loss, check remote effects before retrying a command
 or upload. Once the old master is gone, a new `auto` invocation can replace
 its stale socket and log in again. A changed or removed host pin blocks reuse:
 verify the host independently before updating trust. Use `control list` and
-`exit --id` to retire the old login. For diagnostics set `RUST_LOG=quish::mux=debug`;
+`exit --id` to retire the old login. The list also names the process of a master
+that is still logging in or was started by an incompatible `quish` version. End
+such a master with `kill`. For diagnostics set `RUST_LOG=quish::mux=debug`;
 the CLI logs to stderr and a master started with debugging sends lifecycle
 events to local syslog when available. Match the ID from `control check`.
 

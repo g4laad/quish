@@ -13,6 +13,7 @@ const PARALLEL_PROBES: usize = 32;
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Control {
     /// List local masters by opaque generation ID, without checking host trust.
+    /// Masters that do not answer, or only speak to another version, have no ID.
     List,
     /// Show local status. Succeeds only for a ready master.
     Check(Selector),
@@ -107,23 +108,32 @@ async fn execute(action: Control) -> Result<()> {
         })
         .buffer_unordered(PARALLEL_PROBES);
     while let Some((key, result)) = probes.next().await {
-        let s = match result {
-            Ok(Ok(Some(s))) => s,
-            Ok(Ok(None)) | Err(_) => continue,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "unavailable master during discovery");
+        let problem = match result {
+            Ok(Ok(Some(s))) => {
+                if selector
+                    .and_then(|s| s.id.as_ref())
+                    .is_none_or(|id| *id == s.id)
+                {
+                    apply(&action, &runtime, key, s).await?;
+                    if selector.is_some() {
+                        return Ok(());
+                    }
+                }
                 continue;
             }
+            Ok(Ok(None)) => continue,
+            Err(_) => "not answering: still logging in, or stuck",
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "unavailable master during discovery");
+                "from another quish version"
+            }
         };
-        if selector
-            .and_then(|s| s.id.as_ref())
-            .is_some_and(|id| id != &s.id)
+        // It has no ID that we could show, but its process can be ended.
+        if selector.is_none()
+            && let Ok(Ok(Some(socket))) = timeout(DISCOVERY_PROBE, runtime.connect(key)).await
+            && let Some(pid) = socket.peer_cred()?.pid()
         {
-            continue;
-        }
-        apply(&action, &runtime, key, s).await?;
-        if selector.is_some() {
-            return Ok(());
+            println!("unavailable pid={pid} ({problem})");
         }
     }
     ensure!(selector.is_none(), "no matching master");
@@ -187,7 +197,15 @@ mod tests {
                 .env("XDG_RUNTIME_DIR", root.path())
                 .output()?;
             assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8(output.stdout)?.contains(&format!("{id} pid=42 ")));
+            let list = String::from_utf8(output.stdout)?;
+            assert!(list.contains(&format!("{id} pid=42 ")), "{list}");
+            for problem in ["not answering", "another quish version"] {
+                let lines = list.lines().filter(|line| line.contains(problem));
+                let [line] = lines.collect::<Vec<_>>()[..] else {
+                    panic!("{problem}: {list}");
+                };
+                assert!(line.starts_with("unavailable pid="), "{line}");
+            }
             return Ok(());
         }
 
@@ -198,6 +216,15 @@ mod tests {
         };
         let _starting = bind("0".repeat(64))?;
         let ready = bind("1".repeat(64))?;
+        // An unknown request makes any version hang up.
+        let other = bind("2".repeat(64))?;
+        let foreign = async {
+            loop {
+                drop(other.accept().await?);
+            }
+            #[expect(unreachable_code, reason = "sets the error type")]
+            Ok::<(), anyhow::Error>(())
+        };
         let master = async {
             let reply = Reply::Status(Status {
                 id: id.clone(),
@@ -226,8 +253,11 @@ mod tests {
             }))
             .await
         };
-        timeout(Duration::from_secs(2), async {
-            tokio::try_join!(master, controls)
+        timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result = foreign => result,
+                result = async { tokio::try_join!(master, controls) } => result.map(drop),
+            }
         })
         .await??;
         Ok(())
