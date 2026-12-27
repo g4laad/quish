@@ -189,7 +189,10 @@ async fn bridge(
                     ensure!(!body.is_empty(), "empty channel message");
                     if let Some(listener) = &listener {
                         let signal = quish_proto::decode::<quish_proto::AcceptedSignal>(&body)?;
-                        listener.accepted(signal.conn_ref)?;
+                        if !listener.accepted(signal.conn_ref)? {
+                            tracing::debug!("too many waiting remote-forward connections");
+                            continue;
+                        }
                     }
                     if matches!(open, ChannelOpen::WriteFile { .. }) {
                         confirmed = quish_proto::decode::<ChannelMessage>(&body)?
@@ -320,6 +323,49 @@ mod tests {
         })
         .await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_connections_does_not_end_the_remote_listener() -> Result<()> {
+        let (client, master) = UnixStream::pair()?;
+        let (outbound, server) = UnixStream::pair()?;
+        let (_input, mut output, _) = local::channel(client, Capabilities::default());
+        let (writer, reader, _) = local::channel(outbound, Capabilities::default());
+        let (mut remote, _request, _) = local::channel(server, Capabilities::default());
+        let claims = Claims::default();
+        let open = ChannelOpen::RemoteForwardListen {
+            bind: "127.0.0.1".into(),
+            port: 8080,
+        };
+        // Another listener of the same command leaves room for one more.
+        let busy = claims.listener(2);
+        for conn_ref in 1..128 {
+            assert!(busy.accepted(conn_ref)?);
+        }
+        let exchange = async {
+            for conn_ref in [1000, 1001, 1002] {
+                let signal = quish_proto::AcceptedSignal { conn_ref };
+                remote.send(&signal).await?;
+            }
+            remote.finish().await?;
+            let body = output.next_frame().await?.context("listener ended")?;
+            let signal = quish_proto::decode::<quish_proto::AcceptedSignal>(&body)?;
+            assert_eq!(signal.conn_ref, 1000);
+            // The others are gone, but the listener ended only when asked to.
+            assert!(output.next_frame().await?.is_none());
+            Ok::<_, anyhow::Error>(())
+        };
+        let listener = Some(claims.listener(1));
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                result = exchange => result,
+                result = bridge(master, writer, reader, &open, listener) => {
+                    bail!("listener ended: {result:?}")
+                }
+            }
+        })
+        .await?
     }
 
     #[tokio::test]

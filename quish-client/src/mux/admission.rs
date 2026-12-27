@@ -53,8 +53,13 @@ impl Limits {
     }
 }
 
+/// Remote-forward connections that wait for the client to pick them up.
+const MAX_CLAIMS: usize = 128;
+/// How long the server keeps such a connection.
+const CLAIM_LIFETIME: Duration = Duration::from_secs(30);
+
 // One table per lease. The server allocates unique references across listeners
-// and discards parked sockets after 30s or when the listener is cancelled.
+// and discards parked sockets on expiry or when the listener is cancelled.
 #[derive(Default)]
 pub(super) struct Claims(Mutex<HashMap<u64, (u64, Instant)>>);
 
@@ -82,16 +87,21 @@ impl Claims {
 }
 
 impl Listener<'_> {
-    pub(super) fn accepted(&self, conn_ref: u64) -> Result<()> {
+    /// Returns whether there was room. The server drops a connection that nobody
+    /// claims, so refusing one leaves the listener and all others alone.
+    pub(super) fn accepted(&self, conn_ref: u64) -> Result<bool> {
         let now = Instant::now();
         let mut table = self.claims.0.lock().unwrap();
         table.retain(|_, (_, deadline)| *deadline > now);
         ensure!(
-            table.len() < 128 && !table.contains_key(&conn_ref),
+            !table.contains_key(&conn_ref),
             "invalid remote-forward acceptance"
         );
-        table.insert(conn_ref, (self.id, now + Duration::from_secs(30)));
-        Ok(())
+        if table.len() >= MAX_CLAIMS {
+            return Ok(false);
+        }
+        table.insert(conn_ref, (self.id, now + CLAIM_LIFETIME));
+        Ok(true)
     }
 }
 
@@ -127,6 +137,8 @@ mod tests {
         second.accepted(45).unwrap();
         a.0.lock().unwrap().get_mut(&45).unwrap().1 = Instant::now();
         assert!(a.take(45).is_err());
+        assert!(second.accepted(43).is_ok());
+        assert!(second.accepted(43).is_err());
     }
 
     #[tokio::test]
