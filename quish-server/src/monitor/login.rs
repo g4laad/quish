@@ -16,7 +16,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use tokio_seqpacket::UnixSeqpacket;
 use tracing::warn;
 
-use super::sessions::{Program, helper_command, observe_exit, supervise_child};
+use super::sessions::{Program, helper_command, observe_exit, own_program, supervise_child};
 use crate::ipc::{self, Recv};
 
 /// Limit for opening PAM, and again for ending the session and closing PAM.
@@ -192,8 +192,8 @@ fn serve(control: OwnedFd, pam_env: Option<String>) -> Result<Option<i32>> {
             // The identity and program are already in our environment. Drop the
             // command with its descriptors, except one copy of the output.
             let child = {
-                let mut cmd = Command::new(std::env::current_exe()?);
-                cmd.arg("--internal-run-session")
+                let mut cmd = own_program("--internal-run-session");
+                cmd
                     // Keep the limit that PAM may have set since.
                     .env_remove(ipc::ENV_SESS_NOFILE)
                     .stdin(stdin)
@@ -227,6 +227,8 @@ fn serve(control: OwnedFd, pam_env: Option<String>) -> Result<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::process::Command;
 
     #[tokio::test]
     async fn helper_stuck_in_pam_is_killed_and_reaped() {

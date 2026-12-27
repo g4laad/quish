@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, fchown};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -303,6 +304,15 @@ fn session_command(user: &User) -> Command {
     helper_command("--internal-run-session", user)
 }
 
+/// This very program, even if its file was replaced or removed since it started,
+/// as on an upgrade. A new version may speak another internal protocol. After
+/// fork, `/proc/self` is the child, which still runs the original file.
+pub(super) fn own_program(mode: &str) -> Command {
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg0("quishd").arg(mode);
+    cmd
+}
+
 /// Re-exec this binary as root with the identity to drop to.
 pub(super) fn helper_command(mode: &str, u: &User) -> Command {
     let shell = if u.shell.as_os_str().is_empty() {
@@ -310,10 +320,8 @@ pub(super) fn helper_command(mode: &str, u: &User) -> Command {
     } else {
         u.shell.display().to_string()
     };
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut cmd = Command::new(exe);
-    cmd.arg(mode)
-        .env(ipc::ENV_SESS_UID, u.uid.as_raw().to_string())
+    let mut cmd = own_program(mode);
+    cmd.env(ipc::ENV_SESS_UID, u.uid.as_raw().to_string())
         .env(ipc::ENV_SESS_GID, u.gid.as_raw().to_string())
         .env(ipc::ENV_SESS_USER, &u.name)
         .env(ipc::ENV_SESS_HOME, u.dir.display().to_string())
@@ -330,7 +338,6 @@ mod tests {
 
     use std::io::Read;
     use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt;
 
     #[tokio::test]
     async fn only_cancellation_ends_background_jobs() {

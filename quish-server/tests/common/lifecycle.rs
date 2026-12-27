@@ -514,6 +514,59 @@ async fn expired_login_drains_existing_command_then_closes() {
 
 #[tokio::test]
 #[ignore]
+async fn sessions_start_after_the_server_program_is_replaced() {
+    bounded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let quishd = dir.path().join("quishd");
+        std::fs::copy(env!("CARGO_BIN_EXE_quishd"), &quishd).unwrap();
+        let server = super::lifecycle_server_from(&quishd);
+        let mut client = server.lifecycle_client().await;
+        client.sibling().await;
+        let comm = format!("/proc/{}/comm", server.worker_pid());
+        assert_eq!(std::fs::read_to_string(comm).unwrap(), "quishd\n");
+
+        // Package managers rename the new file into place. It may speak another
+        // version of the internal protocol, so the running server must not use it.
+        let new = dir.path().join("new");
+        std::fs::copy("/bin/false", &new).unwrap();
+        std::fs::rename(&new, &quishd).unwrap();
+        for removed in [false, true] {
+            if removed {
+                std::fs::remove_file(&quishd).unwrap();
+            }
+            client.sibling().await;
+            let mut shell = client
+                .open(ChannelOpen::Shell {
+                    term: "xterm".into(),
+                    cols: 80,
+                    rows: 24,
+                })
+                .await;
+            let input = ChannelMessage::Data(b"exit 7\n".to_vec());
+            shell
+                .send_data(encode(&input).unwrap().into())
+                .await
+                .unwrap();
+            let mut received = BytesMut::new();
+            while let Some(chunk) = shell.recv_data().await.unwrap() {
+                received.put(chunk);
+            }
+            let status = encode(&ChannelMessage::ExitStatus(7)).unwrap();
+            assert!(received.ends_with(&status), "{received:?}");
+            let copy = client
+                .open(ChannelOpen::ReadFile {
+                    path: "/proc/version".into(),
+                })
+                .await;
+            let version = std::fs::read("/proc/version").unwrap();
+            expect_exit(copy, &version, 0).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn cancelling_a_forward_stops_its_pending_connection() {
     bounded(async {
         let server = super::lifecycle_server_with_args(&["--allow-forward"]);

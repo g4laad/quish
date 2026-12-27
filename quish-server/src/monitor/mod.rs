@@ -13,7 +13,6 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use base64::prelude::{BASE64_STANDARD, Engine};
@@ -69,8 +68,6 @@ pub fn run(cfg: Config) -> Result<()> {
     let sign_listener = UnixListener::bind(&sign_path).context("bind sign socket")?;
     spawn_sign_thread(sign_listener, identity.signer);
 
-    let exe = std::env::current_exe().context("current_exe")?;
-
     // Everything below needs the reactor (seqpacket listener registers with it).
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -83,8 +80,7 @@ pub fn run(cfg: Config) -> Result<()> {
         let mut interrupt = signal(SignalKind::interrupt())?;
 
         // Re-exec the worker with everything it needs.
-        let worker = Command::new(&exe)
-            .arg("--internal-worker")
+        let worker = sessions::own_program("--internal-worker")
             .env(ipc::ENV_CTRL_PATH, &ctrl_path)
             .env(ipc::ENV_SIGN_PATH, &sign_path)
             .env(ipc::ENV_LISTEN, cfg.listen.to_string())

@@ -138,8 +138,12 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    // The session helper must exec before touching tokio/tracing/rustls.
     let raw: Vec<String> = std::env::args().collect();
+    if raw.iter().any(|a| a.starts_with("--internal-")) {
+        // Linux named us after the `exe` link that started us.
+        nix::sys::prctl::set_name(c"quishd")?;
+    }
+    // The session helper must exec before touching tokio/tracing/rustls.
     if raw.iter().any(|a| a == "--internal-run-session") {
         return privdrop::run_session_helper();
     }

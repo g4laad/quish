@@ -15,7 +15,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -95,6 +95,10 @@ impl PrivsepServer {
     /// Like [`start`], but appends `extra` to the `quishd` argv (e.g.
     /// `--allow-forward`, which enables `-L` forwarding for the daemon).
     fn start_with_args(extra: &[&str]) -> PrivsepServer {
+        Self::start_from(Path::new(env!("CARGO_BIN_EXE_quishd")), extra)
+    }
+
+    fn start_from(quishd: &Path, extra: &[&str]) -> PrivsepServer {
         // Guardrail: privsep mode forks/chroots/setuids and requires root. The
         // real gate is `#[ignore]` + the container CMD; this just fails clearly
         // if someone runs the file directly on a non-root host.
@@ -104,16 +108,14 @@ impl PrivsepServer {
              (see dist/test/run-privsep-e2e.sh)"
         );
 
-        let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
-
         // Privsep mode: no --dev-insecure-user. The monitor binds and re-execs
         // the worker, which logs the resolved listen address on inherited
         // stdout (transport.rs), exactly like dev mode.
         let dir = private_dir();
-        let mut daemon = Command::new(&quishd);
+        let mut daemon = Command::new(quishd);
         if !extra.contains(&"--host-key") {
             let path = dir.path().join("host.der");
-            let provision = Command::new(&quishd)
+            let provision = Command::new(quishd)
                 .arg("--provision-host-key")
                 .arg(&path)
                 .output()
@@ -545,6 +547,10 @@ async fn reconnect_with_loss_and_1200_byte_udp_payloads_privsep() {
 
 fn lifecycle_server() -> PrivsepServer {
     PrivsepServer::start()
+}
+
+fn lifecycle_server_from(quishd: &Path) -> PrivsepServer {
+    PrivsepServer::start_from(quishd, &[])
 }
 
 fn lifecycle_server_with_args(args: &[&str]) -> PrivsepServer {

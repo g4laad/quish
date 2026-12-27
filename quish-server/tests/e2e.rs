@@ -100,11 +100,20 @@ impl DevServer {
     }
 
     fn listen(user: &str, extra_args: &[&str], home: &Path, listen: &str) -> DevServer {
-        let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
+        let quishd = Path::new(env!("CARGO_BIN_EXE_quishd"));
+        Self::launch(quishd, user, extra_args, home, listen)
+    }
 
+    fn launch(
+        quishd: &Path,
+        user: &str,
+        extra_args: &[&str],
+        home: &Path,
+        listen: &str,
+    ) -> DevServer {
         // quishd's tracing writer defaults to stdout (unlike the client, which
         // sets stderr), so the readiness line arrives on stdout.
-        let mut cmd = Command::new(&quishd);
+        let mut cmd = Command::new(quishd);
         cmd.args(["--listen", listen, "--dev-insecure-user", user])
             .args(extra_args)
             .env("HOME", home)
@@ -217,6 +226,11 @@ fn test_user() -> &'static str {
 
 fn lifecycle_server() -> DevServer {
     DevServer::start(test_user())
+}
+
+fn lifecycle_server_from(quishd: &Path) -> DevServer {
+    let home = fresh_temp_dir("quishd-home");
+    DevServer::launch(quishd, test_user(), &[], &home, "127.0.0.1:0")
 }
 
 fn lifecycle_server_with_args(args: &[&str]) -> DevServer {
