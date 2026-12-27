@@ -145,16 +145,9 @@ impl ForwardManager {
             warn!(%host, %port, "forward channel refused: destination not loopback-only");
             return send.finish().await.map_err(Into::into);
         }
+        info!(%host, %port, "forward channel connecting");
         // A `localhost` service may listen on only one address family.
-        let tcp = match TcpStream::connect(addrs.as_slice()).await {
-            Ok(s) => s,
-            Err(e) => {
-                send.stop_stream(h3::error::Code::H3_CONNECT_ERROR);
-                return Err(e).context("connecting to forward destination");
-            }
-        };
-        info!(%host, %port, "forward channel connected");
-        pump_forward(&mut send, reader, tcp).await
+        pump_forward(&mut send, reader, TcpStream::connect(addrs.as_slice())).await
     }
 
     /// Serve a `RemoteForwardListen` control channel: enforce the gate, bind a
@@ -234,17 +227,27 @@ impl ForwardManager {
             return send.finish().await.map_err(Into::into);
         };
         info!(%conn_ref, "remote-forward data channel paired");
-        pump_forward(&mut send, reader, tcp).await
+        pump_forward(&mut send, reader, std::future::ready(Ok(tcp))).await
     }
 }
+
 /// Symmetric byte pump for a forward channel: client channel frames ⇄ the
 /// server-side TCP stream, both directions carried as `ChannelMessage::Data`
 /// (no stderr/resize/exit). EOF closes only the corresponding write half;
 /// each direction must still make progress while the other is backpressured.
-async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStream) -> Result<()> {
-    let (mut tcp_read, mut tcp_write) = tcp.split();
+/// A client that leaves also cancels `connect`, which can otherwise take minutes.
+async fn pump_forward(
+    send: &mut SendHalf,
+    reader: FrameReader,
+    connect: impl Future<Output = io::Result<TcpStream>>,
+) -> Result<()> {
     let stream = &mut *send;
+    let mut error = h3::error::Code::H3_CONNECT_ERROR;
+    let code = &mut error;
     let result = with_stall_signal(reader, None, |mut frames, blocked| async move {
+        let mut tcp = connect.await.context("connecting to forward destination")?;
+        *code = h3::error::Code::H3_INTERNAL_ERROR;
+        let (mut tcp_read, mut tcp_write) = tcp.split();
         let input_closed = Notify::new();
         let to_tcp = async {
             let explicit_eof = loop {
@@ -308,7 +311,7 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
     .await;
     if result.is_err() {
         // Dropping a Quinn send half implicitly finishes it, hiding TCP errors.
-        send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+        send.stop_stream(error);
     }
     result
 }

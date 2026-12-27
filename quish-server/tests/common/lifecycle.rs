@@ -514,6 +514,42 @@ async fn expired_login_drains_existing_command_then_closes() {
 
 #[tokio::test]
 #[ignore]
+async fn cancelling_a_forward_stops_its_pending_connection() {
+    bounded(async {
+        let server = super::lifecycle_server_with_args(&["--allow-forward"]);
+        // Fill the accept queue, so that Linux ignores further connections.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(tcp) = timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
+            queued.push(tcp.unwrap());
+        }
+
+        let mut client = server.lifecycle_client().await;
+        client.sibling().await;
+        let pid = server.worker_pid();
+        let idle = fd_count(pid);
+        let mut stream = client
+            .open(ChannelOpen::Forward {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+            })
+            .await;
+        while fd_count(pid) == idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        while fd_count(pid) > idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn remote_forward_is_connection_scoped_and_releases_unpaired_sockets() {
     let server = super::lifecycle_server_with_args(&["--allow-remote-forward"]);
     bounded(async {
