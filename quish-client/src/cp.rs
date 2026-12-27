@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
@@ -148,6 +148,24 @@ pub(crate) fn resolve_remote_dst(dst: &str, src_name: &str) -> String {
     }
 }
 
+/// The name `local` gets inside a remote directory. Like `cp -r .`, `.` keeps its
+/// name and so copies its contents. Any other path without a final name (`..`)
+/// must not reach the server as is: it would leave the destination directory.
+fn source_name(local: &Path) -> Result<PathBuf> {
+    if let Some(name) = local.file_name() {
+        return Ok(name.into());
+    }
+    if local.components().all(|c| c == Component::CurDir) {
+        return Ok(local.into());
+    }
+    let real = local
+        .canonicalize()
+        .with_context(|| format!("resolving local source {local:?}"))?;
+    real.file_name()
+        .map(PathBuf::from)
+        .with_context(|| format!("{local:?} has no name to copy it under; name the destination"))
+}
+
 /// Last path segment of a remote (Unix-style) path, or `None` when empty (the
 /// path ends with '/' or is itself empty).
 fn remote_basename(remote: &str) -> Option<&str> {
@@ -255,24 +273,23 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             },
         ) => {
             // Local source must exist before any network I/O.
-            let (local, meta) = spawn_blocking(move || -> Result<_> {
+            let (local, meta, remote) = spawn_blocking(move || -> Result<_> {
                 let meta = local
                     .symlink_metadata()
                     .with_context(|| format!("cannot access local source {local:?}"))?;
-                Ok((local, meta))
+                let into_directory = remote.is_empty()
+                    || remote.ends_with('/')
+                    || matches!(remote.as_str(), "." | "..");
+                let remote = if into_directory {
+                    resolve_remote_dst(&remote, wire_path(&source_name(&local)?)?)
+                } else {
+                    remote
+                };
+                Ok((local, meta, remote))
             })
             .await??;
             let options = args.mux.resolve(&host, &cfg);
             let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
-            let remote = if remote.is_empty()
-                || remote.ends_with('/')
-                || matches!(remote.as_str(), "." | "..")
-            {
-                let base = local.file_name().map(Path::new).unwrap_or(&local);
-                resolve_remote_dst(&remote, wire_path(base)?)
-            } else {
-                remote
-            };
             mux::run(&target, identity.as_deref(), options, async |conn| {
                 if meta.is_dir() {
                     let root_mode = meta.permissions().mode() & 0o777;
@@ -1021,6 +1038,22 @@ mod tests {
     #[test]
     fn resolve_remote_dot() {
         assert_eq!(resolve_remote_dst(".", "f"), "./f");
+    }
+
+    #[test]
+    fn source_without_a_name_cannot_leave_the_remote_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        let name = |path: &Path| source_name(path).unwrap();
+        assert_eq!(name(&project.join("sub/..")), Path::new("project"));
+        assert_eq!(name(&project.join("sub/.")), Path::new("sub"));
+        assert_eq!(name(Path::new("missing/file")), Path::new("file"));
+        // The contents of the current directory, as with cp -r.
+        assert_eq!(name(Path::new(".")), Path::new("."));
+        for root in ["/", "/.."] {
+            assert!(source_name(Path::new(root)).is_err(), "{root}");
+        }
     }
 
     #[test]

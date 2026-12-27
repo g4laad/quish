@@ -458,6 +458,9 @@ quish cp user@host:/etc/hostname ./hostname     # download a file
 quish cp ./project user@host:project/           # upload a folder (recursive)
 ```
 
+With a destination directory, the source `..` arrives under the folder's real name,
+while `.` copies the contents of the current folder into the existing directory.
+
 Auth matches a shell login: password (or `QUISH_PASSWORD`), or `-i <key>` for pubkey.
 
 On a terminal, stderr shows bytes transferred, elapsed time and average bytes
