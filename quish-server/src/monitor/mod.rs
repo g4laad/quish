@@ -108,9 +108,11 @@ pub fn run(cfg: Config) -> Result<()> {
         let pid = process::Pid::from_child(&worker);
         let result = sessions.run_until(async {
             tokio::select! {
-                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime) => result,
+                // Terminal Ctrl-C also kills the worker. Prefer the clean exit.
+                biased;
                 _ = term.recv() => Ok(()),
                 _ = interrupt.recv() => Ok(()),
+                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime) => result,
             }
         }).await;
         // Closing control revokes all sessions. Let the worker send QUIC

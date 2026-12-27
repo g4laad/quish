@@ -651,9 +651,13 @@ async fn shared_exit_and_monitor_shutdown_reap_and_close_each_pam_session() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             if terminate_monitor {
-                while server.child.try_wait().unwrap().is_none() {
+                let status = loop {
+                    if let Some(status) = server.child.try_wait().unwrap() {
+                        break status;
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                };
+                assert!(status.success(), "requested shutdown failed: {status}");
             }
             assert_eq!(server.pam_events(), "open_session\nclose_session\n");
             drop(TcpListener::bind(("127.0.0.1", port)).unwrap());
@@ -687,9 +691,14 @@ async fn lifecycle_worker_loss_reaps_session_and_closes_pam() {
         )
         .unwrap();
         lifecycle::reaped(pid).await;
-        while server.child.try_wait().unwrap().is_none() {
+        let status = loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                break status;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        };
+        // systemd's Restart=on-failure ignores a zero exit.
+        assert_eq!(status.code(), Some(1));
         assert_eq!(server.pam_events(), "open_session\nclose_session\n");
     })
     .await;
@@ -795,6 +804,29 @@ fn local_forward_roundtrips_privsep() {
     drop(conn);
     let _ = client.kill();
     let _ = client.wait();
+}
+
+/// Resolving a hostname in the worker would trip seccomp and end every session.
+/// An arbitrary name is refused, and the same worker then forwards `localhost`.
+#[test]
+#[ignore]
+fn local_forward_hostnames_do_not_kill_the_worker_privsep() {
+    let echo_port = spawn_echo_server();
+    let server = PrivsepServer::start_with_args(&["--allow-forward"]);
+    let payload = b"quish-hostname-forward";
+    for (host, forwarded) in [("example.invalid", false), ("localhost", true)] {
+        let lport = free_local_port();
+        let spec = format!("{lport}:{host}:{echo_port}");
+        let mut client = spawn_forward_client(&server, &test_user(), &test_password(), &spec);
+        let mut conn = connect_retry(lport, Duration::from_secs(10));
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = conn.write_all(payload); // A refusal may already have closed it.
+        let mut got = vec![0u8; payload.len()];
+        let echoed = conn.read_exact(&mut got).is_ok() && got == payload;
+        let _ = client.kill();
+        let _ = client.wait();
+        assert_eq!(echoed, forwarded, "{host}");
+    }
 }
 
 #[tokio::test]

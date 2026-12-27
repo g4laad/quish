@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use quish_proto::{ChannelMessage, DataFrame};
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -127,10 +127,8 @@ impl ForwardManager {
 
     /// Serve a `Forward` channel: enforce the loopback-only egress policy, then
     /// bridge the H3 channel to a server-side TCP connection. The channel is closed
-    /// WITHOUT connecting when forwarding is disabled or the destination resolves to
-    /// any non-loopback address — the security check runs strictly before
-    /// `TcpStream::connect`, and we connect only to an address already verified
-    /// loopback (so a DNS rebind cannot slip a non-loopback address through).
+    /// WITHOUT connecting when forwarding is disabled or the destination is not
+    /// loopback (see [`loopback_addrs`]).
     pub(super) async fn connect(
         &self,
         mut send: SendHalf,
@@ -142,29 +140,20 @@ impl ForwardManager {
             warn!(%port, "forward channel refused: forwarding disabled");
             return send.finish().await.map_err(Into::into);
         }
-        // Resolve, then require EVERY returned address to be loopback.
-        let addrs: Vec<std::net::SocketAddr> =
-            match tokio::net::lookup_host((host.as_str(), port)).await {
-                Ok(it) => it.collect(),
-                Err(e) => {
-                    send.stop_stream(h3::error::Code::H3_CONNECT_ERROR);
-                    return Err(e).context("resolving forward destination");
-                }
-            };
-        if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
+        let addrs = loopback_addrs(&host, port);
+        if addrs.is_empty() {
             warn!(%host, %port, "forward channel refused: destination not loopback-only");
             return send.finish().await.map_err(Into::into);
         }
-        // Connect only to an address we have already checked is loopback.
-        let target = addrs[0];
-        let tcp = match TcpStream::connect(target).await {
+        // A `localhost` service may listen on only one address family.
+        let tcp = match TcpStream::connect(addrs.as_slice()).await {
             Ok(s) => s,
             Err(e) => {
                 send.stop_stream(h3::error::Code::H3_CONNECT_ERROR);
                 return Err(e).context("connecting to forward destination");
             }
         };
-        info!(%target, "forward channel connected");
+        info!(%host, %port, "forward channel connected");
         pump_forward(&mut send, reader, tcp).await
     }
 
@@ -186,27 +175,18 @@ impl ForwardManager {
             warn!(%port, "remote-forward listen refused: remote forwarding disabled");
             return send.finish().await.map_err(Into::into);
         }
-        // Resolve, then require the gate policy (loopback-only, unprivileged port).
-        let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((bind.as_str(), port)).await {
-            Ok(it) => it.collect(),
-            Err(e) => {
-                send.stop_stream(h3::error::Code::H3_CONNECT_ERROR);
-                return Err(e).context("resolving remote-forward listener");
-            }
-        };
-        if !remote_bind_allowed(port, &addrs) {
+        let Some(addr) = remote_bind_addr(&bind, port) else {
             warn!(%bind, %port, "remote-forward listen refused: non-loopback bind or privileged port");
             return send.finish().await.map_err(Into::into);
-        }
-        // Bind only an address already verified loopback + unprivileged.
-        let listener = match TcpListener::bind(addrs[0]).await {
+        };
+        let listener = match TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
                 send.stop_stream(h3::error::Code::H3_CONNECT_ERROR);
                 return Err(e).context("binding remote-forward listener");
             }
         };
-        info!(addr = %addrs[0], "remote-forward listener bound");
+        info!(%addr, "remote-forward listener bound");
 
         let pending = self.listener(conn_id);
         let stream = &mut send;
@@ -333,17 +313,32 @@ async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStre
     result
 }
 
-/// Whether a remote-forward bind request passes the gate's bind policy: the port
-/// must be unprivileged (>= 1024) and every resolved address must be loopback.
-/// Pure, so the policy is unit-testable without DNS or a real bind.
-fn remote_bind_allowed(port: u16, addrs: &[SocketAddr]) -> bool {
-    port >= 1024 && !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
+/// Loopback addresses named by `host`: `localhost` or a loopback IP literal.
+/// Anything else is empty (refused). Never call the system resolver here: it
+/// opens files, which the worker's seccomp filter answers by killing the process.
+fn loopback_addrs(host: &str, port: u16) -> Vec<SocketAddr> {
+    let ips = if host.eq_ignore_ascii_case("localhost") {
+        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+    } else {
+        Vec::from_iter(host.parse::<IpAddr>().ok().filter(IpAddr::is_loopback))
+    };
+    ips.into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
+}
+
+/// Listener address for a remote forward: loopback, on an unprivileged port.
+/// `localhost` binds 127.0.0.1.
+fn remote_bind_addr(bind: &str, port: u16) -> Option<SocketAddr> {
+    loopback_addrs(bind, port)
+        .into_iter()
+        .next()
+        .filter(|_| port >= 1024)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     async fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -409,60 +404,37 @@ mod tests {
         assert!(second.park(pair().await.0, deadline).is_some());
     }
 
-    fn sa(ip: IpAddr) -> SocketAddr {
-        SocketAddr::new(ip, 8080)
+    #[test]
+    fn only_loopback_literals_and_localhost_are_forwardable() {
+        let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let v6: SocketAddr = "[::1]:80".parse().unwrap();
+        assert_eq!(loopback_addrs("127.0.0.1", 80), [v4]);
+        assert_eq!(loopback_addrs("::1", 80), [v6]);
+        assert_eq!(loopback_addrs("LocalHost", 80), [v4, v6]);
+        for host in [
+            "",
+            "0.0.0.0",
+            "::",
+            "10.0.0.1",
+            "example.org",
+            "localhost.evil",
+        ] {
+            assert!(loopback_addrs(host, 80).is_empty(), "{host}");
+        }
     }
 
     #[test]
-    fn remote_bind_allows_loopback_unprivileged() {
-        assert!(remote_bind_allowed(
-            8080,
-            &[sa(IpAddr::V4(Ipv4Addr::LOCALHOST))]
-        ));
-        assert!(remote_bind_allowed(
-            1024,
-            &[sa(IpAddr::V6(Ipv6Addr::LOCALHOST))]
-        ));
-    }
-
-    #[test]
-    fn remote_bind_refuses_privileged_port() {
-        assert!(!remote_bind_allowed(
-            1023,
-            &[sa(IpAddr::V4(Ipv4Addr::LOCALHOST))]
-        ));
-        assert!(!remote_bind_allowed(
-            80,
-            &[sa(IpAddr::V4(Ipv4Addr::LOCALHOST))]
-        ));
-        assert!(!remote_bind_allowed(
-            0,
-            &[sa(IpAddr::V4(Ipv4Addr::LOCALHOST))]
-        ));
-    }
-
-    #[test]
-    fn remote_bind_refuses_non_loopback() {
-        assert!(!remote_bind_allowed(
-            8080,
-            &[sa(IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
-        ));
-        assert!(!remote_bind_allowed(
-            8080,
-            &[sa(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)))]
-        ));
-        // Any non-loopback address in the resolved set disqualifies the bind.
-        assert!(!remote_bind_allowed(
-            8080,
-            &[
-                sa(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                sa(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
-            ]
-        ));
-    }
-
-    #[test]
-    fn remote_bind_refuses_empty() {
-        assert!(!remote_bind_allowed(8080, &[]));
+    fn remote_bind_requires_loopback_and_unprivileged_port() {
+        for bind in ["127.0.0.1", "localhost"] {
+            assert_eq!(
+                remote_bind_addr(bind, 1024),
+                Some("127.0.0.1:1024".parse().unwrap())
+            );
+            for port in [0, 80, 1023] {
+                assert_eq!(remote_bind_addr(bind, port), None);
+            }
+        }
+        assert_eq!(remote_bind_addr("0.0.0.0", 8080), None);
+        assert_eq!(remote_bind_addr("example.org", 8080), None);
     }
 }

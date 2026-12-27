@@ -468,7 +468,8 @@ reach or expose `127.0.0.0/8` / `::1`, never a routable address.
 
 - **Local (`-L [bind:]lport:rhost:rport`)** — enabled by the server's
   `--allow-forward` (or `allow_forward = true`). Connections to the client's
-  local port tunnel to `rhost:rport` on the server.
+  local port tunnel to `rhost:rport` on the server. `rhost` must be `localhost`
+  or a loopback IP address; other hostnames are refused without a lookup.
 - **Remote (`-R [bind:]rport:lhost:lport`)** — enabled by the server's
   `--allow-remote-forward` (or `allow_remote_forward = true`). The server binds a
   loopback listener on `rport` (refusing non-loopback binds and ports `<1024`);

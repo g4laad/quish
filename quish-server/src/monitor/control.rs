@@ -61,7 +61,9 @@ pub(super) async fn serve_control(
             anyhow::bail!("worker exited before opening control channel");
         }
     };
-    control_loop(sock, registry, State::default(), lifetime).await
+    control_loop(sock, registry, State::default(), lifetime).await?;
+    // The worker never leaves by itself. Fail so the service manager restarts us.
+    anyhow::bail!("worker exited unexpectedly")
 }
 
 async fn reply(sock: &UnixSeqpacket, id: u64, response: Response) -> Result<()> {
@@ -225,7 +227,6 @@ async fn control_loop(
         }
     }
 
-    info!("worker control channel closed; monitor exiting");
     Ok(())
 }
 
