@@ -389,6 +389,37 @@ fn upload_writes_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+#[ignore]
+async fn refused_large_upload_reports_the_helper_status() {
+    lifecycle::bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        let caps = quish_proto::Capabilities::parse(["upload-end"].into_iter());
+        client.request.headers_mut().insert(
+            quish_proto::HEADER_CAPABILITIES,
+            caps.header().unwrap().parse().unwrap(),
+        );
+        let mut stream = client
+            .open(quish_proto::ChannelOpen::WriteFile {
+                path: "/nonexistent/dir/file".into(),
+                mode: 0o600,
+            })
+            .await;
+        // More than the helper's pipe holds. The server stops reading at some
+        // point, so a failed send is fine.
+        let data = quish_proto::ChannelMessage::Data(vec![7; 32 * 1024]);
+        let frame = bytes::Bytes::from(quish_proto::encode(&data).unwrap());
+        for _ in 0..16 {
+            if stream.send_data(frame.clone()).await.is_err() {
+                break;
+            }
+        }
+        lifecycle::expect_exit(stream, b"", 1).await;
+    })
+    .await;
+}
+
 #[test]
 #[ignore]
 fn cp_download_writes_into_directory() {

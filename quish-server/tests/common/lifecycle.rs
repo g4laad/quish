@@ -66,7 +66,7 @@ pub(super) type Channel = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>,
 pub(super) struct Client {
     pub(super) conn: quinn::Connection,
     requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    request: Request<()>,
+    pub(super) request: Request<()>,
 }
 
 fn pinned_endpoint(pin: &str) -> quinn::Endpoint {
