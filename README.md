@@ -99,7 +99,8 @@ executable. Builds without PAM also refuse locked accounts, whose password in
 password.** For one that only uses keys, run `usermod -p '*' USER`: it stays
 without a password but is no longer locked.
 
-Builds without PAM do not check account expiry. Remove the user's
+The shipped PAM policy admits only root while `/etc/nologin` exists. Builds
+without PAM check neither that file nor account expiry. Remove the user's
 `authorized_keys` or use `deny_users` to block a login there.
 
 A fully compromised worker still can't read the host key, forge an identity, or
@@ -550,7 +551,7 @@ status. Ctrl-C ends that wait.
 
 ## Deployment
 
-`dist/` ships a systemd unit, `pam.d/quish` (`pam_unix` auth/account plus the
+`dist/` ships a systemd unit, `pam.d/quish` (`pam_unix` auth/account, `pam_nologin` plus the
 `--features pam` session stack: `pam_limits`/`pam_loginuid`/`pam_env`/`pam_lastlog`),
 and a `sysusers.d` entry for the `quish` account.
 

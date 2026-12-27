@@ -2137,6 +2137,34 @@ fn locked_account_cannot_log_in_without_pam_privsep() {
     assert!(out.status.success(), "{out:?}");
 }
 
+#[test]
+#[ignore]
+fn etc_nologin_admits_only_root_privsep() {
+    struct Maintenance;
+    impl Drop for Maintenance {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file("/etc/nologin");
+        }
+    }
+    let server = PrivsepServer::start();
+    let key = TestKey::authorize();
+    let login = |user: &str, password: &str| {
+        let target = format!("{user}@{}", server.addr);
+        run_client(&server, &[&target, "true"], Some(password))
+    };
+    let (user, password) = (test_user(), test_password());
+
+    std::fs::write("/etc/nologin", "down for maintenance\n").unwrap();
+    let maintenance = Maintenance;
+    assert_login_refused(&login(&user, &password));
+    assert_login_refused(&key.login(&server));
+    let root = login("root", &root_password());
+    assert!(root.status.success(), "{root:?}");
+    drop(maintenance);
+    let out = login(&user, &password);
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// A failed session stage is how modules enforce limits such as `maxlogins`.
 /// File transfers open no session and stay available.
 #[test]

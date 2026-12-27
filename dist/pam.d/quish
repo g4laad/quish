@@ -4,6 +4,9 @@
 # the auth registry, so pam_unix's built-in random delay is both redundant and
 # would leak timing variance the registry works to erase. Leave it off.
 auth       required   pam_unix.so nodelay
+# `pam_nologin`: while /etc/nologin exists, only root may log in or start a
+# shell or command.
+account    required   pam_nologin.so
 account    required   pam_unix.so
 
 # Session stage (plan 022): run when quish opens a login session around a shell.
