@@ -49,7 +49,8 @@ impl SigningService {
     fn serve(&mut self, mut stream: UnixStream) -> anyhow::Result<()> {
         ipc::sign_write(&mut stream, &u16::from(self.signer.scheme()))?;
         while let Some(req) = ipc::sign_read::<SignRequest>(&mut stream)? {
-            ipc::sign_write(&mut stream, &self.sign(&req.message))?;
+            let packet: ipc::Packet<_> = (req.id, self.sign(&req.message));
+            ipc::sign_write(&mut stream, &packet)?;
         }
         Ok(())
     }

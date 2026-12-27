@@ -79,7 +79,8 @@ pub fn run() -> Result<()> {
         );
 
         // TLS with the signing proxy (host key stays in the monitor).
-        let proxy = ProxySigningKey::new(sign_stream, scheme)?;
+        let mut proxy = ProxySigningKey::new(sign_stream, scheme)?;
+        let signing_lost = proxy.lost.take().context("no signing thread")?;
         let certified = CertifiedKey::new(vec![cert_der], Arc::new(proxy));
         let sc = crate::transport::server_config(certified)?;
         let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
@@ -91,6 +92,13 @@ pub fn run() -> Result<()> {
         let backend = Arc::new(crate::transport::Backend::Privsep { client: client.clone() });
         tokio::select! {
             result = crate::transport::run(endpoint.clone(), path, backend, max_auth_fails, forwards) => result,
+            // Without it no handshake can succeed. Exit so that the service
+            // manager restarts us, instead of refusing every new connection.
+            _ = signing_lost => {
+                endpoint.close(0u32.into(), b"server restarting");
+                let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+                bail!("lost the host-key signing channel")
+            }
             _ = client.outgoing.closed() => {
                 endpoint.close(0u32.into(), b"monitor disconnected");
                 let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;

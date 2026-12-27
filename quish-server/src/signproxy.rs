@@ -5,6 +5,7 @@
 //! dedicated thread owns the socket and a std channel bridges to it.
 
 use std::fmt;
+use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use rustls::sign::{Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
+use tokio::sync::oneshot;
 
 use crate::ipc::{self, SignRequest, SignResponse};
 
@@ -33,6 +35,8 @@ pub struct ProxySigningKey {
     jobs: mpsc::Sender<Job>,
     scheme: SignatureScheme,
     timeout: Duration,
+    /// Resolves once the channel to the monitor is beyond repair.
+    pub lost: Option<oneshot::Receiver<()>>,
 }
 
 impl fmt::Debug for ProxySigningKey {
@@ -86,9 +90,13 @@ impl ProxySigningKey {
         );
 
         let (tx, rx) = mpsc::channel::<Job>();
+        let (alive, lost) = oneshot::channel();
         std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                match sign_once(&mut stream, job.message) {
+            // Dropped with this thread.
+            let _alive: oneshot::Sender<()> = alive;
+            for id in 0.. {
+                let Ok(job) = rx.recv() else { return };
+                match sign_once(&mut stream, id, job.message) {
                     SignOutcome::Signed(sig) => {
                         let _ = job.reply.send(Some(sig));
                     }
@@ -96,8 +104,7 @@ impl ProxySigningKey {
                         let _ = job.reply.send(None);
                     }
                     SignOutcome::Broken => {
-                        // Stream may be desynced; stop. Future `sign()` calls get
-                        // `jobs.send` errors -> a clean "signing thread gone".
+                        // Tell the worker, which cannot reconnect from its chroot.
                         let _ = job.reply.send(None);
                         return;
                     }
@@ -108,6 +115,7 @@ impl ProxySigningKey {
             jobs: tx,
             scheme,
             timeout,
+            lost: Some(lost),
         })
     }
 }
@@ -116,23 +124,43 @@ impl ProxySigningKey {
 enum SignOutcome {
     /// Monitor returned a signature.
     Signed(Vec<u8>),
-    /// Monitor cleanly refused (`SignResponse::Failed`). The channel is still
-    /// in sync; keep serving future jobs.
+    /// The monitor refused or did not answer in time. The channel is still in
+    /// sync; keep serving future jobs.
     Refused,
-    /// I/O error, timeout, or unexpected EOF. The stream may be desynced, so the
-    /// signing thread must stop rather than risk reading a stale reply for the
-    /// next job.
+    /// I/O error, unexpected EOF or a partial message. The stream may be
+    /// desynced, so the signing thread must stop.
     Broken,
 }
 
-fn sign_once(stream: &mut UnixStream, message: Vec<u8>) -> SignOutcome {
-    if ipc::sign_write(stream, &SignRequest { message }).is_err() {
+fn sign_once(stream: &mut UnixStream, id: u64, message: Vec<u8>) -> SignOutcome {
+    if ipc::sign_write(stream, &SignRequest { id, message }).is_err() {
         return SignOutcome::Broken;
     }
-    match ipc::sign_read::<SignResponse>(stream) {
-        Ok(Some(SignResponse::Signature(sig))) => SignOutcome::Signed(sig),
-        Ok(Some(SignResponse::Failed)) => SignOutcome::Refused,
-        Ok(None) | Err(_) => SignOutcome::Broken,
+    loop {
+        // A timeout before the first byte leaves the stream in sync.
+        let mut first = [0];
+        match stream.read(&mut first) {
+            Ok(1) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                tracing::warn!("the monitor did not sign a handshake in time");
+                return SignOutcome::Refused;
+            }
+            _ => return SignOutcome::Broken,
+        }
+        let mut reply = first.as_slice().chain(&mut *stream);
+        return match ipc::sign_read::<ipc::Packet<SignResponse>>(&mut reply) {
+            // Late answer to a request that timed out.
+            Ok(Some((late, _))) if late < id => continue,
+            Ok(Some((_, SignResponse::Signature(sig)))) => SignOutcome::Signed(sig),
+            Ok(Some((_, SignResponse::Failed))) => SignOutcome::Refused,
+            Ok(None) | Err(_) => SignOutcome::Broken,
+        };
     }
 }
 
@@ -232,5 +260,36 @@ mod tests {
             "sign should return promptly, not hang"
         );
         assert!(format!("{err}").contains("signing failed"));
+    }
+
+    #[test]
+    fn late_reply_is_skipped_and_only_a_closed_channel_is_lost() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ipc::sign_write(&mut theirs, &u16::from(ECDSA_NISTP384_SHA384)).unwrap();
+        let mut key =
+            ProxySigningKey::with_timeout(ours, ECDSA_NISTP384_SHA384, Duration::from_millis(150))
+                .unwrap();
+        let mut lost = key.lost.take().unwrap();
+        let signer = key.choose_scheme(&[ECDSA_NISTP384_SHA384]).unwrap();
+        signer.sign(b"slow").unwrap_err();
+
+        let mut answer = |signature: &[u8]| {
+            let request = ipc::sign_read::<SignRequest>(&mut theirs).unwrap().unwrap();
+            let response = SignResponse::Signature(signature.to_vec());
+            ipc::sign_write(&mut theirs, &(request.id, response)).unwrap();
+        };
+        answer(b"late");
+        std::thread::scope(|scope| {
+            scope.spawn(|| answer(b"current"));
+            assert_eq!(signer.sign(b"next").unwrap(), b"current");
+        });
+        assert!(
+            lost.try_recv()
+                .is_err_and(|e| e == oneshot::error::TryRecvError::Empty)
+        );
+
+        drop(theirs);
+        signer.sign(b"gone").unwrap_err();
+        assert!(lost.blocking_recv().is_err());
     }
 }

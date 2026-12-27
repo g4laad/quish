@@ -7,7 +7,8 @@
 //!   * **signing** — a blocking `std::os::unix::net::UnixStream`; the worker's
 //!     rustls cert resolver proxies each handshake signature here so the host key
 //!     never leaves the monitor. The monitor announces its fixed TLS signature
-//!     scheme (`u16`) once, then handles [`SignRequest`]/[`SignResponse`] pairs.
+//!     scheme (`u16`) once, then answers each [`SignRequest`] with a
+//!     `Packet<SignResponse>`.
 //!     All messages are length-prefixed (SOCK_STREAM has no message boundaries).
 
 use std::io::{IoSlice, IoSliceMut, Read, Write};
@@ -274,6 +275,8 @@ pub enum Response {
 /// pinned at startup. The worker does not get to choose the scheme (or send one).
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub struct SignRequest {
+    /// Returned with the response, so a late one cannot answer a later request.
+    pub id: u64,
     pub message: Vec<u8>,
 }
 
