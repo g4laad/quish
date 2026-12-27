@@ -473,7 +473,9 @@ Copies publish **one file at a time**, not a whole directory tree. Recursive
 uploads visit names in sorted order, parents before children. A later directory
 read error or a name that cannot be sent as UTF-8 stops the copy without undoing
 earlier files. For a single local file with a non-UTF-8 name, specify an explicit
-UTF-8 remote filename.
+UTF-8 remote filename. New remote folders take the source folder's mode subject to
+umask, but always give their owner full access, so that read-only folders can be
+filled. Set a stricter mode after the copy if you need one.
 
 Replacement requires write and search permission on the destination directory. It changes
 the inode: existing hard links and open descriptors still refer to the old file.

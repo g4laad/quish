@@ -582,12 +582,13 @@ async fn upload_one(
     Ok(remote_status("upload", remote, code))
 }
 
-/// Create the single remote directory `remote` (mode `& 0o777`); the client
-/// creates parents first, so this never needs `mkdir -p`.
+/// Create the single remote directory `remote`; the client creates parents
+/// first, so this never needs `mkdir -p`. The owner always gets full access:
+/// a copy of a read-only directory must still accept its own entries.
 async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32) -> Result<i32> {
     let open = ChannelOpen::MkDir {
         path: remote.to_string(),
-        mode,
+        mode: mode | 0o700,
     };
     let context = || format!("remote mkdir {remote:?}");
     let (mut writer, mut reader, _) = conn.open_channel(&open).await.with_context(context)?;
@@ -942,6 +943,71 @@ mod tests {
             assert!(entry.dir_mode.is_none());
         }
         assert!(walk.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_only_directories_stay_writable_while_their_contents_upload() {
+        use quish_client::{Admission, Channel, local};
+        use tokio::{net::UnixStream, time::Instant};
+
+        /// Accepts every operation and records what it was asked to open.
+        struct Server {
+            opened: std::sync::Mutex<Vec<ChannelOpen>>,
+            admission: Admission,
+        }
+        impl Connection for Server {
+            async fn open_channel(&self, open: &ChannelOpen) -> Result<Channel> {
+                self.opened.lock().unwrap().push(open.clone());
+                let (client, server) = UnixStream::pair()?;
+                tokio::spawn(async move {
+                    let (mut writer, mut reader, _) = local::channel(server, Default::default());
+                    while reader.next().await?.is_some() {}
+                    writer.send(&ChannelMessage::ExitStatus(0)).await?;
+                    writer.finish().await
+                });
+                Ok(local::channel(client, Default::default()))
+            }
+            async fn closed(&self) {
+                std::future::pending().await
+            }
+            fn admission(&self) -> &Admission {
+                &self.admission
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("file"), b"data").unwrap();
+        chmod(&sub.join("file"), 0o444);
+        chmod(&sub, 0o555);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let server = Server {
+            opened: Default::default(),
+            admission: Admission::new(deadline, deadline),
+        };
+        let mut progress = Progress::new(true);
+        let result = upload_tree(&server, dir.path().into(), "dst", 0o555, &mut progress).await;
+        chmod(&sub, 0o755);
+        assert_eq!(result.unwrap(), 0);
+        let directory = |path: &str| ChannelOpen::MkDir {
+            path: path.into(),
+            mode: 0o755,
+        };
+        assert_eq!(
+            server.opened.into_inner().unwrap(),
+            [
+                directory("dst"),
+                directory("dst/sub"),
+                ChannelOpen::WriteFile {
+                    path: "dst/sub/file".into(),
+                    mode: 0o444,
+                },
+            ]
+        );
     }
 
     #[test]
