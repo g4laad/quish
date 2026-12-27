@@ -15,7 +15,7 @@ use rustix::process::{self, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptio
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::ipc;
+use crate::ipc::{self, Request};
 use crate::registered_fd::RegisteredFd;
 
 /// Observe exit without reaping: the unreaped leader reserves the numeric pid
@@ -161,6 +161,13 @@ pub(super) struct Streams {
 }
 
 impl Program {
+    pub(super) fn configure<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+        match self {
+            Self::Shell { term } => cmd.env(ipc::ENV_SESS_TERM, term),
+            Self::Exec { command } => cmd.env(ipc::ENV_SESS_COMMAND, command),
+        }
+    }
+
     pub(super) fn streams(&self, uid: u32) -> Result<Streams> {
         match self {
             Self::Shell { .. } => {
@@ -197,6 +204,40 @@ impl Program {
             }
         }
     }
+}
+
+/// Dev mode: serve a spawn request as the current user, without PAM. Uses the
+/// production helpers, which have no privileges to drop here.
+pub(crate) fn spawn_local(request: Request) -> Result<(Child, Vec<OwnedFd>)> {
+    let mut user = User::from_uid(nix::unistd::geteuid())?.context("no account for this user")?;
+    if let Some(home) = std::env::var_os("HOME") {
+        user.dir = home.into();
+    }
+    if let Some(shell) = std::env::var_os("SHELL") {
+        user.shell = shell.into();
+    }
+    let program = match request {
+        Request::SpawnShell { term, .. } => Program::Shell { term },
+        Request::SpawnExec { command, .. } => Program::Exec { command },
+        Request::SpawnTransfer { path, .. } => return spawn_transfer(&user, &path),
+        Request::SpawnTransferWrite { path, mode, .. } => {
+            return spawn_transfer_write(&user, &path, mode);
+        }
+        Request::SpawnMkdir { path, mode, .. } => return spawn_mkdir(&user, &path, mode),
+        _ => anyhow::bail!("not a spawn request"),
+    };
+    let Streams { child, tty, worker } = program.streams(user.uid.as_raw())?;
+    let [stdin, stdout, stderr] = child;
+    let mut cmd = session_command(&user);
+    program
+        .configure(&mut cmd)
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr);
+    if let Some(tty) = tty {
+        cmd.env(ipc::ENV_SESS_TTY, tty);
+    }
+    Ok((cmd.spawn().context("spawn session")?, worker))
 }
 
 /// Spawn a transfer helper for `user` that opens `path` (as the user) and copies

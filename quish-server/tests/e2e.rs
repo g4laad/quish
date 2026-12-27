@@ -235,6 +235,20 @@ impl DevServer {
     fn worker_pid(&self) -> u32 {
         self.child.id()
     }
+
+    /// Whether one of the server's helper processes has `path` open.
+    fn has_open(&self, path: &Path) -> bool {
+        std::fs::read_dir(format!("/proc/{}/task", self.child.id()))
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
+            .flat_map(|pids| pids.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .filter_map(|pid| std::fs::read_dir(format!("/proc/{pid}/fd")).ok())
+            .flatten()
+            .any(|fd| {
+                fd.and_then(|fd| std::fs::read_link(fd.path()))
+                    .is_ok_and(|open| open == path)
+            })
+    }
 }
 
 /// Run the release test executable under `TOKIO_WORKER_THREADS=1 strace -f
@@ -282,12 +296,7 @@ async fn cancelling_slow_sink_closes_file_without_stalling_sibling() {
                 path: file.path().to_str().unwrap().into(),
             })
             .await;
-        let fds = format!("/proc/{}/fd", server.worker_pid());
-        let open = || {
-            std::fs::read_dir(&fds).unwrap().any(|entry| {
-                std::fs::read_link(entry.unwrap().path()).is_ok_and(|p| p == file.path())
-            })
-        };
+        let open = || server.has_open(file.path());
         assert!(stream.recv_data().await.unwrap().is_some());
         assert!(open());
         let start = Instant::now();

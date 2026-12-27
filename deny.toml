@@ -32,11 +32,7 @@ wildcards = "deny"
 # Only these incompatible transitive versions may coexist. Revisit when their
 # parents update; cargo-deny warns when an entry no longer matches.
 skip = [
-    { crate = "bitflags@1.3.2", reason = "portable-pty and pam-client require bitflags 1" },
-    { crate = "nix@0.28.0", reason = "portable-pty requires nix 0.28" },
-    { crate = "cfg_aliases@0.1.1", reason = "build dependency of nix 0.28" },
-    { crate = "thiserror@1.0.69", reason = "portable-pty uses filedescriptor with thiserror 1" },
-    { crate = "thiserror-impl@1.0.69", reason = "exact proc-macro companion of thiserror 1" },
+    { crate = "bitflags@1.3.2", reason = "pam-client requires bitflags 1" },
     { crate = "rustc-hash@1.1.0", reason = "pam-sys builds with bindgen 0.69" },
     { crate = "shlex@1.3.0", reason = "pam-sys builds with bindgen 0.69" },
     { crate = "syn@1.0.109", reason = "pam-client uses enum-repr with syn 1" },

@@ -1,16 +1,13 @@
 //! Exec channels keep accepting signals after negotiated stdin EOF.
 use super::{
-    FrameReader, Frames, Output, Resources, SendHalf, Session, descriptor, drain_output,
-    with_terminal, write_bytes,
+    FrameReader, Frames, Output, Resources, SendHalf, descriptor, drain_output, with_terminal,
+    write_bytes,
 };
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
 use anyhow::{Context, Result};
 use quish_proto::ChannelMessage;
 use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
-use std::process::Stdio;
 
 pub(super) async fn run(
     resources: Resources<'_>,
@@ -19,12 +16,11 @@ pub(super) async fn run(
     command: String,
     stdin_eof: bool,
 ) -> Result<i32> {
-    let (session, [stdin, stdout, stderr]) = match resources {
-        Resources::Local => local(command)?,
-        Resources::Monitor { client, grant } => {
-            client.spawn(Request::SpawnExec { grant, command }).await?
-        }
+    let request = Request::SpawnExec {
+        grant: resources.grant,
+        command,
     };
+    let (session, [stdin, stdout, stderr]) = resources.spawn(request).await?;
     let stream = tokio::sync::Mutex::new(send);
     let signals = Some(session.signals.clone());
     with_terminal(reader, &stream, signals, |frames| async {
@@ -37,26 +33,6 @@ pub(super) async fn run(
         session.complete(input, output).await
     })
     .await
-}
-
-fn local(command: String) -> Result<(Session, [OwnedFd; 3])> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = std::process::Command::new(shell)
-        .arg("-c")
-        .arg(command)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning exec")?;
-    let session = Session::local(child.id());
-    let pipes = [
-        child.stdin.take().context("piped stdin")?.into(),
-        child.stdout.take().context("piped stdout")?.into(),
-        child.stderr.take().context("piped stderr")?.into(),
-    ];
-    Ok((session, pipes))
 }
 
 async fn pump_input(mut frames: Frames, fd: RegisteredFd, stdin_eof: bool) -> Result<()> {

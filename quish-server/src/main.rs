@@ -283,6 +283,7 @@ fn run_dev(
     oidc: Option<quish_auth::oidc::OidcConfig>,
 ) -> anyhow::Result<()> {
     use quish_auth::totp::{Secret, TotpBackend, Verifier};
+    nofile::raise();
     let mut password: Box<dyn AuthBackend> = Box::new(DevInsecureBackend::new(dev_user));
     let mut pubkey: Box<dyn AuthBackend> = Box::new(PubkeyBackend::new(authorized_keys_path()?));
     if let Some(record) = dev_totp_secret {

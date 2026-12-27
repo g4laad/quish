@@ -14,6 +14,7 @@ mod forward;
 mod shell;
 mod transfer;
 
+use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
 use crate::worker::MonitorClient;
 use anyhow::{Context, Result};
@@ -41,14 +42,24 @@ fn spawn_arg_ok(len: usize) -> bool {
     len <= MAX_SPAWN_ARG_LEN
 }
 
-/// The dev server provides local resources. Workers only request descriptors;
-/// the monitor resolves the authenticated identity from the connection ID.
-enum Resources<'a> {
-    Local,
-    Monitor {
-        client: &'a Arc<MonitorClient>,
-        grant: crate::ipc::Grant,
-    },
+/// Where sessions come from: the monitor, or this process in dev mode.
+struct Resources<'a> {
+    client: Option<&'a Arc<MonitorClient>>,
+    grant: crate::ipc::Grant,
+}
+
+impl Resources<'_> {
+    async fn spawn<const N: usize>(&self, request: Request) -> Result<(Session, [OwnedFd; N])> {
+        if let Some(client) = self.client {
+            return client.spawn(request).await;
+        }
+        let (child, fds) = crate::monitor::spawn_local(request)?;
+        let session = Session::local(child.id());
+        let fds = fds
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("wrong session fd count"))?;
+        Ok((session, fds))
+    }
 }
 
 async fn expired(mut send: SendHalf) -> Result<()> {
@@ -72,10 +83,11 @@ pub(crate) async fn serve(
 ) -> Result<()> {
     use crate::transport::{Admission, Backend};
     let conn_id = grant.conn_id;
-    let resources = match backend {
-        Backend::Dev { .. } => Resources::Local,
-        Backend::Privsep { client } => Resources::Monitor { client, grant },
+    let client = match backend {
+        Backend::Dev { .. } => None,
+        Backend::Privsep { client } => Some(client),
     };
+    let resources = Resources { client, grant };
     let (send, recv) = stream.split();
     let mut reader = FrameReader::new(recv);
 
@@ -118,9 +130,9 @@ pub(crate) async fn serve(
         ChannelOpen::Forward { .. }
             | ChannelOpen::RemoteForwardListen { .. }
             | ChannelOpen::RemoteForwardData { .. }
-    ) && let Resources::Monitor { client, grant } = &resources
+    ) && let Some(client) = client
     {
-        match client.admit(*grant).await? {
+        match client.admit(grant).await? {
             Admission::Denied => anyhow::bail!("forward admission denied"),
             Admission::Expired => return expired(send).await,
             Admission::Allowed if deadline.expired() => return expired(send).await,
@@ -534,27 +546,6 @@ async fn read_frames(
         if sent.is_err() {
             break;
         }
-    }
-    Ok(())
-}
-
-fn read_loop(mut reader: impl Read, tx: mpsc::Sender<Vec<u8>>) -> io::Result<()> {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => tx
-                .blocking_send(buf[..n].to_vec())
-                .map_err(|_| io::ErrorKind::BrokenPipe)?,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-async fn drain_chunks(mut send: Output<'_, '_>, mut chunks: mpsc::Receiver<Vec<u8>>) -> Result<()> {
-    while let Some(bytes) = chunks.recv().await {
-        send.write(DataFrame::Data(&bytes).encode()?).await?;
     }
     Ok(())
 }

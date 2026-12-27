@@ -57,12 +57,8 @@ pub(super) struct Opening {
 
 pub(super) fn open(user: &User, program: &Program, peer: IpAddr) -> Result<Opening> {
     let (ours, theirs) = UnixSeqpacket::pair().context("login helper socket")?;
-    let mut cmd = helper_command("--internal-login-session", user);
-    match program {
-        Program::Shell { term } => cmd.env(ipc::ENV_SESS_TERM, term),
-        Program::Exec { command } => cmd.env(ipc::ENV_SESS_COMMAND, command),
-    };
-    let child = cmd
+    let child = program
+        .configure(&mut helper_command("--internal-login-session", user))
         .env(ipc::ENV_SESS_RHOST, peer.to_string())
         .stdin(OwnedFd::from(theirs))
         // A terminal's Ctrl-C must not kill it before it closes PAM.

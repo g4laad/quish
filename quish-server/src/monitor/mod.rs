@@ -26,7 +26,7 @@ use control::serve_control;
 use identity::{build_registry, host_identity};
 pub(crate) use identity::{generate_identity, provision};
 pub(crate) use login::run_login_helper;
-pub(crate) use sessions::supervise_child;
+pub(crate) use sessions::{spawn_local, supervise_child};
 use signing::spawn_sign_thread;
 
 /// Monitor configuration, from CLI/args.

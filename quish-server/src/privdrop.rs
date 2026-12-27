@@ -41,6 +41,10 @@ pub(crate) fn session_user(name: &str, uid: Uid) -> Result<User> {
 }
 
 fn drop_to_session(user: &str, uid: Uid, gid: Gid) -> Result<()> {
+    let current = nix::unistd::geteuid();
+    if !current.is_root() && current == uid {
+        return Ok(()); // Dev mode: already this user, with nothing to drop.
+    }
     let cuser = CString::new(user).context("user cstring")?;
     initgroups(&cuser, gid).context("initgroups")?;
     // initgroups is name-based. Reject replacement during PAM or re-exec
@@ -271,7 +275,10 @@ pub fn run_session_helper() -> Result<()> {
     let user = ipc::env(ipc::ENV_SESS_USER)?;
     let home = ipc::env(ipc::ENV_SESS_HOME)?;
     let shell = ipc::env(ipc::ENV_SESS_SHELL)?;
-    let term = std::env::var(ipc::ENV_SESS_TERM).unwrap_or_else(|_| "xterm".into());
+    let term = std::env::var(ipc::ENV_SESS_TERM)
+        .ok()
+        .filter(|term| !term.is_empty())
+        .unwrap_or_else(|| "xterm".into());
     let command = std::env::var(ipc::ENV_SESS_COMMAND).ok();
 
     // Exec channels have no controlling TTY, but still become a session/group

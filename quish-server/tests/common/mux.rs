@@ -679,11 +679,7 @@ async fn shared_pty_exec_and_forwards_survive_a_stalled_copy() {
 
         exec_after_eof(home).await;
 
-        let source_open = || {
-            fs::read_dir(format!("/proc/{}/fd", server.worker_pid()))
-                .unwrap()
-                .any(|e| fs::read_link(e.unwrap().path()).is_ok_and(|p| p == source))
-        };
+        let source_open = || server.has_open(&source);
         assert!(source_open(), "download did not stay backpressured");
         copy.kill().await.unwrap();
         while source_open() {
