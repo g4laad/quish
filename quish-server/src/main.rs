@@ -182,6 +182,7 @@ fn main() -> anyhow::Result<()> {
         .path
         .or(file.path)
         .unwrap_or_else(|| quish_proto::DEFAULT_PATH.to_string());
+    config::check_path(&path)?;
     let host_key = args.host_key.or(file.host_key);
     let max_auth_fails = args
         .max_auth_fails

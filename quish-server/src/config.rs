@@ -75,6 +75,19 @@ impl FileConfig {
     }
 }
 
+/// Refuse a secret path that no request can match.
+pub fn check_path(path: &str) -> Result<()> {
+    let matches = path.starts_with('/')
+        && path
+            .parse::<http::uri::PathAndQuery>()
+            .is_ok_and(|parsed| parsed.as_str() == path && parsed.query().is_none());
+    anyhow::ensure!(
+        matches,
+        "path {path:?} must start with '/' and be a plain URL path"
+    );
+    Ok(())
+}
+
 /// The `[oidc]` config table. Converted into [`quish_auth::oidc::OidcConfig`]
 /// via [`OidcConfig::into_backend`], applying the built-in claim/age defaults.
 #[derive(Debug, Deserialize)]
@@ -121,6 +134,16 @@ impl OidcConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_paths_that_a_request_can_match_are_accepted() {
+        for path in ["/", "/quish", "/a/b-c_~", "/caf%C3%A9"] {
+            check_path(path).unwrap();
+        }
+        for path in ["", "quish", "/a?b", "/a#b", "/a b", "https://host/a", "*"] {
+            assert!(check_path(path).is_err(), "{path}");
+        }
+    }
 
     /// The packaged service starts from this file alone, without flags.
     #[test]
