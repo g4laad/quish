@@ -271,7 +271,11 @@ pub(crate) async fn run(
     let (mut lease, generation, lease_id, lifetime) = timeout(STARTUP, async {
         let mut lease = acquire(&runtime, &id, mode, target, &method, identity, persist).await?;
         wire::send(&mut lease, &Request::Attach(id.clone())).await?;
-        match wire::recv(&mut lease).await? {
+        // Another process may have started this master, and sees why it failed.
+        match wire::recv(&mut lease)
+            .await
+            .context("the shared login ended before accepting this command; run it again")?
+        {
             Reply::Attached(generation, lease_id, lifetime) => {
                 Ok((lease, generation, lease_id, lifetime))
             }
@@ -413,7 +417,10 @@ async fn acquire(
         if let Some(stream) = runtime.connect(id).await? {
             return Ok(stream);
         }
-        ensure!(runtime.try_lock(id)?.is_none(), "master startup failed");
+        ensure!(
+            runtime.try_lock(id)?.is_none(),
+            "another quish could not start the shared login; run this again to see why"
+        );
     }
 }
 

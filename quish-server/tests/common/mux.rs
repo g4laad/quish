@@ -146,6 +146,38 @@ async fn wait_for_unlink(home: &Path) {
     }
 }
 
+/// A shared login must explain a failure as fully as a direct one. A changed
+/// host key above all: it can mean an interception.
+#[test]
+#[ignore]
+fn shared_startup_reports_the_same_error_as_a_direct_login() {
+    let home = private_home();
+    let home = home.path();
+    let server = DevServer::start("testuser");
+    server.seed_pin(home);
+    let failure = |user: &str, sharing| {
+        let target = format!("{user}@{}", server.addr);
+        let args = ["--control-master", sharing, &target, "true"];
+        let output = client(home).args(args).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let direct = failure("stranger", "no");
+    assert!(direct.contains("authentication failed"), "{direct}");
+    assert_eq!(failure("stranger", "auto"), direct);
+
+    let known_hosts = home.join(".config/quish/known_hosts");
+    let pins = std::fs::read_to_string(&known_hosts).unwrap();
+    std::fs::write(
+        &known_hosts,
+        pins.replace(&server.fingerprint, &"0".repeat(64)),
+    )
+    .unwrap();
+    let direct = failure("testuser", "no");
+    assert!(direct.contains("host key mismatch"), "{direct}");
+    assert_eq!(failure("testuser", "auto"), direct);
+}
+
 #[tokio::test]
 #[ignore]
 async fn idle_forward_survives_persist_and_stop_serializes_attachment() {

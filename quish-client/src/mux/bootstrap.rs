@@ -17,6 +17,9 @@ use std::{
 use tokio::{net::UnixStream, time::timeout};
 use zeroize::Zeroizing;
 
+/// In characters. Keeps an error that quotes the peer within one frame.
+const MAX_REASON: usize = 8 * 1024;
+
 #[derive(Serialize, Deserialize)]
 struct Start<T, M> {
     target: T,
@@ -30,6 +33,8 @@ enum Prompt {
     Secret,
     Challenge(quish_proto::Prompt),
     Ready,
+    /// Why there will be no shared login. The master has no other way to say so.
+    Failed(String),
 }
 
 pub(super) async fn start(
@@ -78,7 +83,7 @@ pub(super) async fn start(
     loop {
         let prompt = wire::recv(&mut socket)
             .await
-            .context("master startup failed; check host trust, credentials and account")?;
+            .context("master exited during startup without giving a reason")?;
         let reply = match prompt {
             Prompt::Approve(host, fp) => {
                 Zeroizing::new(vec![u8::from(crate::connect::prompt_accept(&host, &fp))])
@@ -88,6 +93,7 @@ pub(super) async fn start(
                 Zeroizing::new(crate::connection::read_prompt(&prompt)?.into_bytes())
             }
             Prompt::Ready => return Ok(socket),
+            Prompt::Failed(error) => bail!(error),
         };
         wire::write(&mut socket, &reply).await?;
     }
@@ -107,12 +113,24 @@ fn read(socket: &mut Socket) -> Result<Zeroizing<Vec<u8>>> {
     socket.read_exact(&mut body)?;
     Ok(body)
 }
-fn prompt(request: Prompt) -> Result<Zeroizing<Vec<u8>>> {
-    let mut socket = private_socket()?;
-    let body = wire::encode(&request)?;
+fn write(socket: &mut Socket, message: &Prompt) -> Result<()> {
+    let body = wire::encode(message)?;
     socket.write_all(&(body.len() as u32).to_be_bytes())?;
     socket.write_all(&body)?;
+    Ok(())
+}
+fn prompt(request: Prompt) -> Result<Zeroizing<Vec<u8>>> {
+    let mut socket = private_socket()?;
+    write(&mut socket, &request)?;
     read(&mut socket)
+}
+/// Pass on a startup error in full: it may be a changed host key.
+fn report<T>(socket: &mut Socket, result: Result<T>) -> Result<T> {
+    result.inspect_err(|error| {
+        tracing::debug!(error = format!("{error:#}"), "master startup failed");
+        let text = format!("{error:#}").chars().take(MAX_REASON).collect();
+        let _ = write(socket, &Prompt::Failed(text));
+    })
 }
 pub(crate) fn approve(host: &str, fingerprint: &str) -> bool {
     prompt(Prompt::Approve(host.into(), fingerprint.into())).is_ok_and(|v| v.as_slice() == [1])
@@ -189,15 +207,18 @@ pub(crate) fn master() -> Result<()> {
     if start.debug {
         enable_debug();
     }
-    let id = start.method.id(&start.target)?;
-    let runtime = Runtime::open()?;
-    runtime.verify_lock(&id, &lock)?;
+    let prepared = start.method.id(&start.target).and_then(|id| {
+        let runtime = Runtime::open()?;
+        runtime.verify_lock(&id, &lock)?;
+        Ok((id, runtime))
+    });
+    let (id, runtime) = report(&mut socket, prepared)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
         .block_on(async {
-            let listener = runtime.bind(&id)?;
+            let listener = report(&mut socket, runtime.bind(&id))?;
             let login = Driver::connect(&start.target, Credentials::Bootstrap(&start.method));
             // Observe socket hangup even if the starter cancels without exiting.
             // A separate task can interrupt synchronous rustls / MFA prompt I/O.
@@ -205,7 +226,7 @@ pub(crate) fn master() -> Result<()> {
             let (driver, host) = tokio::select! {
                 biased;
                 _ = &mut watchdog => bail!("starter disappeared or timed out"),
-                result = login => result?,
+                result = login => report(&mut socket, result)?,
             };
             // Do not keep a duplicate of the lease or time out a healthy command.
             watchdog.abort();
