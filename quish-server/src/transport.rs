@@ -110,6 +110,9 @@ const LOGIN_DEADLINE: Duration = Duration::from_secs(300);
 const FIRST_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// Hard ceiling on how long one auth attempt may take (guards a hung monitor).
 const AUTH_DEADLINE: Duration = Duration::from_secs(30);
+/// Silence that shows that a drained connection has delivered its output. Longer
+/// than a typical pause for loss recovery.
+const DELIVERY_QUIET: Duration = Duration::from_millis(500);
 /// Failed auths tolerated on one connection before further attempts are cheap-
 /// rejected (the connection stays up; anti-enumeration is preserved). Overridable
 /// via config file / `--max-auth-fails`; this is the built-in fallback.
@@ -448,6 +451,20 @@ async fn serve(endpoint: quinn::Endpoint, server: Arc<Server>) {
     }
 }
 
+/// Wait until the peer leaves, or nothing is left to send. Finished streams can
+/// still hold a full window of output, which takes a slow link many seconds.
+/// Quinn doesn't say when a connection has nothing in flight, but it sends or
+/// repeats stream data until all of it is acknowledged.
+async fn delivered(conn: &quinn::Connection) {
+    loop {
+        let sent = conn.stats().frame_tx.stream;
+        let quiet = DELIVERY_QUIET + conn.rtt() * 3;
+        if timeout(quiet, conn.closed()).await.is_ok() || conn.stats().frame_tx.stream == sent {
+            return;
+        }
+    }
+}
+
 async fn handle_connection(
     incoming: quinn::Incoming,
     server: Arc<Server>,
@@ -521,13 +538,9 @@ async fn handle_connection(
         let accepted = tokio::select! {
             biased;
             () = &mut drained => {
-                // Give the final channel's DATA and FIN a chance to arrive
-                // before dropping H3 (which closes QUIC immediately).
-                let grace = conn.rtt() * 3 + Duration::from_millis(50);
-                let _ = timeout(grace, async {
-                    let _ = h3conn.shutdown(0).await;
-                    conn.closed().await
-                }).await;
+                // Dropping H3 closes QUIC and discards unsent output.
+                let _ = timeout(DELIVERY_QUIET, h3conn.shutdown(0)).await;
+                delivered(&conn).await;
                 break Ok(());
             }
             result = h3conn.accept() => result,

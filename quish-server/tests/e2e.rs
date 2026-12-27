@@ -187,12 +187,28 @@ mod lifecycle;
 mod mux;
 #[path = "common/network.rs"]
 mod network;
+#[path = "common/slow_link.rs"]
+mod slow_link;
 
 #[tokio::test]
 #[ignore]
 async fn reconnect_with_loss_and_1200_byte_udp_payloads() {
     let server = DevServer::start("testuser");
     network::reconnect(server.addr, &server.fingerprint, "testuser", "anything").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn output_ending_after_login_expiry_arrives_over_a_slow_link() {
+    const SIZE: usize = 1_000_000;
+    let server = DevServer::start_with_args("testuser", &["--admission-lifetime-secs", "1"]);
+    let command = format!("sleep 1.5; head -c {SIZE} /dev/zero");
+    let run = slow_link::over_slow_link(server.addr, &server.fingerprint, "testuser", &command);
+    let output = tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .expect("slow transfer stalled");
+    assert_eq!(output.stdout.len(), SIZE, "{:?}", output.stderr);
+    assert!(output.status.success());
 }
 
 fn test_user() -> &'static str {

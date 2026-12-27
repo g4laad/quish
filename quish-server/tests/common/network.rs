@@ -1,6 +1,6 @@
 //! Real CLI sessions through a constrained loopback path. The relay never terminates TLS.
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::net::UdpSocket;
@@ -8,9 +8,10 @@ use tokio::process::Command;
 
 const MAX_PAYLOAD: usize = 1200;
 
-pub(super) async fn reconnect(server: SocketAddr, fingerprint: &str, user: &str, password: &str) {
-    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = relay.local_addr().unwrap();
+pub(super) async fn pinned_client(
+    addr: SocketAddr,
+    fingerprint: &str,
+) -> (PathBuf, tempfile::TempDir) {
     let home = tempfile::tempdir().unwrap();
     let quish = Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish");
     let pin = Command::new(&quish)
@@ -20,6 +21,13 @@ pub(super) async fn reconnect(server: SocketAddr, fingerprint: &str, user: &str,
         .await
         .unwrap();
     assert!(pin.status.success(), "pinning relay address: {pin:?}");
+    (quish, home)
+}
+
+pub(super) async fn reconnect(server: SocketAddr, fingerprint: &str, user: &str, password: &str) {
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = relay.local_addr().unwrap();
+    let (quish, home) = pinned_client(addr, fingerprint).await;
 
     // Separate processes force fresh handshakes and logins against the same pin.
     for digit in ["1", "2"] {
