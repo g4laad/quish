@@ -159,7 +159,6 @@ pub fn env_bool(key: &str) -> bool {
 pub(crate) type Packet<T> = (u64, T);
 pub(crate) const AUTH_LIMIT: usize = 8;
 pub(crate) const SPAWN_LIMIT: usize = 32;
-pub(crate) const WAIT_LIMIT: usize = 128;
 /// Live sessions per account. Bounds the descriptors one user can hold.
 pub(crate) const USER_SESSION_LIMIT: usize = 256;
 

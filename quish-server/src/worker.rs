@@ -117,14 +117,13 @@ type Reply = (Response, Vec<OwnedFd>);
 struct Pending {
     reply: oneshot::Sender<Reply>,
     // Cancellation after send must not free capacity until the reply arrives.
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 pub struct MonitorClient {
     outgoing: mpsc::Sender<(Request, Pending)>,
     auth: Arc<Semaphore>,
     spawns: Arc<Semaphore>,
-    waits: Arc<Semaphore>,
     urgent: Arc<Semaphore>,
     pub fail_delay: Duration,
 }
@@ -141,7 +140,6 @@ impl MonitorClient {
             outgoing,
             auth: Arc::new(Semaphore::new(ipc::AUTH_LIMIT)),
             spawns: Arc::new(Semaphore::new(ipc::SPAWN_LIMIT)),
-            waits: Arc::new(Semaphore::new(ipc::WAIT_LIMIT)),
             urgent: Arc::new(Semaphore::new(32)),
             fail_delay: crate::FAIL_DELAY,
         }
@@ -191,7 +189,7 @@ impl MonitorClient {
         tokio::select! { result = writer => result, result = reader => result }
     }
 
-    async fn exchange(&self, req: Request, permit: OwnedSemaphorePermit) -> Result<Reply> {
+    async fn exchange(&self, req: Request, permit: Option<OwnedSemaphorePermit>) -> Result<Reply> {
         let (reply, result) = oneshot::channel();
         self.outgoing
             .send((
@@ -209,14 +207,16 @@ impl MonitorClient {
     pub(crate) async fn call(&self, req: Request) -> Result<Reply> {
         let slots = match &req {
             Request::Authenticate { .. } => &self.auth,
-            Request::Status { .. } => &self.waits,
+            // Lasts as long as the command, and each live session has one at most.
+            // A shared limit would let one user's commands block everyone's exits.
+            Request::Status { .. } => return self.exchange(req, None).await,
             Request::Close { .. } | Request::Signal { .. } | Request::Terminate { .. } => {
                 &self.urgent
             }
             _ => &self.spawns,
         };
         let permit = slots.clone().acquire_owned().await?;
-        self.exchange(req, permit).await
+        self.exchange(req, Some(permit)).await
     }
 
     pub async fn authenticate(
@@ -236,7 +236,7 @@ impl MonitorClient {
             channel_binding: conn.channel_binding,
             challenge_answer: answer.cloned(),
         };
-        match self.exchange(req, permit).await?.0 {
+        match self.exchange(req, Some(permit)).await?.0 {
             Response::Authenticated {
                 grant,
                 account_header,
@@ -271,7 +271,7 @@ impl MonitorClient {
         // Install the guard *inside* the independent RPC task. If the caller
         // vanishes during spawn, dropping the undelivered result cancels it.
         tokio::spawn(async move {
-            let (response, fds) = client.exchange(request, permit).await?;
+            let (response, fds) = client.exchange(request, Some(permit)).await?;
             let session_id = match response {
                 Response::Spawned { session_id } => session_id,
                 Response::Expired => bail!(Expired),
@@ -592,6 +592,34 @@ mod tests {
         })
         .await
         .expect("abandoned spawn wedged the control channel");
+    }
+
+    #[tokio::test]
+    async fn waiting_for_many_long_commands_does_not_block_another_exit() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = Arc::new(MonitorClient::new(worker));
+            let mut waits = tokio::task::JoinSet::new();
+            for session_id in 0..2 * ipc::USER_SESSION_LIMIT as u64 {
+                let client = client.clone();
+                waits.spawn(async move { client.call(Request::Status { session_id }).await });
+                assert!(matches!(
+                    receive(&monitor).await.1,
+                    Request::Status { session_id: id } if id == session_id
+                ));
+            }
+            let serve = async {
+                let (id, _) = receive(&monitor).await;
+                ipc::ctrl_send(&monitor, &(id, Response::Exited(7)), &[])
+                    .await
+                    .unwrap();
+            };
+            let (reply, ()) =
+                tokio::join!(client.call(Request::Status { session_id: 9999 }), serve);
+            assert!(matches!(reply.unwrap().0, Response::Exited(7)));
+        })
+        .await
+        .expect("long commands blocked an exit status");
     }
 
     #[tokio::test]

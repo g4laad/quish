@@ -227,9 +227,7 @@ async fn control_loop(
                     .await?;
             }
             Request::Status { session_id } => {
-                if waits.len() < ipc::WAIT_LIMIT
-                    && let Some(exit) = st.sessions.get_mut(&session_id).and_then(|s| s.exit.take())
-                {
+                if let Some(exit) = st.sessions.get_mut(&session_id).and_then(|s| s.exit.take()) {
                     waits.spawn(async move { (id, session_id, exit.await) });
                 } else {
                     reply(&sock, id, Response::Failed).await?;
