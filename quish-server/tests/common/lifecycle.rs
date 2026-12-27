@@ -607,7 +607,7 @@ pub(super) async fn reaped(pid: u32) {
     }
 }
 
-fn fd_count(pid: u32) -> usize {
+pub(super) fn fd_count(pid: u32) -> usize {
     std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .count()

@@ -725,6 +725,53 @@ async fn lifecycle_worker_loss_reaps_session_and_closes_pam() {
     .await;
 }
 
+#[tokio::test]
+#[ignore]
+async fn lifecycle_worker_survives_running_out_of_descriptors() {
+    lifecycle::bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        client.sibling().await;
+        let pid = server.worker_pid();
+        let idle = lifecycle::fd_count(pid);
+        // Room for two commands, which take three descriptors each.
+        let limit = idle + 7;
+        // Its own user may lower the limit even without CAP_SYS_RESOURCE.
+        let status = Command::new("setpriv")
+            .args([
+                "--reuid=quish",
+                "--regid=quish",
+                "--clear-groups",
+                "prlimit",
+            ])
+            .args([format!("--pid={pid}"), format!("--nofile={limit}")])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let command = "sleep 60".into();
+            streams.push(
+                client
+                    .open(quish_proto::ChannelOpen::Exec { command })
+                    .await,
+            );
+        }
+        // The commands that did not fit end without an exit status.
+        let mut refused = streams.split_off(2);
+        for stream in &mut refused {
+            assert!(!matches!(stream.recv_data().await, Ok(Some(_))));
+        }
+        drop(streams);
+        client.close();
+        while lifecycle::fd_count(pid) > idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.lifecycle_client().await.sibling().await;
+    })
+    .await;
+}
+
 /// A loopback echo server (mirrors `e2e.rs::spawn_echo_server`): echoes back
 /// whatever it reads on each accepted connection. Returns its bound port.
 fn spawn_echo_server() -> u16 {

@@ -241,7 +241,11 @@ impl DevServer {
         std::fs::read_dir(format!("/proc/{}/task", self.child.id()))
             .unwrap()
             .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
-            .flat_map(|pids| pids.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .flat_map(|pids| {
+                pids.split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
             .filter_map(|pid| std::fs::read_dir(format!("/proc/{pid}/fd")).ok())
             .flatten()
             .any(|fd| {
