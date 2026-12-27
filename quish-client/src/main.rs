@@ -11,6 +11,7 @@ mod forward;
 mod known_hosts;
 mod mux;
 mod prompt;
+mod signals;
 mod terminal;
 
 use anyhow::{Context, Result, bail};
@@ -413,10 +414,14 @@ fn main() {
         std::process::exit(i32::from(mux::master().is_err()));
     }
     if let Err(error) = cli() {
-        if error.is::<prompt::Interrupted>() {
-            std::process::exit(130);
+        let ended = error.downcast_ref::<signals::Ended>();
+        if ended != Some(&signals::INT) {
+            let error = terminal::printable(&format!("{error:#}"));
+            terminal::notice(format_args!("{error}"));
         }
-        eprintln!("quish: {}", terminal::printable(&format!("{error:#}")));
+        if let Some(ended) = ended {
+            std::process::exit(ended.status());
+        }
         std::process::exit(1);
     }
 }
@@ -426,7 +431,7 @@ fn block_on(work: impl Future<Output = Result<i32>>) -> Result<i32> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(work);
-    if matches!(&result, Err(error) if error.is::<prompt::Interrupted>()) {
+    if matches!(&result, Err(error) if error.is::<signals::Ended>()) {
         // Nothing has started that needs cleanup. Do not wait for a name lookup.
         runtime.shutdown_background();
     }
@@ -500,7 +505,7 @@ fn cli() -> Result<()> {
         remote_forward,
     ))?;
     if code != 0 {
-        eprintln!("quish: remote session exited with status {code}");
+        terminal::notice(format_args!("remote session exited with status {code}"));
     }
     std::process::exit(code);
 }

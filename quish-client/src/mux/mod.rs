@@ -11,7 +11,7 @@ use crate::{
     Target,
     config::ClientConfig,
     connection::{Direct, Driver},
-    prompt::interruptible,
+    signals::interruptible,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use bootstrap::{approve, challenge, master};

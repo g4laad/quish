@@ -91,13 +91,44 @@ pub async fn requests(connection: quinn::Connection) -> Result<Requests> {
         .await?)
 }
 
+async fn next(requests: &mut Requests) -> Result<(http::Request<()>, Stream)> {
+    let Some(request) = requests.accept().await? else {
+        anyhow::bail!("no request");
+    };
+    Ok(request.resolve_request().await?)
+}
+
+/// Let the next login in, whatever its password.
+pub async fn accept_login(requests: &mut Requests) -> Result<()> {
+    let (_, mut stream) = next(requests).await?;
+    // Dropping an unread request would reset the client's side of it.
+    while stream.recv_data().await?.is_some() {}
+    let response = http::Response::builder()
+        .header(quish_proto::HEADER_LIFETIME_MS, "60000")
+        .header(
+            quish_proto::HEADER_ACCOUNT,
+            quish_proto::account_header("u"),
+        )
+        .body(())?;
+    stream.send_response(response).await?;
+    stream.finish().await?;
+    Ok(())
+}
+
+/// Accept the next channel with every capability it asks for.
+pub async fn channel(requests: &mut Requests) -> Result<Stream> {
+    let (request, mut stream) = next(requests).await?;
+    let mut response = http::Response::builder();
+    if let Some(wanted) = request.headers().get(quish_proto::HEADER_CAPABILITIES) {
+        response = response.header(quish_proto::HEADER_CAPABILITIES, wanted);
+    }
+    stream.send_response(response.body(())?).await?;
+    Ok(stream)
+}
+
 /// The next login, answered with one question.
 pub async fn challenge(requests: &mut Requests, question: &str) -> Result<()> {
-    let Some(request) = requests.accept().await? else {
-        anyhow::bail!("no login");
-    };
-    let (_, mut stream) = request.resolve_request().await?;
-    // Dropping an unread request would reset the client's side of it.
+    let (_, mut stream) = next(requests).await?;
     while stream.recv_data().await?.is_some() {}
     let challenge = quish_proto::Challenge {
         token: "token".into(),

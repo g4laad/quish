@@ -56,7 +56,9 @@ exits with 130 or 131. This happens when input that the command does not read
 holds the signal up for about one second, or after stdin EOF with an older peer.
 Remote output stays on stdout and stderr. A nonzero remote exit also prints
 its status on stderr and returns that code. Client errors return 1, and
-Ctrl-C while connecting or at a prompt returns 130.
+Ctrl-C while connecting or at a prompt returns 130. SIGHUP and SIGTERM end the
+remote command, close the connection and return 129 and 143, or 1 for a shell.
+A signal ignored at the start, as with `nohup`, stays ignored.
 
 Jobs left running in the background survive when their shell or command exits
 normally, as with OpenSSH. Unlike `ssh`, `quish` does not wait for jobs that still
@@ -499,7 +501,9 @@ On a terminal, stderr shows bytes transferred, elapsed time and average bytes
 per second, then a total for each completed file and recursive upload. Only
 uploads with a known, nonzero size show a percentage. Redirect stderr or use
 `quish cp -q` (`--quiet`) to suppress progress and totals, not errors. Ctrl-C
-cancels the copy with status 130. A byte count is not a publication receipt.
+cancels the copy with status 130, SIGHUP and SIGTERM with 129 and 143.
+An unfinished download leaves nothing behind. A byte count is not a publication
+receipt.
 
 Copies publish **one file at a time**, not a whole directory tree. Recursive
 uploads visit names in sorted order, parents before children. A later directory

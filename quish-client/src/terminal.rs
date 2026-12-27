@@ -17,7 +17,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
-use crate::prompt::interruptible;
+use crate::signals::{self, interruptible};
 use quish_client::{ChannelReader, ChannelWriter, Connection};
 
 /// Make text that may quote the server safe to show. It must not move the
@@ -118,34 +118,19 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         code = input.pump() => code,
         // Dying by default would skip `RawMode`'s drop and leave the terminal
         // unusable. In raw mode even Ctrl-C arrives as input, not as a signal.
-        signal = killed(), if interactive => Err(signal?),
+        ended = signals::ended_by(&signals::ALL), if interactive => bail!("{}", ended?),
+        // Dying by default would leave the command running until the server
+        // misses us. `Input` forwards the other signals.
+        ended = signals::ended_by(&[signals::HUP, signals::TERM]), if !interactive => {
+            Err(anyhow::Error::msg(ended?))
+        }
     }
 }
 
-/// Wait for a signal that asks us to exit, and describe it as an error.
-pub async fn killed() -> Result<anyhow::Error> {
-    let mut signals = [
-        (SignalKind::hangup(), "SIGHUP"),
-        (SignalKind::interrupt(), "SIGINT"),
-        (SignalKind::quit(), "SIGQUIT"),
-        (SignalKind::terminate(), "SIGTERM"),
-    ]
-    .into_iter()
-    .map(|(kind, name)| {
-        Ok((
-            signal(kind).with_context(|| format!("{name} handler"))?,
-            name,
-        ))
-    })
-    .collect::<Result<Vec<_>>>()?;
-    let name = std::future::poll_fn(|cx| {
-        signals
-            .iter_mut()
-            .find_map(|(signal, name)| signal.poll_recv(cx).is_ready().then_some(*name))
-            .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
-    })
-    .await;
-    Ok(anyhow::anyhow!("ended by {name}"))
+/// Tell the user something, if anyone is still there to read it.
+pub fn notice(text: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "quish: {text}");
 }
 
 /// Write what has already arrived in one go, up to about this much. Each write to
@@ -270,8 +255,7 @@ struct Input<'a> {
 
 impl Input<'_> {
     /// Forward input until the output side finishes the session. Resolves only
-    /// on a local error, or with the exit code of an interrupt that the remote
-    /// can no longer receive.
+    /// on a local error or an interrupt that the remote can no longer receive.
     async fn pump(mut self) -> Result<i32> {
         // An interrupt and when to give up on delivering it.
         let mut queued: Option<(Signal, Instant)> = None;
@@ -294,7 +278,7 @@ impl Input<'_> {
                         ChannelMessage::Resize { cols, rows }
                     }
                     () = stuck(watched, self.stalled) => {
-                        return Ok(hang_up(watched.map_or(Signal::Int, |(signal, _)| signal)));
+                        return Err(hang_up(watched.map_or(Signal::Int, |(signal, _)| signal)));
                     }
                     () = expired(watched.map(|(signal, sent)| (signal, sent + SIGNAL_WATCH))) => {
                         watched = None;
@@ -331,7 +315,7 @@ impl Input<'_> {
                         queued.get_or_insert((signal, Instant::now() + SIGNAL_GRACE));
                     }
                     () = expired(due) => {
-                        return Ok(hang_up(due.map_or(Signal::Int, |(signal, _)| signal)));
+                        return Err(hang_up(due.map_or(Signal::Int, |(signal, _)| signal)));
                     }
                 }
             };
@@ -354,7 +338,7 @@ impl Input<'_> {
             }
             None => interrupt(&mut self.interrupts).await,
         };
-        Ok(hang_up(signal))
+        Err(hang_up(signal))
     }
 }
 
@@ -371,13 +355,13 @@ async fn stuck(watched: Option<(Signal, Instant)>, stalled: &Notify) {
 }
 
 /// Dropping the channel resets it, and the server then ends the command.
-fn hang_up(signal: Signal) -> i32 {
-    eprintln!("quish: cannot deliver the signal; disconnecting");
-    128 + match signal {
-        Signal::Int => 2,
-        Signal::Quit => 3,
-        Signal::Term => 15,
-    }
+fn hang_up(signal: Signal) -> anyhow::Error {
+    notice(format_args!("cannot deliver the signal; disconnecting"));
+    anyhow::Error::msg(match signal {
+        Signal::Int => signals::INT,
+        Signal::Quit => signals::QUIT,
+        Signal::Term => signals::TERM,
+    })
 }
 
 /// Send EOF explicitly; a lost reader thread is not a successful read.

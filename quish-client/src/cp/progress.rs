@@ -1,6 +1,8 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
+use crate::terminal::notice;
+
 const INTERVAL: Duration = Duration::from_millis(200);
 
 pub(super) struct Progress {
@@ -70,12 +72,12 @@ impl Progress {
     pub(super) fn cancelled(&mut self) {
         self.clear();
         if self.awaiting_publication {
-            eprintln!(
-                "quish: cancelled; upload outcome unknown for {:?}; check the destination before retrying",
+            notice(format_args!(
+                "cancelled; upload outcome unknown for {:?}; check the destination before retrying",
                 self.path
-            );
+            ));
         } else {
-            eprintln!("quish: copy cancelled");
+            notice(format_args!("copy cancelled"));
         }
     }
 

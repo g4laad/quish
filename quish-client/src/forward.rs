@@ -11,7 +11,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
-use crate::{prompt, terminal};
+use crate::{
+    signals::{self, interruptible},
+    terminal,
+};
 
 /// Every forward that one invocation asked for.
 #[derive(Debug, Default)]
@@ -144,7 +147,7 @@ pub(crate) async fn during(
     session: impl Future<Output = Result<i32>>,
 ) -> Result<i32> {
     // Request every listener first, since the command may use it right away.
-    let listeners = prompt::interruptible(async {
+    let listeners = interruptible(async {
         let listeners = stream::FuturesUnordered::new();
         for spec in forwards.local {
             match bind_local(&spec).await {
@@ -185,7 +188,9 @@ pub(crate) async fn during(
             .await
             .is_err()
         {
-            eprintln!("quish: waiting for forwarded connections to finish (Ctrl-C to quit)");
+            terminal::notice(format_args!(
+                "waiting for forwarded connections to finish (Ctrl-C to quit)"
+            ));
             forwarding.await;
         }
     };
@@ -193,7 +198,7 @@ pub(crate) async fn during(
         () = drained => {}
         () = conn.closed() => {}
         // Handlers installed for a shell stay in place after it ends.
-        _ = terminal::killed() => {}
+        _ = signals::ended_by(&signals::ALL) => {}
     }
     Ok(code)
 }
@@ -221,18 +226,17 @@ pub(crate) async fn run(conn: &impl Connection, forwards: Forwards) -> Result<i3
     for spec in forwards.remote {
         listeners.push(remote_forward_listen(conn, spec).right_future());
     }
-    tokio::select! {
-        result = listeners.try_collect::<()>() => {
-            result?;
-            // Listeners end cleanly only when admission stops and their bridges drain.
-            bail!("login expired");
+    interruptible(async {
+        tokio::select! {
+            result = listeners.try_collect::<()>() => {
+                result?;
+                // Listeners end cleanly only when admission stops and their bridges drain.
+                bail!("login expired");
+            }
+            _ = conn.closed() => bail!(conn.admission().error("connection closed while forwarding")),
         }
-        _ = conn.closed() => bail!(conn.admission().error("connection closed while forwarding")),
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("waiting for SIGINT")?;
-            Ok(130)
-        }
-    }
+    })
+    .await
 }
 
 async fn remote_forward_listen(conn: &impl Connection, spec: Spec) -> Result<()> {

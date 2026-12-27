@@ -15,31 +15,6 @@ use rustix::termios::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-/// Ctrl-C before the session started. The process exits with status 130.
-#[derive(Debug)]
-pub(crate) struct Interrupted;
-
-impl std::fmt::Display for Interrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("interrupted")
-    }
-}
-
-/// Run a step before the session handles signals itself. Once Tokio has caught
-/// SIGINT it no longer ends the process, so every such step needs this.
-pub(crate) async fn interruptible<T>(
-    step: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    tokio::select! {
-        biased;
-        result = step => result,
-        signal = tokio::signal::ctrl_c() => {
-            signal?;
-            Err(anyhow::Error::msg(Interrupted))
-        }
-    }
-}
-
 struct Terminal {
     tty: File,
     waiting: bool,

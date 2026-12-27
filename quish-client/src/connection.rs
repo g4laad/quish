@@ -22,7 +22,7 @@ use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection}
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 struct Transport {
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
     transport: quinn::Connection,
 }
 
@@ -38,6 +38,9 @@ pub(crate) struct Direct {
     request: Request<()>,
     admission: Admission,
 }
+
+/// Waiting for a sent close takes three probe timeouts, normally far less.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 impl Driver {
     pub(crate) async fn connect(
@@ -78,7 +81,7 @@ impl Driver {
         let authorization = build_authorization(&target.user, kind, &secret, &transport)?;
         let driver = Self::authenticate(
             Transport {
-                _endpoint: endpoint,
+                endpoint,
                 transport,
             },
             &host,
@@ -149,7 +152,13 @@ impl Driver {
         operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
     ) -> Result<i32> {
         let result = operation(self.channels()).await;
+        let endpoint = self.channels.socket.endpoint.clone();
         let closed = self.shutdown().await;
+        if result.is_err() {
+            // The remote command only ends early if the server hears from us.
+            // Quinn sends the close in the background, and we may exit first.
+            let _ = tokio::time::timeout(CLOSE_GRACE, endpoint.wait_idle()).await;
+        }
         let status = result?;
         if status == 0 {
             closed?;

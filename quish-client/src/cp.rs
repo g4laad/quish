@@ -18,7 +18,10 @@ use tokio::task::spawn_blocking;
 use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen};
 
-use crate::mux;
+use crate::{
+    mux,
+    signals::{Ended, interruptible},
+};
 use quish_client::Connection;
 
 mod progress;
@@ -228,15 +231,13 @@ fn resolve_cp_target(
 /// local/transport failures via `Err`).
 pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
     let mut progress = Progress::new(args.quiet);
-    let result = tokio::select! {
-        biased;
-        result = copy(args, &mut progress) => result,
-        signal = tokio::signal::ctrl_c() => {
-            progress.cancelled();
-            signal.context("waiting for SIGINT")?;
-            return Ok(130);
-        }
-    };
+    let result = copy(args, &mut progress).await;
+    if let Err(error) = &result
+        && let Some(ended) = error.downcast_ref::<Ended>()
+    {
+        progress.cancelled();
+        return Ok(ended.status());
+    }
     progress.clear();
     if matches!(result, Ok(0)) {
         progress.done();
@@ -272,7 +273,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             })
             .await??;
             mux::run(&target, identity.as_deref(), options, async |conn| {
-                download_one(conn, &remote, &final_path, progress).await
+                interruptible(download_one(conn, &remote, &final_path, progress)).await
             })
             .await
         }
@@ -306,9 +307,9 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
                 if meta.is_dir() {
                     let root_mode = meta.permissions().mode() & 0o777;
                     progress.start_tree();
-                    upload_tree(conn, local, &remote, root_mode, progress).await
+                    interruptible(upload_tree(conn, local, &remote, root_mode, progress)).await
                 } else {
-                    upload_one(conn, local, &remote, progress).await
+                    interruptible(upload_one(conn, local, &remote, progress)).await
                 }
             })
             .await

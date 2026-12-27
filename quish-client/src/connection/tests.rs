@@ -316,7 +316,7 @@ async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
         .unwrap();
     (
         Transport {
-            _endpoint: client,
+            endpoint: client,
             transport: connection.unwrap(),
         },
         host,
