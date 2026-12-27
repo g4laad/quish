@@ -1981,6 +1981,70 @@ async fn expired_account_is_refused_for_keys_and_live_logins_privsep() {
     );
 }
 
+/// Change the test user's shell until dropped.
+struct LoginShell;
+
+impl LoginShell {
+    fn set(shell: &str) -> Self {
+        let status = Command::new("usermod")
+            .args(["-s", shell, &test_user()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        Self
+    }
+}
+
+impl Drop for LoginShell {
+    fn drop(&mut self) {
+        let _ = Command::new("usermod")
+            .args(["-s", "/bin/bash", &test_user()])
+            .status();
+    }
+}
+
+#[test]
+#[ignore]
+fn account_without_a_usable_shell_cannot_copy_files_privsep() {
+    let (user, password) = (test_user(), test_password());
+    let server = PrivsepServer::start_with_args(&["--allow-forward"]);
+    let port = server.addr.port().to_string();
+    let remote = |path: &str| format!("{user}@{}:{path}", server.addr.ip());
+    let dir = private_dir();
+    let dest = dir.path().join("copy");
+    let folder = dir.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let uploaded = PathBuf::from(format!("/home/{user}/no-shell"));
+    let copy = |source: &str, dest: &str| {
+        run_client(&server, &["cp", "-P", &port, source, dest], Some(&password))
+    };
+    let download = || copy(&remote("/etc/hostname"), dest.to_str().unwrap());
+
+    for shell in ["/usr/sbin/nologin", "/bin/false", "/bin/true"] {
+        let _shell = LoginShell::set(shell);
+        for out in [
+            download(),
+            copy("/etc/hostname", &remote("no-shell")),
+            copy(folder.to_str().unwrap(), &remote("no-shell")),
+        ] {
+            assert!(!out.status.success(), "{shell}: {out:?}");
+        }
+        assert!(!dest.exists() && !uploaded.exists(), "{shell}");
+        // Like OpenSSH, forwards need no shell.
+        let echo = spawn_echo_server();
+        let local = free_local_port();
+        let spec = format!("{local}:127.0.0.1:{echo}");
+        let mut client = spawn_forward_client(&server, &user, &password, &spec);
+        let mut conn = connect_retry(local, Duration::from_secs(10));
+        conn.write_all(b"x").unwrap();
+        conn.read_exact(&mut [0]).unwrap();
+        client.kill().unwrap();
+        client.wait().unwrap();
+    }
+    let out = download();
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// A failed session stage is how modules enforce limits such as `maxlogins`.
 /// File transfers open no session and stay available.
 #[test]

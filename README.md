@@ -658,10 +658,10 @@ the auth verdict, so a rejected user is indistinguishable from a bad credential
 (the same generic, constant-time-floored 401 — no policy-specific signal reaches
 the client). Both dev and privsep modes.
 
-**A `nologin` shell does not block file copies or forwards.** An account whose
-shell is `/usr/sbin/nologin` gets no shell or command, but if it can authenticate
-it can still use `quish cp`, and port forwards where enabled. Use `deny_users` or
-`allow_users` to keep such accounts out.
+An account whose shell runs no commands, such as `/usr/sbin/nologin` or
+`/bin/false`, can use neither a shell nor commands nor `quish cp`. As with
+OpenSSH, it can still log in and use port forwards where those are enabled. Use
+`deny_users` or `allow_users` to keep such accounts out entirely.
 
 The network-facing worker is privilege-separated: it binds as root, then
 `chroot`s to an empty dir, `setuid`s to the unprivileged `quish` account, and

@@ -330,15 +330,8 @@ pub fn run_session_helper() -> Result<()> {
     // in FIRST, then these overwrite any collision — helper-set values ALWAYS
     // win, so a hostile PAM module cannot redirect HOME/USER/SHELL/etc. Extra
     // PAM vars (XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, …) pass through.
-    let helper_env = [
-        format!("HOME={home}"),
-        format!("USER={user}"),
-        format!("LOGNAME={user}"),
-        format!("SHELL={shell}"),
-        format!("TERM={term}"),
-        "PATH=/usr/local/bin:/usr/bin:/bin".to_string(),
-    ];
-    const HELPER_KEYS: [&str; 6] = ["HOME", "USER", "LOGNAME", "SHELL", "TERM", "PATH"];
+    let mut helper_env = login_env(&user, &home, &shell).to_vec();
+    helper_env.push(("TERM", &term));
 
     let mut envp: Vec<CString> = Vec::new();
     // No-op in no-PAM builds (the var is absent) and for pubkey/first-slice paths
@@ -347,7 +340,10 @@ pub fn run_session_helper() -> Result<()> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         for (k, v) in ipc::decode_pam_env(&encoded) {
             // Drop any PAM entry that would collide with a helper-controlled key.
-            if HELPER_KEYS.iter().any(|hk| k.as_bytes() == hk.as_bytes()) {
+            if helper_env
+                .iter()
+                .any(|(key, _)| k.as_bytes() == key.as_bytes())
+            {
                 continue;
             }
             let mut entry = k.into_vec();
@@ -361,12 +357,61 @@ pub fn run_session_helper() -> Result<()> {
     envp.extend(
         helper_env
             .into_iter()
-            .map(|s| CString::new(s).expect("env has no nul")),
+            .map(|(k, v)| CString::new(format!("{k}={v}")).expect("env has no nul")),
     );
 
     execve(&shell_c, &argv, &envp)
         .context("exec shell")
         .map(|never| match never {})
+}
+
+/// Become the authenticated user for a file operation, in their home directory.
+/// This must come before any access to the requested path, so that the kernel
+/// applies the user's permissions.
+fn become_file_user() -> Result<()> {
+    let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
+    let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
+    let user = ipc::env(ipc::ENV_SESS_USER)?;
+    let home = ipc::env(ipc::ENV_SESS_HOME)?;
+    let shell = ipc::env(ipc::ENV_SESS_SHELL)?;
+
+    drop_to_session(&user, uid, gid)?;
+    let _ = chdir(home.as_str());
+    ensure_shell_runs_commands(&user, &home, &shell)
+}
+
+/// Refuse accounts whose shell runs nothing, such as `nologin`. OpenSSH does so
+/// by running its file server through the shell, where output from startup files
+/// can corrupt a transfer. Ask the shell separately instead.
+fn ensure_shell_runs_commands(user: &str, home: &str, shell: &str) -> Result<()> {
+    const REPLY: &str = "quish-shell-runs-commands";
+    let output = std::process::Command::new(shell)
+        .args(["-c", &format!("echo {REPLY}")])
+        .env_clear()
+        .envs(login_env(user, home, shell))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("running login shell {shell}"))?;
+    let replied = output
+        .stdout
+        .windows(REPLY.len())
+        .any(|part| part == REPLY.as_bytes());
+    if !output.status.success() || !replied {
+        bail!("login shell {shell} runs no commands; refusing file access for {user}");
+    }
+    Ok(())
+}
+
+/// Variables that every session gets, whatever PAM sets.
+fn login_env<'a>(user: &'a str, home: &'a str, shell: &'a str) -> [(&'static str, &'a str); 5] {
+    [
+        ("HOME", home),
+        ("USER", user),
+        ("LOGNAME", user),
+        ("SHELL", shell),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    ]
 }
 
 /// Transfer-channel entry: drop to the target user, then open `path` and copy it
@@ -375,14 +420,7 @@ pub fn run_session_helper() -> Result<()> {
 /// kernel enforces the *user's* permissions on the open, never root's or the
 /// worker's. Only regular files are served (fstat refuses devices/FIFOs/etc.).
 fn run_transfer_helper(path: String) -> Result<()> {
-    let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
-    let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
-    let user = ipc::env(ipc::ENV_SESS_USER)?;
-
-    drop_to_session(&user, uid, gid)?;
-    if let Ok(home) = ipc::env(ipc::ENV_SESS_HOME) {
-        let _ = chdir(home.as_str());
-    }
+    become_file_user()?;
 
     // O_NONBLOCK so opening a FIFO/device/socket can't hang the helper; it is a
     // no-op on regular files. We fstat the opened fd and serve ONLY regular
@@ -405,15 +443,8 @@ fn run_transfer_helper(path: String) -> Result<()> {
 
 /// Only the authenticated user may inspect, stage or publish the destination.
 fn run_transfer_write_helper(path: String) -> Result<()> {
-    let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
-    let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
-    let user = ipc::env(ipc::ENV_SESS_USER)?;
     let mode = ipc::env_u32(ipc::ENV_SESS_TRANSFER_MODE)?;
-
-    drop_to_session(&user, uid, gid)?;
-    if let Ok(home) = ipc::env(ipc::ENV_SESS_HOME) {
-        let _ = chdir(home.as_str());
-    }
+    become_file_user()?;
 
     crate::publication::replace(&path, mode, |file| {
         crate::upload::receive(std::io::stdin().lock(), file)
@@ -428,15 +459,8 @@ fn run_transfer_write_helper(path: String) -> Result<()> {
 /// is success (idempotent re-upload); anything else is a nonzero exit.
 fn run_mkdir_helper(path: String) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
-    let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
-    let user = ipc::env(ipc::ENV_SESS_USER)?;
     let mode = ipc::env_u32(ipc::ENV_SESS_TRANSFER_MODE)?;
-
-    drop_to_session(&user, uid, gid)?;
-    if let Ok(home) = ipc::env(ipc::ENV_SESS_HOME) {
-        let _ = chdir(home.as_str());
-    }
+    become_file_user()?;
 
     match std::fs::DirBuilder::new().mode(mode).create(&path) {
         Ok(()) => Ok(()),
