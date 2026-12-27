@@ -3,18 +3,21 @@
 //!
 //! Cancel-safety: neither channel frame reads nor `std::io::stdin` reads are
 //! `select!`ed directly — each has a dedicated reader feeding an mpsc the pump
-//! selects over (both mpsc `recv` and `Signal::recv` are cancel-safe).
+//! selects over (both mpsc `recv` and `Signal::recv` are cancel-safe). A frame
+//! send is not cancel-safe either: it stays pinned until it completes or we hang up.
 
 use std::io::Read;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use quish_proto::{ChannelMessage, ChannelOpen};
+use quish_proto::{ChannelMessage, ChannelOpen, Signal};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 use tokio::io::{stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
-use quish_client::{ChannelReader, Connection};
+use quish_client::{ChannelReader, ChannelWriter, Connection};
 
 /// Current terminal size, or `(80, 24)` if stdin isn't a tty.
 pub fn winsize() -> (u16, u16) {
@@ -55,83 +58,210 @@ impl Drop for RawMode {
     }
 }
 
+/// How long an interrupt may wait behind blocked stdin data before we hang up.
+const SIGNAL_GRACE: Duration = Duration::from_secs(1);
+
 /// Send the opening frame, then pump the channel through `ExitStatus` and
 /// clean FIN. Only shell channels enable raw mode and SIGWINCH resize.
+///
+/// Input and output run side by side. The remote command may stop reading until
+/// we drain its output, and our own output may block while a signal is due.
 pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
-    let (mut writer, recv, caps) = conn.open_channel(&open).await?;
+    let (writer, recv, caps) = conn.open_channel(&open).await?;
     let interactive = matches!(open, ChannelOpen::Shell { .. });
     let _raw = interactive.then(RawMode::enable);
 
     // Dropping the set aborts the receive task on local errors or cancellation.
     let mut readers = tokio::task::JoinSet::new();
-    let (tx, mut frames) = mpsc::channel(64);
+    let (tx, frames) = mpsc::channel(64);
     readers.spawn(read_output(recv, tx));
-    let mut stdin_rx = spawn_stdin(std::io::stdin());
-    let mut stdin_open = true;
-    let mut winch = if interactive {
-        Some(signal(SignalKind::window_change()).context("SIGWINCH handler")?)
-    } else {
-        None
+    let input = Input {
+        writer,
+        stdin: Some(spawn_stdin(std::io::stdin())),
+        winch: interactive
+            .then(|| signal(SignalKind::window_change()).context("SIGWINCH handler"))
+            .transpose()?,
+        interrupts: (!interactive).then(Interrupts::new).transpose()?,
+        stdin_eof: caps.exec_stdin_eof,
     };
-    let mut sigint = (!interactive)
-        .then(|| signal(SignalKind::interrupt()).context("SIGINT handler"))
-        .transpose()?;
-    let mut sigquit = (!interactive)
-        .then(|| signal(SignalKind::quit()).context("SIGQUIT handler"))
-        .transpose()?;
+    tokio::select! {
+        biased;
+        // Status + response FIN ends the session. Cancel any open stdin rather
+        // than requiring the exited peer to accept another FIN.
+        code = write_output(frames) => code,
+        code = input.pump() => code,
+    }
+}
+
+async fn write_output(mut frames: mpsc::Receiver<Result<ChannelMessage>>) -> Result<i32> {
     let mut out = stdout();
     let mut err = stderr();
     loop {
-        tokio::select! {
-            msg = recv_output(&mut frames) => match msg? {
-                ChannelMessage::Data(d) => crate::write_chunk(&mut out, &d).await.context("writing stdout")?,
-                ChannelMessage::DataErr(d) => crate::write_chunk(&mut err, &d).await.context("writing stderr")?,
-                // Status + response FIN ends the session. Cancel any open stdin
-                // rather than requiring the exited peer to accept another FIN.
-                ChannelMessage::ExitStatus(code) => return Ok(code),
-                _ => bail!("unexpected terminal message"),
-            },
-            chunk = stdin_rx.recv(), if stdin_open => match chunk
-                .context("stdin reader stopped before EOF")?.context("reading stdin")? {
-                Some(bytes) => writer.send(&ChannelMessage::Data(bytes)).await?,
-                None => {
-                    stdin_open = false;
-                    if caps.exec_stdin_eof {
-                        writer.send(&ChannelMessage::StdinEof).await?;
-                    } else if !interactive {
-                        writer.finish().await?;
-                    }
-                    // PTYs have no directional EOF. Keep the request live for
-                    // resize and RESET even after redirected stdin runs out.
-                }
-            },
-            _ = recv_sig(&mut winch), if !writer.finished() => {
-                let (cols, rows) = winsize();
-                writer.send(&ChannelMessage::Resize { cols, rows }).await?;
-            },
-            _ = recv_sig(&mut sigint), if !writer.finished() => {
-                writer.send(&ChannelMessage::Signal(quish_proto::Signal::Int)).await?;
-            }
-            _ = recv_sig(&mut sigquit), if !writer.finished() => {
-                writer.send(&ChannelMessage::Signal(quish_proto::Signal::Quit)).await?;
-            }
+        match recv_output(&mut frames).await? {
+            ChannelMessage::Data(d) => crate::write_chunk(&mut out, &d)
+                .await
+                .context("writing stdout")?,
+            ChannelMessage::DataErr(d) => crate::write_chunk(&mut err, &d)
+                .await
+                .context("writing stderr")?,
+            ChannelMessage::ExitStatus(code) => return Ok(code),
+            _ => bail!("unexpected terminal message"),
         }
     }
 }
 
-async fn recv_sig(sig: &mut Option<tokio::signal::unix::Signal>) {
-    match sig {
-        Some(s) => {
-            s.recv().await;
+/// Ctrl-C and Ctrl-\ outside raw mode, where the terminal turns them into signals.
+struct Interrupts {
+    int: tokio::signal::unix::Signal,
+    quit: tokio::signal::unix::Signal,
+}
+
+impl Interrupts {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            int: signal(SignalKind::interrupt()).context("SIGINT handler")?,
+            quit: signal(SignalKind::quit()).context("SIGQUIT handler")?,
+        })
+    }
+}
+
+/// Never resolves without handlers, so a shell keeps the bytes in its stream.
+async fn interrupt(interrupts: &mut Option<Interrupts>) -> Signal {
+    match interrupts {
+        Some(interrupts) => tokio::select! {
+            _ = interrupts.int.recv() => Signal::Int,
+            _ = interrupts.quit.recv() => Signal::Quit,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+async fn resized(winch: &mut Option<tokio::signal::unix::Signal>) {
+    match winch {
+        Some(winch) => {
+            winch.recv().await;
         }
-        None => std::future::pending::<()>().await,
+        None => std::future::pending().await,
+    }
+}
+
+type Stdin = mpsc::Receiver<std::io::Result<Option<Vec<u8>>>>;
+
+async fn read_stdin(stdin: &mut Option<Stdin>) -> Result<Option<Vec<u8>>> {
+    match stdin {
+        Some(stdin) => stdin
+            .recv()
+            .await
+            .context("stdin reader stopped before EOF")?
+            .context("reading stdin"),
+        None => std::future::pending().await,
+    }
+}
+
+struct Input {
+    writer: ChannelWriter,
+    stdin: Option<Stdin>,
+    winch: Option<tokio::signal::unix::Signal>,
+    interrupts: Option<Interrupts>,
+    stdin_eof: bool,
+}
+
+impl Input {
+    /// Forward input until the output side finishes the session. Resolves only
+    /// on a local error, or with the exit code of an interrupt that the remote
+    /// can no longer receive.
+    async fn pump(mut self) -> Result<i32> {
+        // An interrupt and when to give up on delivering it.
+        let mut queued: Option<(Signal, Instant)> = None;
+        loop {
+            let sending = queued.take();
+            let message = if let Some((signal, _)) = sending {
+                ChannelMessage::Signal(signal)
+            } else {
+                tokio::select! {
+                    biased;
+                    signal = interrupt(&mut self.interrupts) => {
+                        queued = Some((signal, Instant::now() + SIGNAL_GRACE));
+                        continue;
+                    }
+                    () = resized(&mut self.winch) => {
+                        let (cols, rows) = winsize();
+                        ChannelMessage::Resize { cols, rows }
+                    }
+                    chunk = read_stdin(&mut self.stdin) => match chunk? {
+                        Some(bytes) => ChannelMessage::Data(bytes),
+                        None => {
+                            self.stdin = None;
+                            if self.stdin_eof {
+                                ChannelMessage::StdinEof
+                            } else if self.interrupts.is_some() {
+                                // Ends the only path for signals too.
+                                let _ = self.writer.finish().await;
+                                break;
+                            } else {
+                                // PTYs have no directional EOF. Keep the request live
+                                // for resize and RESET after redirected stdin ends.
+                                continue;
+                            }
+                        }
+                    },
+                }
+            };
+            // A cancelled send can leave a partial frame: finish it or hang up.
+            let send = self.writer.send(&message);
+            tokio::pin!(send);
+            let sent = loop {
+                let due = sending.or(queued);
+                tokio::select! {
+                    biased;
+                    sent = &mut send => break sent,
+                    signal = interrupt(&mut self.interrupts) => {
+                        queued.get_or_insert((signal, Instant::now() + SIGNAL_GRACE));
+                    }
+                    () = expired(due) => {
+                        return Ok(hang_up(due.map_or(Signal::Int, |(signal, _)| signal)));
+                    }
+                }
+            };
+            if sent.is_err() {
+                // A command can exit without reading all its input. Its output
+                // and status are still on the way, and so is any real failure.
+                queued = sending.or(queued);
+                break;
+            }
+        }
+        self.writer.cancel();
+        self.stdin = None;
+        let signal = match queued {
+            Some((signal, _)) => {
+                expired(queued).await;
+                signal
+            }
+            None => interrupt(&mut self.interrupts).await,
+        };
+        Ok(hang_up(signal))
+    }
+}
+
+async fn expired(due: Option<(Signal, Instant)>) {
+    match due {
+        Some((_, at)) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Dropping the channel resets it, and the server then ends the command.
+fn hang_up(signal: Signal) -> i32 {
+    eprintln!("quish: cannot deliver the signal; disconnecting");
+    128 + match signal {
+        Signal::Int => 2,
+        Signal::Quit => 3,
+        Signal::Term => 15,
     }
 }
 
 /// Send EOF explicitly; a lost reader thread is not a successful read.
-fn spawn_stdin(
-    mut stdin: impl Read + Send + 'static,
-) -> mpsc::Receiver<std::io::Result<Option<Vec<u8>>>> {
+fn spawn_stdin(mut stdin: impl Read + Send + 'static) -> Stdin {
     let (tx, rx) = mpsc::channel(64);
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];

@@ -660,6 +660,123 @@ async fn exec_signals_after_stdin_and_output_eof() {
     }
 }
 
+/// One remote command with `stdin`, over a direct and then a shared connection.
+async fn for_each_connection(
+    server: &DevServer,
+    command: &str,
+    stdin: impl Fn() -> Stdio,
+    check: impl AsyncFn(tokio::process::Child),
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    server.seed_pin(home.path());
+    for sharing in ["no", "auto"] {
+        let child = tokio::process::Command::new(
+            Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"),
+        )
+        .args(["--control-master", sharing])
+        .args([&format!("testuser@{}", server.addr), command])
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", home.path())
+        .env("QUISH_PASSWORD", "anything")
+        .stdin(stdin())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        lifecycle::bounded(check(child)).await;
+    }
+}
+
+fn interrupt(child: &tokio::process::Child) {
+    let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+}
+
+/// The first output line is the remote process ID.
+async fn remote_pid(stdout: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> u32 {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    line.trim().parse().unwrap()
+}
+
+/// Output larger than its input fills every buffer on the way back while input
+/// is still blocked on the way out. Neither side may then wait for the other.
+#[tokio::test]
+#[ignore]
+async fn exec_streams_input_that_expands_into_larger_output() {
+    const SIZE: usize = 16 << 20;
+    let server = DevServer::start("testuser");
+    let input = tempfile::NamedTempFile::new().unwrap();
+    input.as_file().set_len(SIZE as u64).unwrap();
+    let stdin = || std::fs::File::open(input.path()).unwrap().into();
+    let command = "od -An -v -tx1";
+    for_each_connection(&server, command, stdin, async |child| {
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        // Sixteen " 00" columns and a newline per line.
+        assert_eq!(out.stdout.len(), SIZE / 16 * 49);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn exec_exit_before_reading_stdin_keeps_output_and_status() {
+    let server = DevServer::start("testuser");
+    let stdin = || std::fs::File::open("/dev/zero").unwrap().into();
+    let command = "head -c 1000000 /dev/zero; exit 7";
+    for _ in 0..5 {
+        for_each_connection(&server, command, stdin, async |child| {
+            let out = child.wait_with_output().await.unwrap();
+            assert_eq!(out.status.code(), Some(7), "{:?}", out.stderr);
+            assert_eq!(out.stdout.len(), 1_000_000);
+        })
+        .await;
+    }
+}
+
+/// The signal cannot overtake stdin that the command never reads.
+#[tokio::test]
+#[ignore]
+async fn interrupt_behind_blocked_stdin_ends_the_command() {
+    let server = DevServer::start("testuser");
+    let stdin = || std::fs::File::open("/dev/zero").unwrap().into();
+    let command = "echo $$; exec sleep 600";
+    for_each_connection(&server, command, stdin, async |mut child| {
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let pid = remote_pid(&mut stdout).await;
+        // Let the input fill every buffer on the way.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        interrupt(&child);
+        assert_eq!(child.wait().await.unwrap().code(), Some(130));
+        lifecycle::reaped(pid).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn interrupt_reaches_the_command_while_local_output_is_blocked() {
+    use tokio::io::AsyncReadExt;
+    let server = DevServer::start("testuser");
+    let command = "trap 'exit 42' INT; echo $$; yes";
+    for_each_connection(&server, command, Stdio::null, async |mut child| {
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let pid = remote_pid(&mut stdout).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        interrupt(&child);
+        // The command ends before anyone reads the rest of its output.
+        lifecycle::reaped(pid).await;
+        stdout.read_to_end(&mut Vec::new()).await.unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(42));
+    })
+    .await;
+}
+
 #[test]
 #[ignore]
 fn auth_rejects_unknown_user() {
