@@ -661,13 +661,7 @@ impl Connection {
         let ip = self.conn_info.peer_addr.ip();
         tokio::time::sleep(self.server.limiter.backoff(ip)).await;
         let started = Instant::now();
-        let answer = single_header(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
-            .and_then(quish_proto::decode_challenge_answer);
-        let authorization = single_header(headers, quish_proto::HEADER_AUTHORIZATION)
-            .filter(|_| !headers.contains_key(quish_proto::HEADER_CHALLENGE))
-            .filter(|_| {
-                !headers.contains_key(quish_proto::HEADER_CHALLENGE_RESPONSE) || answer.is_some()
-            });
+        let (authorization, answer) = credentials(headers);
         let conn_id = self.conn_id.load(Ordering::Relaxed);
         let outcome = timeout(
             auth_timeout,
@@ -693,25 +687,63 @@ impl Connection {
         }) = outcome
             && let Some(remaining) = std::num::NonZeroU128::new(deadline.remaining().as_millis())
         {
-            publish_login(&self.login, Login::Ready { grant, deadline }, async {
-                let response = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(quish_proto::HEADER_ACCOUNT, account_header)
-                    .header(quish_proto::HEADER_LIFETIME_MS, remaining.to_string())
-                    .body(())?;
-                stream.send_response(response).await?;
-                stream.finish().await?;
-                Ok(())
-            })
-            .await?;
-            raise_limits(&self.quic);
-            let user = quish_auth::claimed_user(authorization);
-            self.server.limiter.record_success(ip, user.as_deref());
-            info!(%conn_id, "quish session authenticated");
-            return Ok(());
+            return self
+                .commit_login(
+                    stream,
+                    authorization,
+                    grant,
+                    deadline,
+                    &account_header,
+                    remaining,
+                )
+                .await;
         }
 
         sleep_until(started + self.server.backend.fail_delay()).await;
+        let attempts = attempts - 1;
+        self.refuse_login(stream, authorization, attempts, retire)
+            .await
+    }
+
+    async fn commit_login(
+        &self,
+        mut stream: ReqStream,
+        authorization: Option<&str>,
+        grant: Grant,
+        deadline: Deadline,
+        account_header: &str,
+        remaining: std::num::NonZeroU128,
+    ) -> Result<()> {
+        let ip = self.conn_info.peer_addr.ip();
+        let conn_id = grant.conn_id;
+        publish_login(&self.login, Login::Ready { grant, deadline }, async {
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header(quish_proto::HEADER_ACCOUNT, account_header)
+                .header(quish_proto::HEADER_LIFETIME_MS, remaining.to_string())
+                .body(())?;
+            stream.send_response(response).await?;
+            stream.finish().await?;
+            Ok(())
+        })
+        .await?;
+        raise_limits(&self.quic);
+        let user = quish_auth::claimed_user(authorization);
+        self.server.limiter.record_success(ip, user.as_deref());
+        info!(%conn_id, "quish session authenticated");
+        Ok(())
+    }
+
+    /// `retire`: the monitor may have committed a login that we did not deliver.
+    async fn refuse_login(
+        &self,
+        stream: ReqStream,
+        authorization: Option<&str>,
+        attempts: u32,
+        retire: bool,
+    ) -> Result<()> {
+        let ip = self.conn_info.peer_addr.ip();
+        let conn_id = self.conn_id.load(Ordering::Relaxed);
         let user = quish_auth::claimed_user(authorization);
         self.server.limiter.record_failure(ip, user.as_deref());
         let reset = async {
@@ -723,9 +755,7 @@ impl Connection {
                 let fresh = self.server.next_conn.fetch_add(1, Ordering::Relaxed);
                 self.conn_id.store(fresh, Ordering::Relaxed);
             }
-            self.login.send_replace(Login::Pending {
-                attempts: attempts - 1,
-            });
+            self.login.send_replace(Login::Pending { attempts });
         };
         // A stalled monitor cannot hold the client's failure response hostage.
         let ((), result) = tokio::join!(biased; reset, reject(stream, StatusCode::UNAUTHORIZED));
@@ -768,6 +798,19 @@ impl Connection {
         )
         .await
     }
+}
+
+/// The credentials and one-time code answer of a login request. A malformed or
+/// misplaced challenge header voids the credentials.
+fn credentials(headers: &http::HeaderMap) -> (Option<&str>, Option<quish_proto::ChallengeAnswer>) {
+    let answer = single_header(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
+        .and_then(quish_proto::decode_challenge_answer);
+    let authorization = single_header(headers, quish_proto::HEADER_AUTHORIZATION)
+        .filter(|_| !headers.contains_key(quish_proto::HEADER_CHALLENGE))
+        .filter(|_| {
+            !headers.contains_key(quish_proto::HEADER_CHALLENGE_RESPONSE) || answer.is_some()
+        });
+    (authorization, answer)
 }
 
 async fn reject(mut stream: ReqStream, status: StatusCode) -> Result<()> {
