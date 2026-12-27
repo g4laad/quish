@@ -823,6 +823,55 @@ async fn interrupt_reaches_the_command_while_local_output_is_blocked() {
     .await;
 }
 
+/// A signal that ends the client must not leave the terminal in raw mode.
+#[tokio::test]
+#[ignore]
+async fn killed_shell_restores_the_terminal() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    let server = DevServer::start("testuser");
+    let home = tempfile::tempdir().unwrap();
+    server.seed_pin(home.path());
+    for signal in [
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGTERM,
+    ] {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let original = tcgetattr(&pty.slave).unwrap();
+        assert!(original.local_flags.contains(LocalFlags::ICANON));
+        let mut child = tokio::process::Command::new(
+            Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"),
+        )
+        .arg(format!("testuser@{}", server.addr))
+        .env("HOME", home.path())
+        .env("QUISH_PASSWORD", "anything")
+        .stdin(pty.slave.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        lifecycle::bounded(async {
+            // The first shell output means that raw mode and handlers are set.
+            use tokio::io::AsyncReadExt;
+            let stdout = child.stdout.as_mut().unwrap();
+            assert_ne!(stdout.read(&mut [0; 64]).await.unwrap(), 0);
+            let raw = tcgetattr(&pty.slave).unwrap();
+            assert!(!raw.local_flags.contains(LocalFlags::ICANON));
+            let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+            kill(pid, signal).unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert_eq!(output.status.code(), Some(1), "{signal}: {output:?}");
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains(signal.as_str()), "{message}");
+            assert_eq!(tcgetattr(&pty.slave).unwrap(), original, "{signal}");
+        })
+        .await;
+    }
+}
+
 #[test]
 #[ignore]
 fn auth_rejects_unknown_user() {

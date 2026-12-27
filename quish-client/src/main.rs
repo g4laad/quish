@@ -708,7 +708,8 @@ async fn forward_during(
     tokio::select! {
         () = drained => {}
         () = conn.closed() => {}
-        _ = tokio::signal::ctrl_c() => {}
+        // Handlers installed for a shell stay in place after it ends.
+        _ = terminal::killed() => {}
     }
     Ok(code)
 }

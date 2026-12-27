@@ -95,7 +95,36 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         // than requiring the exited peer to accept another FIN.
         code = write_output(frames, &stalled) => code,
         code = input.pump() => code,
+        // Dying by default would skip `RawMode`'s drop and leave the terminal
+        // unusable. In raw mode even Ctrl-C arrives as input, not as a signal.
+        signal = killed(), if interactive => Err(signal?),
     }
+}
+
+/// Wait for a signal that asks us to exit, and describe it as an error.
+pub async fn killed() -> Result<anyhow::Error> {
+    let mut signals = [
+        (SignalKind::hangup(), "SIGHUP"),
+        (SignalKind::interrupt(), "SIGINT"),
+        (SignalKind::quit(), "SIGQUIT"),
+        (SignalKind::terminate(), "SIGTERM"),
+    ]
+    .into_iter()
+    .map(|(kind, name)| {
+        Ok((
+            signal(kind).with_context(|| format!("{name} handler"))?,
+            name,
+        ))
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let name = std::future::poll_fn(|cx| {
+        signals
+            .iter_mut()
+            .find_map(|(signal, name)| signal.poll_recv(cx).is_ready().then_some(*name))
+            .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+    })
+    .await;
+    Ok(anyhow::anyhow!("ended by {name}"))
 }
 
 async fn write_output(
