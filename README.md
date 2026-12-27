@@ -284,10 +284,18 @@ recover access.
    for passwords and add `--pubkey-totp` for keys.
 4. Verify a fresh login before closing recovery access. Challenges expire after
    60 seconds and are single-use. The monitor rejects reuse of an accepted time
-   step for the same login name across methods and connections. Wait for a new
-   code for another login. To recover, replace the enrollment via the trusted
+   step for the same enrollment across login names, methods and connections.
+   Wait for a new code for another login. To recover, replace the enrollment via the trusted
    console and test again. TOTP replaces neither host verification nor a
    post-quantum signature.
+
+**Wrong codes slow an account down.** From the fifth wrong code in a row after a
+correct password or key, all of that account's one-time codes are refused for 30
+seconds, doubling with each further wrong code to at most 15 minutes. The client
+sees the usual generic failure. The server logs a warning: someone may have the
+password or key. A successful login clears the count, as does replacing the
+enrollment, restarting the server, or a day without wrong codes. Attempts without
+the correct first factor never count, so strangers cannot lock anyone out.
 
 **Anti-enumeration is preserved.** Every login reaching the second-factor backend
 gets an identical challenge — a bogus username is challenged exactly like a real

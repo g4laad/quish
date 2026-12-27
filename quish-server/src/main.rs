@@ -149,7 +149,7 @@ fn main() -> anyhow::Result<()> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "quishd=info".into()),
+                .unwrap_or_else(|_| "quishd=info,quish_auth=warn".into()),
         )
         .init();
 

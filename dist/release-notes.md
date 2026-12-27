@@ -17,6 +17,7 @@ Keep a second way in, such as a console, and test a fresh login, shell and `quis
 - **`authorized_keys` that others can write to is now ignored**, as in OpenSSH. The user or root must own the file and every directory up to the home, with no group or other write access. Systems with a default umask of 002 often create these group-writable. Before upgrading, run `chmod go-w ~ ~/.config ~/.config/quish ~/.config/quish/authorized_keys` as each affected user.
 - **`deny_users` now matches the user ID.** Every login name that shares a denied user's UID is refused too.
 
+- **Repeated wrong one-time codes now pause an account.** The fifth in a row after a correct password or key refuses further codes for 30 seconds, doubling to at most 15 minutes. Check unattended jobs that set `QUISH_TOTP`.
 - **Client: `-L` and `-R` now also open a shell or run the command**, as in OpenSSH. They used to replace it, so `quish prod uptime` never ran `uptime` if the host had a configured forward. Add `-N` to scripts and services that only forward ports.
 
 The server log gives the reason for each PAM or `authorized_keys` refusal; clients see only a generic failure.

@@ -11,12 +11,12 @@
 //! server-side), so a bogus user is challenged and then denied exactly like a
 //! real user who fluffs the code.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use quish_proto::Prompt;
 use sha1::Sha1;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 
 use crate::{AuthBackend, ChallengeResponse, ChallengeState, ConnInfo, Credentials, Verdict};
 
@@ -26,6 +26,15 @@ pub const STEP_SECS: u64 = 30;
 pub const DIGITS: u32 = 6;
 /// Steps of clock skew tolerated on each side of "now" (±30 s).
 const SKEW_STEPS: u64 = 1;
+
+/// Wrong codes accepted without a pause, for typos and clock trouble.
+const FREE_FAILURES: u32 = 4;
+/// Pause after the next wrong code. Doubles with each further one, up to the cap.
+/// Three valid codes in a million at four guesses an hour take years to hit.
+const FIRST_PAUSE: Duration = Duration::from_secs(30);
+const MAX_PAUSE: Duration = Duration::from_secs(15 * 60);
+/// Forget failures after this long without another.
+const FAILURE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// HMAC digest selected at enrollment, never by the login request.
 #[derive(Clone, Copy, Debug)]
@@ -187,10 +196,52 @@ fn new_token() -> Option<String> {
 
 type SecretResolver = dyn Fn(&str) -> Option<Secret> + Send + Sync;
 
-/// One replay cache per monitor, shared across login methods.
+/// What one enrolled secret has been used for. Every login name that reaches the
+/// secret shares this, so an alias gets neither a second use nor more guesses.
+#[derive(Default)]
+struct Usage {
+    last_step: Option<u64>,
+    /// Wrong codes since the last login, and when the latest one was.
+    failures: Option<(u32, Instant)>,
+}
+
+impl Usage {
+    fn pause(failures: u32) -> Duration {
+        match failures.checked_sub(FREE_FAILURES + 1) {
+            None => Duration::ZERO,
+            Some(doublings) => (FIRST_PAUSE * (1 << doublings.min(16))).min(MAX_PAUSE),
+        }
+    }
+
+    fn paused(&self, now: Instant) -> bool {
+        self.failures
+            .is_some_and(|(count, last)| now.duration_since(last) < Self::pause(count))
+    }
+
+    /// Only a correct first factor gets here, so strangers cannot cause a pause.
+    fn record_failure(&mut self, user: &str, now: Instant) {
+        let count = self
+            .failures
+            .map_or(0, |(count, _)| count)
+            .saturating_add(1);
+        self.failures = Some((count, now));
+        let pause = Self::pause(count);
+        if !pause.is_zero() {
+            tracing::warn!(
+                %user,
+                failures = count,
+                pause_secs = pause.as_secs(),
+                "repeated wrong one-time codes after a correct password or key"
+            );
+        }
+    }
+}
+
+/// Reuse and guessing limits, one per monitor and shared across login methods.
 pub struct Verifier {
     secret_for: Box<SecretResolver>,
-    last_step: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Keyed by a digest of the enrolled secret.
+    usage: std::sync::Mutex<std::collections::HashMap<[u8; 32], Usage>>,
 }
 
 impl Verifier {
@@ -199,11 +250,15 @@ impl Verifier {
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             secret_for: Box::new(resolve),
-            last_step: Default::default(),
+            usage: Default::default(),
         })
     }
 
     fn complete(&self, resp: &ChallengeResponse) -> Verdict {
+        self.complete_at(resp, now_unix(), Instant::now())
+    }
+
+    fn complete_at(&self, resp: &ChallengeResponse, unix: u64, now: Instant) -> Verdict {
         let (Some(user), [answer]) = (&resp.state.pending_user, resp.responses.as_slice()) else {
             return Verdict::Deny;
         };
@@ -213,12 +268,29 @@ impl Verifier {
         let Some(secret) = (self.secret_for)(user) else {
             return Verdict::Deny;
         };
-        let now = now_unix();
-        let Some(step) = answer
+        let step = answer
             .parse()
             .ok()
-            .and_then(|code| secret.matching_step(code, now))
-        else {
+            .and_then(|code| secret.matching_step(code, unix));
+
+        // Check and count under one lock, or parallel guesses would all be free.
+        let mut usage = self.usage.lock().expect("TOTP cache poisoned");
+        let oldest = (unix / STEP_SECS).saturating_sub(SKEW_STEPS);
+        usage.retain(|_, used| {
+            used.last_step.is_some_and(|last| last >= oldest)
+                || used
+                    .failures
+                    .is_some_and(|(_, last)| now.duration_since(last) < FAILURE_TTL)
+        });
+        let used = usage
+            .entry(Sha256::digest(&*secret.key).into())
+            .or_default();
+        // Even a correct code waits. Not counting it keeps the pause from growing.
+        if used.paused(now) {
+            return Verdict::Deny;
+        }
+        let Some(step) = step else {
+            used.record_failure(user, now);
             return Verdict::Deny;
         };
         // Do not consume a valid code for an expired first factor.
@@ -226,14 +298,14 @@ impl Verifier {
         if expires_at.is_some_and(|expiry| expiry <= SystemTime::now()) {
             return Verdict::Deny;
         }
-        let mut used = self.last_step.lock().expect("TOTP cache poisoned");
-        let oldest = (now / STEP_SECS).saturating_sub(SKEW_STEPS);
-        used.retain(|_, last| *last >= oldest);
-        if used.get(user).is_some_and(|last| *last >= step) {
+        if used.last_step.is_some_and(|last| last >= step) {
             return Verdict::Deny;
         }
-        used.insert(user.clone(), step);
-        drop(used);
+        *used = Usage {
+            last_step: Some(step),
+            failures: None,
+        };
+        drop(usage);
         tracing::debug!(totp_digest = secret.algorithm.tag(), "TOTP factor verified");
         Verdict::Allow {
             user: user.clone(),
@@ -491,5 +563,112 @@ mod tests {
             .authenticate(&answer(state, &code), &creds("mallory"))
             .await;
         assert_eq!(v, Verdict::Deny);
+    }
+
+    const UNIX: u64 = 1_111_111_109;
+
+    fn reply(user: &str, code: u32) -> ChallengeResponse {
+        ChallengeResponse {
+            state: ChallengeState {
+                token: "t".into(),
+                factor: crate::FirstFactor::Password,
+                expires_at: None,
+                pending_user: (!user.is_empty()).then(|| user.into()),
+            },
+            responses: vec![Zeroizing::new(format!("{code:06}"))],
+        }
+    }
+
+    fn allowed(verdict: Verdict) -> bool {
+        matches!(verdict, Verdict::Allow { .. })
+    }
+
+    #[test]
+    fn wrong_codes_pause_an_account_for_growing_but_bounded_time() {
+        let verifier = Verifier::new(|_| Some(Secret::sha1(secret())));
+        let good = Secret::sha1(secret()).code(UNIX / STEP_SECS, DIGITS);
+        let wrong = (good + 1) % 1_000_000;
+        let start = Instant::now();
+        let guess = |user, code, at| allowed(verifier.complete_at(&reply(user, code), UNIX, at));
+
+        // A failed first factor never counts, whatever code follows it.
+        for _ in 0..100 {
+            assert!(!guess("", wrong, start));
+        }
+        let mut now = start;
+        for _ in 0..FREE_FAILURES {
+            assert!(!guess("alice", wrong, now));
+        }
+        for pause in [30, 60, 120, 240, 480, 900, 900] {
+            assert!(!guess("alice", wrong, now));
+            let end = now + Duration::from_secs(pause);
+            // Neither a correct code nor another name gets through, and trying
+            // does not extend the pause.
+            for user in ["alice", "ALICE"] {
+                assert!(!guess(user, good, end - Duration::from_millis(1)));
+            }
+            now = end;
+        }
+        // After the pause the right code works and clears the history.
+        assert!(guess("alice", good, now));
+        for _ in 0..FREE_FAILURES {
+            assert!(!guess("alice", wrong, now));
+        }
+        let usage = verifier.usage.lock().unwrap();
+        assert!(!usage.values().next().unwrap().paused(now));
+    }
+
+    #[test]
+    fn a_code_is_single_use_across_names_and_replays_are_not_guesses() {
+        let verifier = Verifier::new(|_| Some(Secret::sha1(secret())));
+        let good = Secret::sha1(secret()).code(UNIX / STEP_SECS, DIGITS);
+        let now = Instant::now();
+        assert!(allowed(verifier.complete_at(
+            &reply("alice", good),
+            UNIX,
+            now
+        )));
+        for _ in 0..=FREE_FAILURES {
+            for user in ["alice", "alias"] {
+                assert!(!allowed(verifier.complete_at(
+                    &reply(user, good),
+                    UNIX,
+                    now
+                )));
+            }
+        }
+        let next = UNIX + STEP_SECS;
+        let code = Secret::sha1(secret()).code(next / STEP_SECS, DIGITS);
+        assert!(allowed(verifier.complete_at(
+            &reply("alice", code),
+            next,
+            now
+        )));
+    }
+
+    #[test]
+    fn accounts_pause_independently_and_old_failures_are_forgotten() {
+        let key = |user: &str| Secret::sha1(user.as_bytes().repeat(4));
+        let verifier = Verifier::new(move |user| Some(key(user)));
+        let now = Instant::now();
+        let code = |user| key(user).code(UNIX / STEP_SECS, DIGITS);
+        for _ in 0..=FREE_FAILURES {
+            verifier.complete_at(&reply("alice", (code("alice") + 1) % 1_000_000), UNIX, now);
+        }
+        assert!(!allowed(verifier.complete_at(
+            &reply("alice", code("alice")),
+            UNIX,
+            now
+        )));
+        assert!(allowed(verifier.complete_at(
+            &reply("bobby", code("bobby")),
+            UNIX,
+            now
+        )));
+        let later = UNIX + FAILURE_TTL.as_secs();
+        verifier.complete_at(&reply("bobby", 0), later, now + FAILURE_TTL);
+        let usage = verifier.usage.lock().unwrap();
+        let alice: [u8; 32] = Sha256::digest(&*key("alice").key).into();
+        assert!(!usage.contains_key(&alice));
     }
 }
