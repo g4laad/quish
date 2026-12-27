@@ -81,8 +81,7 @@ pub fn drop_to_worker(chroot_dir: &str, username: &str) -> Result<()> {
 /// pubkey), taking the union over the worker process and all its
 /// `spawn_blocking` threads, counting only syscalls made AFTER the filter
 /// installs (so privileged setup like `chroot`/`setuid`/`prctl` is excluded).
-/// See `plans/021-worker-seccomp-sandbox.md` "Decision record" for the exact
-/// observed set. x86-64 only — the aarch64 numbers are untested.
+/// x86-64 only — the aarch64 numbers are untested.
 ///
 /// Entries are the observed syscalls plus a small margin of same-family
 /// siblings (batched/vectored I/O, `clone`/`exit_group`, `rt_sigreturn`,
@@ -96,9 +95,9 @@ pub fn drop_to_worker(chroot_dir: &str, username: &str) -> Result<()> {
 ///
 /// The TCP syscalls (`socket`/`connect`/`getsock*`/`setsock*`/`getpeername`)
 /// are included unconditionally rather than gated behind `allow_forward`, to
-/// avoid a second fragile allowlist matrix; at syscall-number granularity a
-/// `socket()` here can do nothing a forward channel couldn't already, and
-/// quinn's GSO/GRO probing in `Endpoint::new` needs `socket`/`bind` regardless.
+/// avoid a second fragile allowlist matrix; `socket()` is limited to TCP and UDP
+/// over IP, which a forward channel needs already, and quinn's GSO/GRO probing
+/// in `Endpoint::new` needs `socket`/`bind` regardless.
 const WORKER_SYSCALLS: &[libc::c_long] = &[
     // Datagram/stream socket I/O: QUIC UDP, the control/signing seqpackets
     // (SCM_RIGHTS rides recvmsg/sendmsg), and TCP-forward payload.
@@ -114,7 +113,7 @@ const WORKER_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_writev,
     libc::SYS_close,
     // Socket management: QUIC socket + quinn GSO/GRO probes, TCP forward.
-    libc::SYS_socket,
+    // `socket` itself has argument rules in `install_seccomp`.
     libc::SYS_bind,
     libc::SYS_connect,
     libc::SYS_getsockname,
@@ -139,6 +138,8 @@ const WORKER_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_gettimeofday,
     libc::SYS_clock_nanosleep,
     libc::SYS_nanosleep,
+    // The kernel resumes timed waits with this after SIGSTOP and SIGCONT.
+    libc::SYS_restart_syscall,
     // Randomness (rustls / getrandom).
     libc::SYS_getrandom,
     // Memory management (allocator, thread stacks, mmap'd regions).
@@ -214,6 +215,23 @@ pub fn install_seccomp(enforce: bool) -> Result<()> {
         libc::SYS_shutdown,
         vec![SeccompRule::new(vec![write_only])?],
     );
+    // Keep other protocol families and raw sockets out of an exploit's reach.
+    let mut sockets = Vec::new();
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
+            sockets.push(SeccompRule::new(vec![
+                SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family as u64)?,
+                // The remaining bits are SOCK_NONBLOCK and SOCK_CLOEXEC.
+                SeccompCondition::new(
+                    1,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(0xf),
+                    kind as u64,
+                )?,
+            ])?);
+        }
+    }
+    rules.insert(libc::SYS_socket, sockets);
     let arch = std::env::consts::ARCH
         .try_into()
         .map_err(|_| anyhow::anyhow!("no seccomp arch mapping for {}", std::env::consts::ARCH))?;
@@ -416,5 +434,76 @@ fn run_mkdir_helper(path: String) -> Result<()> {
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("mkdir {path}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    const CHILD: &str = "QUISH_TEST_FILTERED";
+
+    /// The filter covers a whole process, so rerun the calling test in a child.
+    fn filtered_child() -> Child {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = BufReader::new(child.stdout.as_mut().unwrap())
+            .lines()
+            .any(|line| line.unwrap().ends_with("filtered"));
+        assert!(ready, "child did not install the filter");
+        child
+    }
+
+    fn install_in_child() -> bool {
+        if std::env::var_os(CHILD).is_none() {
+            return false;
+        }
+        nix::sys::prctl::set_no_new_privs().unwrap();
+        super::install_seccomp(true).unwrap();
+        println!("filtered");
+        std::io::stdout().flush().unwrap();
+        true
+    }
+
+    #[test]
+    fn filter_survives_a_stop_during_a_timed_wait() {
+        if install_in_child() {
+            let (_tx, rx) = std::sync::mpsc::channel::<()>();
+            rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
+            return;
+        }
+        use nix::sys::signal::{Signal, kill};
+        let mut child = filtered_child();
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        std::thread::sleep(Duration::from_millis(200));
+        kill(pid, Signal::SIGSTOP).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        kill(pid, Signal::SIGCONT).unwrap();
+        // Don't close its output early.
+        std::io::copy(child.stdout.as_mut().unwrap(), &mut std::io::sink()).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
+    fn filter_kills_on_a_socket_outside_ip() {
+        if install_in_child() {
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let _ = std::os::unix::net::UnixDatagram::unbound();
+            return;
+        }
+        let status = filtered_child().wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGSYS));
     }
 }
