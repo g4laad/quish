@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen, Signal};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
-use tokio::io::{stderr, stdout};
+use tokio::io::{AsyncWrite, stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
@@ -93,7 +93,7 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         biased;
         // Status + response FIN ends the session. Cancel any open stdin rather
         // than requiring the exited peer to accept another FIN.
-        code = write_output(frames, &stalled) => code,
+        code = write_output(frames, &stalled, stdout(), stderr()) => code,
         code = input.pump() => code,
         // Dying by default would skip `RawMode`'s drop and leave the terminal
         // unusable. In raw mode even Ctrl-C arrives as input, not as a signal.
@@ -127,26 +127,67 @@ pub async fn killed() -> Result<anyhow::Error> {
     Ok(anyhow::anyhow!("ended by {name}"))
 }
 
+/// Write what has already arrived in one go, up to about this much. Each write to
+/// the terminal or a pipe crosses to a blocking thread and back, which for a
+/// command printing short lines costs far more than the data.
+const OUTPUT_BATCH: usize = 64 * 1024;
+
+type Frames = mpsc::Receiver<Result<ChannelMessage>>;
+
 async fn write_output(
-    mut frames: mpsc::Receiver<Result<ChannelMessage>>,
+    mut frames: Frames,
     stalled: &Notify,
+    mut out: impl AsyncWrite + Unpin,
+    mut err: impl AsyncWrite + Unpin,
 ) -> Result<i32> {
-    let mut out = stdout();
-    let mut err = stderr();
+    let mut next = None;
     loop {
-        match recv_output(&mut frames).await? {
+        let message = match next.take() {
+            Some(message) => message?,
+            None => recv_output(&mut frames).await?,
+        };
+        match message {
             // The server's input queue is full and the command is not reading.
             ChannelMessage::Data(d) if d.is_empty() => stalled.notify_waiters(),
-            ChannelMessage::Data(d) => crate::write_chunk(&mut out, &d)
-                .await
-                .context("writing stdout")?,
-            ChannelMessage::DataErr(d) => crate::write_chunk(&mut err, &d)
-                .await
-                .context("writing stderr")?,
+            ChannelMessage::Data(mut d) => {
+                next = gather(&mut d, &mut frames, |message| match message {
+                    ChannelMessage::Data(more) if !more.is_empty() => Ok(more),
+                    other => Err(other),
+                });
+                crate::write_chunk(&mut out, &d)
+                    .await
+                    .context("writing stdout")?;
+            }
+            ChannelMessage::DataErr(mut d) => {
+                next = gather(&mut d, &mut frames, |message| match message {
+                    ChannelMessage::DataErr(more) => Ok(more),
+                    other => Err(other),
+                });
+                crate::write_chunk(&mut err, &d)
+                    .await
+                    .context("writing stderr")?;
+            }
             ChannelMessage::ExitStatus(code) => return Ok(code),
             _ => bail!("unexpected terminal message"),
         }
     }
+}
+
+/// Append queued data of the same stream without waiting for more. Stop at the
+/// first other message and return it, so stdout and stderr keep their order.
+fn gather(
+    data: &mut Vec<u8>,
+    frames: &mut Frames,
+    same: impl Fn(ChannelMessage) -> Result<Vec<u8>, ChannelMessage>,
+) -> Option<Result<ChannelMessage>> {
+    while data.len() < OUTPUT_BATCH {
+        match frames.try_recv().ok()?.map(&same) {
+            Ok(Ok(more)) => data.extend_from_slice(&more),
+            Ok(Err(other)) => return Some(Ok(other)),
+            Err(error) => return Some(Err(error)),
+        }
+    }
+    None
 }
 
 /// Ctrl-C and Ctrl-\ outside raw mode, where the terminal turns them into signals.
@@ -384,6 +425,67 @@ mod tests {
             input.recv().await.unwrap().unwrap_err().kind(),
             ErrorKind::PermissionDenied
         );
+    }
+
+    #[tokio::test]
+    async fn queued_output_is_batched_without_reordering_streams() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+
+        type Writes = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
+        struct Recorder(&'static str, Writes);
+        impl AsyncWrite for Recorder {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.1.lock().unwrap().push((self.0, data.to_vec()));
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let out = |text: &str| Ok(ChannelMessage::Data(text.into()));
+        let err = |text: &str| Ok(ChannelMessage::DataErr(text.into()));
+        let run = async |messages: Vec<Result<ChannelMessage>>| {
+            let (tx, frames) = mpsc::channel(64);
+            for message in messages {
+                tx.send(message).await.unwrap();
+            }
+            let writes = Writes::default();
+            let recorder = |name| Recorder(name, writes.clone());
+            let result =
+                write_output(frames, &Notify::new(), recorder("out"), recorder("err")).await;
+            let writes = std::mem::take(&mut *writes.lock().unwrap());
+            (result, writes)
+        };
+
+        let messages = vec![
+            out("a"),
+            out("b"),
+            err("c"),
+            err("d"),
+            out("e"),
+            out(""), // a stall report, not output
+            out("f"),
+            Ok(ChannelMessage::ExitStatus(3)),
+        ];
+        let (result, writes) = run(messages).await;
+        assert_eq!(result.unwrap(), 3);
+        let expected: [(&str, &[u8]); 4] =
+            [("out", b"ab"), ("err", b"cd"), ("out", b"e"), ("out", b"f")];
+        assert!(writes.iter().map(|(n, d)| (*n, d.as_slice())).eq(expected));
+
+        // Output that arrived before a failure is still delivered.
+        let (result, writes) = run(vec![out("a"), out("b"), Err(anyhow::anyhow!("lost"))]).await;
+        assert_eq!(result.unwrap_err().to_string(), "lost");
+        assert_eq!(writes, [("out", b"ab".to_vec())]);
     }
 
     #[tokio::test]
