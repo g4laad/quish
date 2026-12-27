@@ -705,13 +705,15 @@ impl Connection {
             })
             .await?;
             raise_limits(&self.quic);
-            self.server.limiter.record_success(ip);
+            let user = quish_auth::claimed_user(authorization);
+            self.server.limiter.record_success(ip, user.as_deref());
             info!(%conn_id, "quish session authenticated");
             return Ok(());
         }
 
         sleep_until(started + self.server.backend.fail_delay()).await;
-        self.server.limiter.record_failure(ip);
+        let user = quish_auth::claimed_user(authorization);
+        self.server.limiter.record_failure(ip, user.as_deref());
         let reset = async {
             if retire {
                 // Timeout or expiry in transit: a verdict may already have

@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 /// How long an idle source's auth failures are remembered.
 const FAILURE_TTL: Duration = Duration::from_secs(600);
 
+/// Claimed names whose failures one source's login can clear. Enough to cover
+/// the failures that lead to the longest backoff.
+const TRACKED_NAMES: usize = 16;
+/// Longer names are counted but not tracked.
+const TRACKED_NAME_LEN: usize = 256;
+
 /// Handshakes one source may start at once, and the time to regain one. Well
 /// below the monitor's global signing budget, so no single source can spend it.
 const HANDSHAKE_BURST: u32 = 32;
@@ -150,7 +156,9 @@ pub struct RateLimiter {
 struct Entry {
     conns: usize,
     fails: u32,
-    last_seen: Instant,
+    last_failure: Instant,
+    /// Part of `fails`, by claimed name.
+    by_name: HashMap<String, u32>,
     handshakes: TokenBucket,
 }
 
@@ -159,16 +167,23 @@ impl Entry {
         Self {
             conns: 0,
             fails: 0,
-            last_seen: Instant::now(),
+            last_failure: Instant::now(),
+            by_name: HashMap::new(),
             handshakes: TokenBucket::new(HANDSHAKE_BURST, HANDSHAKE_REFILL),
+        }
+    }
+
+    fn recent_fails(&self, now: Instant) -> u32 {
+        if now.duration_since(self.last_failure) < FAILURE_TTL {
+            self.fails
+        } else {
+            0
         }
     }
 
     /// Whether dropping the entry would lift any limit still in force.
     fn in_use(&mut self, now: Instant) -> bool {
-        self.conns > 0
-            || (self.fails > 0 && now.duration_since(self.last_seen) < FAILURE_TTL)
-            || !self.handshakes.is_full(now)
+        self.conns > 0 || self.recent_fails(now) > 0 || !self.handshakes.is_full(now)
     }
 }
 
@@ -201,7 +216,6 @@ impl RateLimiter {
             return None;
         }
         entry.conns += 1;
-        entry.last_seen = now;
         Some(ConnGuard {
             limiter: self.clone(),
             ip,
@@ -212,7 +226,9 @@ impl RateLimiter {
     /// `base * 2^(fails-1)`, capped at `max_backoff`.
     pub fn backoff(&self, ip: IpAddr) -> Duration {
         let map = self.inner.lock().unwrap();
-        let fails = map.get(&source(ip)).map(|e| e.fails).unwrap_or(0);
+        let fails = map
+            .get(&source(ip))
+            .map_or(0, |e| e.recent_fails(Instant::now()));
         if fails == 0 {
             return Duration::ZERO;
         }
@@ -222,18 +238,34 @@ impl RateLimiter {
             .min(self.max_backoff)
     }
 
-    pub fn record_failure(&self, ip: IpAddr) {
+    /// Count a failed login as `user`, the unverified name it claimed.
+    pub fn record_failure(&self, ip: IpAddr, user: Option<&str>) {
         let mut map = self.inner.lock().unwrap();
         let entry = map.entry(source(ip)).or_insert_with(Entry::new);
+        let now = Instant::now();
+        if entry.recent_fails(now) == 0 {
+            entry.fails = 0;
+            entry.by_name.clear();
+        }
         entry.fails = entry.fails.saturating_add(1);
-        entry.last_seen = Instant::now();
+        entry.last_failure = now;
+        if let Some(user) = user.filter(|user| user.len() <= TRACKED_NAME_LEN) {
+            if let Some(count) = entry.by_name.get_mut(user) {
+                *count = count.saturating_add(1);
+            } else if entry.by_name.len() < TRACKED_NAMES {
+                entry.by_name.insert(user.to_owned(), 1);
+            }
+        }
     }
 
-    pub fn record_success(&self, ip: IpAddr) {
+    /// Forgive the failures for this name only. Otherwise anyone with an account
+    /// could guess at others without ever slowing down.
+    pub fn record_success(&self, ip: IpAddr, user: Option<&str>) {
         let mut map = self.inner.lock().unwrap();
-        if let Some(entry) = map.get_mut(&source(ip)) {
-            entry.fails = 0;
-            entry.last_seen = Instant::now();
+        if let Some(entry) = map.get_mut(&source(ip))
+            && let Some(count) = user.and_then(|user| entry.by_name.remove(user))
+        {
+            entry.fails = entry.fails.saturating_sub(count);
         }
     }
 }
@@ -249,7 +281,6 @@ impl Drop for ConnGuard {
         let mut map = self.limiter.inner.lock().unwrap();
         if let Some(entry) = map.get_mut(&self.ip) {
             entry.conns = entry.conns.saturating_sub(1);
-            entry.last_seen = Instant::now();
         }
     }
 }
@@ -292,13 +323,13 @@ mod tests {
     fn ipv6_sources_are_grouped_by_prefix_and_mapped_ipv4_is_ipv4() {
         let rl = RateLimiter::default();
         let fails = |ip: &str| !rl.backoff(ip.parse().unwrap()).is_zero();
-        rl.record_failure("2001:db8:0:1::1".parse().unwrap());
+        rl.record_failure("2001:db8:0:1::1".parse().unwrap(), Some("alice"));
         assert!(fails("2001:db8:0:1:ffff::2"));
         assert!(!fails("2001:db8:0:2::1"));
-        rl.record_failure("::ffff:10.0.0.1".parse().unwrap());
+        rl.record_failure("::ffff:10.0.0.1".parse().unwrap(), None);
         assert!(fails("10.0.0.1"));
         assert!(!fails("10.0.0.2"));
-        rl.record_success("2001:db8:0:1::3".parse().unwrap());
+        rl.record_success("2001:db8:0:1::3".parse().unwrap(), Some("alice"));
         assert!(!fails("2001:db8:0:1::1"));
     }
 
@@ -311,6 +342,7 @@ mod tests {
         assert!(entry.in_use(Instant::now()));
         assert!(!entry.in_use(refilled));
         entry.fails = 1;
+        entry.last_failure = Instant::now();
         assert!(entry.in_use(refilled));
         assert!(!entry.in_use(refilled + FAILURE_TTL));
         entry.conns = 1;
@@ -361,13 +393,17 @@ mod tests {
             Duration::from_secs(5),
         ));
         assert_eq!(rl.backoff(ip()), Duration::ZERO);
-        rl.record_failure(ip());
+        rl.record_failure(ip(), Some("alice"));
         assert_eq!(rl.backoff(ip()), Duration::from_millis(100));
-        rl.record_failure(ip());
+        rl.record_failure(ip(), Some("alice"));
         assert_eq!(rl.backoff(ip()), Duration::from_millis(200));
-        rl.record_failure(ip());
+        rl.record_failure(ip(), Some("alice"));
         assert_eq!(rl.backoff(ip()), Duration::from_millis(400));
-        rl.record_success(ip());
+        // Neither another account's login nor a token without a name helps.
+        rl.record_success(ip(), Some("mallory"));
+        rl.record_success(ip(), None);
+        assert_eq!(rl.backoff(ip()), Duration::from_millis(400));
+        rl.record_success(ip(), Some("alice"));
         assert_eq!(rl.backoff(ip()), Duration::ZERO);
     }
 
@@ -379,7 +415,7 @@ mod tests {
             Duration::from_secs(4),
         ));
         for _ in 0..10 {
-            rl.record_failure(ip());
+            rl.record_failure(ip(), Some("alice"));
         }
         assert_eq!(rl.backoff(ip()), Duration::from_secs(4));
     }

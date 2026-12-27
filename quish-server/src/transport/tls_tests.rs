@@ -515,7 +515,8 @@ pub(crate) async fn timeout_then_retry(
                 response.headers()[quish_proto::HEADER_ACCOUNT],
                 quish_proto::account_header(user).as_str()
             );
-            assert!(context.server.limiter.backoff(peer.ip()).is_zero());
+            // The failure belongs to another account.
+            assert_eq!(context.server.limiter.backoff(peer.ip()), delay);
         }
     }
     let Login::Ready { grant, .. } = *context.login.borrow() else {
