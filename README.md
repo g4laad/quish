@@ -49,6 +49,10 @@ after expiry can fail (HTTP 410 while draining). Nothing is replayed: start
 a fresh invocation to log in again. A connection survives a network outage of
 up to two minutes.
 
+If a host name has several addresses, the client tries them in order until a
+server answers, for at most 30 seconds altogether. It never tries another address
+after a server showed a certificate that is not trusted.
+
 For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
 piped input ends when both peers support `exec-stdin-eof`. If a signal cannot
 be sent, the client disconnects instead, which ends the remote command, and

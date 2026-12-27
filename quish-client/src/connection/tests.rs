@@ -378,7 +378,9 @@ async fn reconnecting_accepts_only_the_same_certificate_and_only_while_trusted()
         });
         server.set_server_config(Some(first.clone()));
         let host = Arc::new(Host::new(path.clone(), name).unwrap());
-        let transport = handshake(&client, addr, "localhost", &host).await.unwrap();
+        let transport = handshake(&client, addr, "localhost", &host, DEADLINE)
+            .await
+            .unwrap();
         if swapped {
             pin(Action::Rotate {
                 host: name.into(),
@@ -403,12 +405,69 @@ async fn reconnecting_accepts_only_the_same_certificate_and_only_while_trusted()
 }
 
 #[tokio::test]
+async fn other_addresses_are_tried_only_until_a_server_shows_a_certificate() {
+    let (config, trusted) = self_signed();
+    let (other, _) = self_signed();
+    let serve = |config: quinn::ServerConfig| {
+        let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = reached.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = incoming.await;
+            }
+        });
+        (addr, reached)
+    };
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent = (silent.local_addr().unwrap(), silent);
+    let home = private_dir();
+    let path = home.path().join("known_hosts");
+    Action::Add {
+        host: "localhost:4433".into(),
+        sha256: trusted,
+        minimum: Default::default(),
+    }
+    .apply(&path)
+    .unwrap();
+    let host = || Host::new(path.clone(), "localhost:4433");
+    let limit = Duration::from_secs(1);
+
+    let (good, _) = serve(config.clone());
+    let (_, addr, (result, _)) = reach(&[silent.0, good], "localhost", host, limit)
+        .await
+        .unwrap();
+    result.unwrap();
+    assert_eq!(addr, good);
+
+    let (good, reached) = serve(config);
+    let (bad, _) = serve(other);
+    let (_, addr, (result, host_seen)) =
+        reach(&[bad, good], "localhost", host, limit).await.unwrap();
+    assert!(format!("{:#}", result.unwrap_err()).contains("host key mismatch"));
+    assert!(addr == bad && host_seen.unknown().is_none());
+    assert!(!reached.load(std::sync::atomic::Ordering::Relaxed));
+
+    let started = Instant::now();
+    let error = reach(&[silent.0, silent.0], "localhost", host, limit)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("none of 2 addresses"),
+        "{error:#}"
+    );
+    assert!(started.elapsed() < 2 * limit);
+}
+
+#[tokio::test]
 async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certificate() {
     let (first, approved) = self_signed();
     let (second, _) = self_signed();
     let server = quinn::Endpoint::server(first.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let (ended, mut handshakes) = tokio::sync::mpsc::channel(4);
     let acceptor = server.clone();
     let _acceptor = tokio::spawn(async move {
@@ -421,7 +480,7 @@ async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certifica
     for (accepted, swapped) in [(false, false), (true, true), (true, false)] {
         let home = private_dir();
         let path = home.path().join("known_hosts");
-        let host = Host::new(path.clone(), "localhost:4433").unwrap();
+        let host = || Host::new(path.clone(), "localhost:4433");
         server.set_server_config(Some(first.clone()));
         let approve = async |key: &str, fp: &str| {
             assert_eq!((key, fp), ("localhost:4433", approved.as_str()));
@@ -433,7 +492,10 @@ async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certifica
             }
             accepted
         };
-        let connect = establish(&client, addr, "localhost", host, approve);
+        let connect = async {
+            let (client, addr, first) = reach(&[addr], "localhost", host, DEADLINE).await?;
+            establish(&client, addr, "localhost", first, approve).await
+        };
         let result = timeout(DEADLINE, connect).await.unwrap();
         assert_eq!(result.is_ok(), accepted && !swapped, "{:?}", result.err());
         if accepted {

@@ -484,6 +484,7 @@ pub(crate) struct Host {
     key: String,
     /// The only certificate to accept, once it was approved or connected to.
     expected: Option<String>,
+    presented: OnceLock<()>,
     unknown: OnceLock<String>,
     approval: OnceLock<Approval>,
 }
@@ -512,6 +513,7 @@ impl Host {
             path,
             key: host_key(key)?,
             expected: None,
+            presented: OnceLock::new(),
             unknown: OnceLock::new(),
             approval: OnceLock::new(),
         })
@@ -523,6 +525,7 @@ impl Host {
             path: self.path.clone(),
             key: self.key.clone(),
             expected: Some(fingerprint.to_owned()),
+            presented: OnceLock::new(),
             unknown: OnceLock::new(),
             approval: OnceLock::new(),
         }
@@ -532,6 +535,12 @@ impl Host {
     pub(crate) fn reconnect(&self) -> Result<Self> {
         let approval = self.approval.get().context("missing host verification")?;
         Ok(self.expecting(&approval.fingerprint))
+    }
+
+    /// Whether a server showed any certificate. If the connection failed after
+    /// that, trust was the question, and no other address may answer it.
+    pub(crate) fn presented(&self) -> bool {
+        self.presented.get().is_some()
     }
 
     /// The host and the certificate fingerprint that need the user's approval,
@@ -566,6 +575,7 @@ impl Host {
         now: u64,
         webpki: impl FnOnce() -> Option<WebPki>,
     ) -> Result<()> {
+        let _ = self.presented.set(());
         let fp = quish_proto::cert_fingerprint(der);
         ensure!(
             self.expected

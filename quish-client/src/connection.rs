@@ -49,14 +49,13 @@ impl Driver {
     ) -> Result<(Self, Arc<Host>)> {
         let shared = matches!(credentials, mux::Credentials::Bootstrap(_));
         let host_key = socket_target(&target.host, target.port);
-        let addr = tokio::net::lookup_host(&host_key)
+        let addrs: Vec<_> = tokio::net::lookup_host(&host_key)
             .await
             .context("resolving host")?
-            .next()
-            .with_context(|| format!("no address for {host_key}"))?;
+            .collect();
+        ensure!(!addrs.is_empty(), "no address for {host_key}");
         let uri = format!("https://{host_key}{}", target.path);
-        let endpoint = connect::endpoint(addr)?;
-        let host = Host::for_target(&host_key)?;
+        let host = || Host::for_target(&host_key);
         let approve = async |host: &str, fp: &str| {
             if shared {
                 // A detached master asks on the initiating terminal.
@@ -65,7 +64,9 @@ impl Driver {
                 prompt::accept_host(host, fp).await
             }
         };
-        let (transport, host) = establish(&endpoint, addr, &target.host, host, approve).await?;
+        let name = target.host.as_str();
+        let (endpoint, addr, first) = reach(&addrs, name, host, connect::HANDSHAKE_TIMEOUT).await?;
+        let (transport, host) = establish(&endpoint, addr, name, first, approve).await?;
         info!(%addr, "connected");
 
         let request = build_connect_request(uri)?;
@@ -76,7 +77,7 @@ impl Driver {
             if connected.elapsed() < connect::LOGIN_WINDOW && transport.close_reason().is_none() {
                 (transport, host)
             } else {
-                reconnect(&endpoint, addr, &target.host, transport, &host).await?
+                reconnect(&endpoint, addr, name, transport, &host).await?
             };
         let authorization = build_authorization(&target.user, kind, &secret, &transport)?;
         let driver = Self::authenticate(
@@ -181,27 +182,73 @@ impl Driver {
     }
 }
 
-/// Connect to a host whose certificate is trusted or gets approved. The user may
-/// take any time to answer, so ask between two handshakes, never during one.
+/// A finished handshake and the trust it was checked against.
+type Handshake = (Result<quinn::Connection>, Arc<Host>);
+
+/// How long one of several addresses may take, so that a dead one does not use
+/// up the time of the others.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Try each address until a server answers. Whatever it answers is the result:
+/// moving on after a wrong certificate would let the network pick the server.
+async fn reach(
+    addrs: &[SocketAddr],
+    name: &str,
+    host: impl Fn() -> Result<Host>,
+    limit: Duration,
+) -> Result<(quinn::Endpoint, SocketAddr, Handshake)> {
+    let end = Instant::now() + limit;
+    let mut failure = anyhow::anyhow!("no address");
+    for (index, &addr) in addrs.iter().enumerate() {
+        let left = end.saturating_duration_since(Instant::now());
+        let others = (addrs.len() - index - 1) as u32;
+        let share = if others == 0 {
+            left
+        } else {
+            (left / (others + 1)).min(ADDRESS_TIMEOUT)
+        };
+        let endpoint = match connect::endpoint(addr) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                failure = error;
+                continue;
+            }
+        };
+        let host = Arc::new(host()?);
+        let result = handshake(&endpoint, addr, name, &host, share).await;
+        match result {
+            Err(error) if !host.presented() => {
+                info!("{error:#}");
+                failure = error;
+            }
+            result => return Ok((endpoint, addr, (result, host))),
+        }
+    }
+    if addrs.len() > 1 {
+        failure = failure.context(format!("none of {} addresses answered", addrs.len()));
+    }
+    Err(failure)
+}
+
+/// Let the user approve an unknown certificate. That may take any time, so ask
+/// between two handshakes, never during one.
 async fn establish(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
     name: &str,
-    host: Host,
+    (first, host): Handshake,
     approve: impl AsyncFnOnce(&str, &str) -> bool,
 ) -> Result<(quinn::Connection, Arc<Host>)> {
-    let mut host = Arc::new(host);
-    let transport = match handshake(endpoint, addr, name, &host).await {
-        Ok(transport) => transport,
-        Err(error) => {
-            let Some((key, fp)) = host.unknown() else {
-                return Err(error);
-            };
-            ensure!(approve(key, fp).await, "host key not accepted for {key}");
-            host = Arc::new(host.enroll()?);
-            handshake(endpoint, addr, name, &host).await?
-        }
+    let error = match first {
+        Ok(transport) => return Ok((transport, host)),
+        Err(error) => error,
     };
+    let Some((key, fp)) = host.unknown() else {
+        return Err(error);
+    };
+    ensure!(approve(key, fp).await, "host key not accepted for {key}");
+    let host = Arc::new(host.enroll()?);
+    let transport = handshake(endpoint, addr, name, &host, connect::HANDSHAKE_TIMEOUT).await?;
     Ok((transport, host))
 }
 
@@ -217,7 +264,7 @@ async fn reconnect(
     let code = h3::error::Code::H3_NO_ERROR.value();
     old.close(quinn::VarInt::from_u64(code)?, b"");
     let host = Arc::new(host.reconnect()?);
-    let transport = handshake(endpoint, addr, name, &host)
+    let transport = handshake(endpoint, addr, name, &host, connect::HANDSHAKE_TIMEOUT)
         .await
         .context("reconnecting after the prompt")?;
     Ok((transport, host))
@@ -228,12 +275,13 @@ async fn handshake(
     addr: SocketAddr,
     name: &str,
     host: &Arc<Host>,
+    limit: Duration,
 ) -> Result<quinn::Connection> {
     let started = std::time::Instant::now();
     let connecting = endpoint
         .connect_with(connect::config(host.clone())?, addr, name)
         .context("starting connection")?;
-    let transport = tokio::time::timeout(connect::HANDSHAKE_TIMEOUT, connecting)
+    let transport = tokio::time::timeout(limit, connecting)
         .await
         .unwrap_or(Err(quinn::ConnectionError::TimedOut))
         .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
