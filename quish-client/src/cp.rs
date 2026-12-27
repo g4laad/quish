@@ -134,6 +134,17 @@ fn resolve_local_dst(dst: impl AsRef<Path>, dst_is_dir: bool, remote: &str) -> R
     }
 }
 
+/// Publishing renames over the destination, which would replace a device or
+/// FIFO with a file (as root, even `/dev/null`) instead of writing to it.
+fn check_replaceable(dst: &Path) -> Result<()> {
+    match dst.symlink_metadata() {
+        Ok(meta) if meta.is_file() || meta.is_symlink() => Ok(()),
+        Ok(_) => bail!("refusing to replace {dst:?}: not a regular file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("checking local destination {dst:?}")),
+    }
+}
+
 /// Remote landing path for an upload: `dst` itself, or `dst/<src_name>` when
 /// dst is empty, ".", "..", or ends with '/'.
 pub(crate) fn resolve_remote_dst(dst: &str, src_name: &str) -> String {
@@ -253,12 +264,13 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
         ) => {
             let options = args.mux.resolve(&host, &cfg);
             let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
-            let (local, is_dir) = spawn_blocking(move || {
+            let (remote, final_path) = spawn_blocking(move || -> Result<_> {
                 let is_dir = local.is_dir();
-                (local, is_dir)
+                let final_path = resolve_local_dst(local, is_dir, &remote)?;
+                check_replaceable(&final_path)?;
+                Ok((remote, final_path))
             })
-            .await?;
-            let final_path = resolve_local_dst(local, is_dir, &remote)?;
+            .await??;
             mux::run(&target, identity.as_deref(), options, async |conn| {
                 download_one(conn, &remote, &final_path, progress).await
             })
@@ -429,6 +441,8 @@ async fn receive_download(
             .unwrap_or(Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent).context("staging download")?;
         if write_download(file.as_file_mut(), rx)? {
+            // The destination may have changed during the transfer.
+            check_replaceable(&path)?;
             file.persist(path)
                 .map_err(|e| e.error)
                 .context("publishing download")?;
@@ -714,20 +728,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_download_rename_cleans_up_while_error_is_held() {
+    async fn download_never_replaces_a_special_file_that_appears_meanwhile() {
+        use std::os::unix::fs::FileTypeExt;
+
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("out");
-        std::fs::create_dir(&dst).unwrap();
+        check_replaceable(&dst).unwrap();
         let mut status = Some(ChannelMessage::ExitStatus(0));
-        let err = receive_download(async || Ok(status.take()), &dst)
-            .await
-            .unwrap_err();
-        assert!(dst.is_dir());
+        let err = receive_download(
+            async || {
+                if status.is_some() {
+                    std::os::unix::net::UnixListener::bind(&dst)?;
+                }
+                Ok(status.take())
+            },
+            &dst,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err:#}");
+        assert!(dst.symlink_metadata().unwrap().file_type().is_socket());
+        // The staging file is gone even while the error is held.
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
-        assert_eq!(
-            err.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::IsADirectory
-        );
+        assert!(check_replaceable(&dst).is_err());
+        assert!(check_replaceable(Path::new("/dev/null")).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        check_replaceable(&link).unwrap();
     }
 
     #[tokio::test]

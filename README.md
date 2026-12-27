@@ -479,6 +479,7 @@ Replacement requires write and search permission on the destination directory. I
 the inode: existing hard links and open descriptors still refer to the old file.
 Downloads rename a private temporary file over the local destination; they
 do not preserve its old permissions or follow a destination file symlink.
+They refuse to replace a device, FIFO, socket or directory.
 A successful flush and atomic rename do not guarantee durability after a crash.
 
 Uploads require `upload-end` support on both peers. Older peers can still
