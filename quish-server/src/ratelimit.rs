@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,74 @@ fn source(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
         ip => ip,
+    }
+}
+
+/// Connections without a login across all sources, like OpenSSH's MaxStartups
+/// 128:30:512. From `STARTUPS_BEGIN`, refuse at random with a probability that
+/// climbs from `STARTUPS_RATE` percent to certainty at `STARTUPS_FULL`. A plain
+/// cap would let a flood hold every slot, shutting out each real user until one
+/// happened to free up.
+const STARTUPS_BEGIN: usize = 128;
+const STARTUPS_RATE: usize = 30;
+const STARTUPS_FULL: usize = 512;
+
+#[derive(Default)]
+pub(crate) struct Startups(AtomicUsize);
+
+/// Counts one connection until it logs in or ends.
+pub(crate) struct Startup(Arc<Startups>);
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Startups {
+    /// Percentage of new connections to refuse with `count` already waiting.
+    fn refusal(count: usize) -> usize {
+        match count {
+            ..STARTUPS_BEGIN => 0,
+            STARTUPS_FULL.. => 100,
+            _ => {
+                STARTUPS_RATE
+                    + (100 - STARTUPS_RATE) * (count - STARTUPS_BEGIN)
+                        / (STARTUPS_FULL - STARTUPS_BEGIN)
+            }
+        }
+    }
+
+    /// `roll` is uniform in `0..100`. Only the accept loop calls this, so the
+    /// count cannot grow between the check and the increment.
+    fn admit(self: &Arc<Self>, roll: usize) -> Option<Startup> {
+        let count = self.0.load(Ordering::Relaxed);
+        if roll < Self::refusal(count) {
+            return None;
+        }
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if count + 1 == STARTUPS_BEGIN {
+            tracing::warn!(
+                count = STARTUPS_BEGIN,
+                "many connections without a login; refusing some new ones at random"
+            );
+        }
+        Some(Startup(self.clone()))
+    }
+
+    pub(crate) fn try_admit(self: &Arc<Self>) -> Option<Startup> {
+        let mut bytes = [0; 4];
+        // Without randomness, refuse as soon as any refusal is due.
+        let roll = match quish_tls::PROVIDER.secure_random.fill(&mut bytes) {
+            Ok(()) => u32::from_ne_bytes(bytes) as usize % 100,
+            Err(_) => 0,
+        };
+        self.admit(roll)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -246,6 +315,26 @@ mod tests {
         assert!(!entry.in_use(refilled + FAILURE_TTL));
         entry.conns = 1;
         assert!(entry.in_use(refilled + FAILURE_TTL));
+    }
+
+    #[test]
+    fn startups_are_refused_at_random_then_entirely_and_released_on_drop() {
+        assert_eq!(Startups::refusal(STARTUPS_BEGIN - 1), 0);
+        assert_eq!(Startups::refusal(STARTUPS_BEGIN), 30);
+        assert_eq!(Startups::refusal((STARTUPS_BEGIN + STARTUPS_FULL) / 2), 65);
+        assert_eq!(Startups::refusal(STARTUPS_FULL), 100);
+
+        let startups = Arc::<Startups>::default();
+        let mut held: Vec<_> = (0..STARTUPS_BEGIN)
+            .map(|_| startups.admit(0).unwrap())
+            .collect();
+        assert!(startups.admit(29).is_none());
+        while held.len() < STARTUPS_FULL {
+            held.push(startups.admit(99).unwrap());
+        }
+        assert!(startups.admit(99).is_none());
+        held.truncate(STARTUPS_BEGIN - 1);
+        assert!(startups.admit(0).is_some());
     }
 
     #[test]

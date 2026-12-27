@@ -581,7 +581,8 @@ version exceptions from `deny.toml` when upstream requirements converge.
 64 KiB frame cap; address validation before any handshake work (one extra round
 trip per connection); per-source connection cap, handshake rate and exponential
 auth backoff (a source is an IPv4 address or IPv6 /64); small stream and buffer
-limits until login; five minutes to complete a login; per-connection
+limits until login; five minutes to complete a login; random refusal of new
+connections from 128 without a login, total refusal at 512; per-connection
 channel and auth-attempt caps; auth deadline; QUIC idle timeout (with client
 keep-alive so idle shells survive); centralized constant-time auth-failure floor
 (identical 401 for every failure cause). The frame decoder is fuzzed

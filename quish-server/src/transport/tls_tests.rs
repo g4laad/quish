@@ -306,6 +306,7 @@ fn shared(
         path: "/quish".into(),
         backend: Arc::new(backend),
         limiter: Arc::new(limiter),
+        startups: Default::default(),
         next_conn: std::sync::atomic::AtomicU64::new(2),
         max_auth_fails: 2,
         login_deadline,
@@ -314,7 +315,7 @@ fn shared(
 }
 
 /// The production accept loop and limits, with one connection slot per source.
-fn serve_dev(login_deadline: Duration) -> (Endpoint, std::net::SocketAddr) {
+fn serve_dev(login_deadline: Duration) -> (Endpoint, std::net::SocketAddr, Arc<super::Server>) {
     let (key, verifier) = identity();
     let (client, _) = endpoints(
         quish_tls::client(verifier).unwrap(),
@@ -334,17 +335,15 @@ fn serve_dev(login_deadline: Duration) -> (Endpoint, std::net::SocketAddr) {
         admission_lifetime: Duration::from_secs(60),
     };
     let limiter = super::RateLimiter::new(1, Duration::ZERO, Duration::ZERO);
-    tokio::spawn(super::serve(
-        endpoint,
-        shared(backend, limiter, login_deadline),
-    ));
-    (client, addr)
+    let server = shared(backend, limiter, login_deadline);
+    tokio::spawn(super::serve(endpoint, server.clone()));
+    (client, addr, server)
 }
 
 #[tokio::test]
 async fn unvalidated_address_gets_a_retry_and_takes_no_connection_slot() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (client, addr) = serve_dev(super::LOGIN_DEADLINE);
+        let (client, addr, server) = serve_dev(super::LOGIN_DEADLINE);
         // Replay a real Initial from a socket that never answers the reply.
         let forged = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let _pending = client
@@ -361,6 +360,7 @@ async fn unvalidated_address_gets_a_retry_and_takes_no_connection_slot() {
         };
         assert_eq!(reply[0] & 0xf0, 0xf0, "not a QUIC v1 Retry");
         assert!(reply.len() < sent);
+        assert_eq!(server.startups.count(), 0);
         // The source's only slot is still free.
         client.connect(addr, "localhost").unwrap().await.unwrap();
     })
@@ -371,7 +371,7 @@ async fn unvalidated_address_gets_a_retry_and_takes_no_connection_slot() {
 #[tokio::test]
 async fn anonymous_connection_is_bounded_and_closed_at_the_login_deadline() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (client, addr) = serve_dev(Duration::from_millis(500));
+        let (client, addr, server) = serve_dev(Duration::from_millis(500));
         let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
         let (_driver, mut requests) = h3::client::builder()
             .enable_extended_connect(true)
@@ -396,6 +396,7 @@ async fn anonymous_connection_is_bounded_and_closed_at_the_login_deadline() {
         assert!(filled.await.is_err());
         assert!(held.len() <= super::PRELOGIN_REQUESTS as usize);
         assert!(conn.close_reason().is_none());
+        assert_eq!(server.startups.count(), 1);
         conn.closed().await;
     })
     .await
@@ -406,7 +407,7 @@ async fn anonymous_connection_is_bounded_and_closed_at_the_login_deadline() {
 async fn login_raises_limits_and_disarms_the_login_deadline() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let login_deadline = Duration::from_millis(500);
-        let (client, addr) = serve_dev(login_deadline);
+        let (client, addr, server) = serve_dev(login_deadline);
         let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
         let (_driver, mut requests) = h3::client::builder()
             .enable_extended_connect(true)
@@ -430,6 +431,11 @@ async fn login_raises_limits_and_disarms_the_login_deadline() {
         }
         tokio::time::sleep(login_deadline).await;
         assert!(conn.close_reason().is_none());
+        assert_eq!(
+            server.startups.count(),
+            0,
+            "a login still counts as anonymous"
+        );
     })
     .await
     .expect("login did not raise the limits");

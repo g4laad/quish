@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::channel::{self, ForwardManager, FullStream as ReqStream};
 use crate::ipc::Grant;
-use crate::ratelimit::RateLimiter;
+use crate::ratelimit::{RateLimiter, Startup, Startups};
 use crate::worker::MonitorClient;
 
 #[cfg(test)]
@@ -398,6 +398,7 @@ pub async fn run(
         path,
         backend,
         limiter: Arc::default(),
+        startups: Arc::default(),
         next_conn: AtomicU64::new(1),
         max_auth_fails,
         login_deadline: LOGIN_DEADLINE,
@@ -412,6 +413,7 @@ struct Server {
     path: String,
     backend: Arc<Backend>,
     limiter: Arc<RateLimiter>,
+    startups: Arc<Startups>,
     next_conn: AtomicU64,
     max_auth_fails: u32,
     login_deadline: Duration,
@@ -427,6 +429,10 @@ async fn serve(endpoint: quinn::Endpoint, server: Arc<Server>) {
             let _ = incoming.retry();
             continue;
         }
+        let Some(startup) = server.startups.try_admit() else {
+            incoming.refuse();
+            continue;
+        };
         // Per-source limits: reject before the handshake if over either one.
         let Some(guard) = server.limiter.admit(incoming.remote_address().ip()) else {
             incoming.refuse();
@@ -435,14 +441,18 @@ async fn serve(endpoint: quinn::Endpoint, server: Arc<Server>) {
         let server = server.clone();
         tokio::spawn(async move {
             let _guard = guard; // released when the connection ends
-            if let Err(e) = handle_connection(incoming, server).await {
+            if let Err(e) = handle_connection(incoming, server, startup).await {
                 warn!(error = %e, "connection ended with error");
             }
         });
     }
 }
 
-async fn handle_connection(incoming: quinn::Incoming, server: Arc<Server>) -> Result<()> {
+async fn handle_connection(
+    incoming: quinn::Incoming,
+    server: Arc<Server>,
+    startup: Startup,
+) -> Result<()> {
     let login_deadline = Instant::now() + server.login_deadline;
     let conn = timeout_at(login_deadline, incoming)
         .await
@@ -498,6 +508,7 @@ async fn handle_connection(incoming: quinn::Incoming, server: Arc<Server>) -> Re
             }
         };
         drop(changes);
+        drop(startup); // no longer anonymous
         if let Login::Ready { deadline, .. } = state {
             deadline.wait().await;
             context.login.closed().await;
