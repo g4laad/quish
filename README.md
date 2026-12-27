@@ -634,8 +634,9 @@ connections from 128 without a login, total refusal at 512; per-connection
 channel and auth-attempt caps; at most 256 live shells, commands and transfers
 per account; auth deadline; QUIC idle timeout (with client
 keep-alive so idle shells survive); centralized constant-time auth-failure floor
-(identical 401 for every failure cause). The frame decoder is fuzzed
-(`cargo +nightly fuzz run decode --fuzz-dir quish-proto/fuzz`).
+(identical 401 for every failure cause). The frame decoder and the login
+headers are fuzzed (`cargo +nightly fuzz run decode --fuzz-dir quish-proto/fuzz`,
+and the same with `login`).
 
 Server-side authorization: `allow_users` / `deny_users` (config keys, or the
 repeatable `--allow-user` / `--deny-user` flags) scope who may log in, sshd-style.

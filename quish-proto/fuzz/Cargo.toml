@@ -10,7 +10,9 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+base64 = "0.23.1"
 libfuzzer-sys = "0.4"
+quish-auth = { version = "0.2.0", path = "../../quish-auth" }
 
 [dependencies.quish-proto]
 path = ".."
@@ -18,6 +20,13 @@ path = ".."
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login"
+path = "fuzz_targets/login.rs"
 test = false
 doc = false
 bench = false

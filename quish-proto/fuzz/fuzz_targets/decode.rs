@@ -1,7 +1,6 @@
 #![no_main]
-//! Fuzz the frame decoder — the pre-auth attack surface. `decode` and `parse_len`
-//! run on attacker-controlled bytes before any authentication, so they must never
-//! panic, hang, or over-allocate on arbitrary input.
+//! Fuzz the frame decoder. Any logged-in user controls these bytes, and the worker
+//! serves every user, so decoding must never panic, hang or over-allocate.
 
 use libfuzzer_sys::fuzz_target;
 use quish_proto::{AcceptedSignal, ChannelMessage, ChannelOpen, FrameDecoder, decode};

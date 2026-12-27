@@ -161,7 +161,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
-      - name: Smoke-fuzz the frame decoder
+      - name: Smoke-fuzz the frame decoder and login headers
         run: |
           cargo install --locked cargo-fuzz
           cargo +nightly fuzz run decode --fuzz-dir quish-proto/fuzz -- -max_total_time=60
+          cargo +nightly fuzz run login --fuzz-dir quish-proto/fuzz -- -max_total_time=60
