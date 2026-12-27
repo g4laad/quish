@@ -44,7 +44,7 @@ pub(super) async fn download(
             return session
                 .complete(
                     no_input(frames),
-                    drain_output(super::Output::File(send), descriptor(out)?, None, false),
+                    drain_output(super::Output::File(send), descriptor(out)?, None),
                 )
                 .await;
         }

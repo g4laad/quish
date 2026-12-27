@@ -433,6 +433,16 @@ fn shell_user_can_reopen_the_terminal_by_name_privsep() {
 
 #[test]
 #[ignore]
+fn shell_exit_does_not_wait_for_a_detached_process_privsep() {
+    let server = PrivsepServer::start();
+    let input = "setsid sleep 30 &\nseq -s, 5000\nexit\n";
+    let out = shell_output(&server, &test_user(), &test_password(), input);
+    // Output still queued when the shell exits must not be lost.
+    assert!(out.contains(",4999,5000"), "{out:?}");
+}
+
+#[test]
+#[ignore]
 fn oversized_command_does_not_kill_the_monitor_privsep() {
     // Guards plan 001: a ~63 KiB argument is above the worker's 60 KiB
     // MAX_SPAWN_ARG_LEN cap (but below the ~2 MB argv limit), so the channel is

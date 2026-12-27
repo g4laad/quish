@@ -33,7 +33,6 @@ pub(super) async fn run(
             Output::Terminal(&stream),
             descriptor(stdout)?,
             Some(descriptor(stderr)?),
-            false,
         );
         session.complete(input, output).await
     })

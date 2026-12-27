@@ -206,7 +206,36 @@ impl Session {
             result = &mut collect => result,
         }
     }
+
+    /// Like [`Self::complete`], but don't wait for the terminal to close after
+    /// the shell exits: a detached process can hold it open for good.
+    async fn complete_shell(
+        mut self,
+        input: impl Future<Output = Result<()>>,
+        output: Output<'_, '_>,
+        terminal: RegisteredFd,
+    ) -> Result<i32> {
+        if let Some(ready) = self.collect.take() {
+            let _ = ready.send(());
+        }
+        let (exited, exit) = oneshot::channel();
+        let collect = async {
+            let ((), code) = tokio::try_join!(drain_terminal(output, terminal, exit), async {
+                let code = self.exit.await??;
+                let _ = exited.send(());
+                Ok(code)
+            })?;
+            Ok(code)
+        };
+        tokio::pin!(collect);
+        tokio::select! {
+            biased;
+            result = input => { result?; collect.await }
+            result = &mut collect => result,
+        }
+    }
 }
+
 // Pipes and PTYs are epollable on Linux. Owning them in the pump future means
 // even a blocked write releases its descriptor immediately on cancellation.
 fn descriptor(fd: OwnedFd) -> Result<RegisteredFd> {
@@ -255,11 +284,49 @@ impl Output<'_, '_> {
     }
 }
 
+/// Relay terminal output until it closes. After `exit`, send only what the
+/// kernel still holds, even if a detached process keeps writing.
+async fn drain_terminal(
+    mut send: Output<'_, '_>,
+    terminal: RegisteredFd,
+    mut exit: oneshot::Receiver<()>,
+) -> Result<()> {
+    /// More than a Linux terminal can buffer (64 KiB plus one 4 KiB line).
+    const REMAINDER: usize = 128 * 1024;
+    let mut buf = vec![0; 8192];
+    loop {
+        tokio::select! {
+            n = read_output(Some(&terminal), &mut buf) => match n {
+                Ok(0) => return Ok(()),
+                Err(e) if shell::pty_closed(&e) => return Ok(()),
+                Err(e) => return Err(e.into()),
+                Ok(n) => send.write(DataFrame::Data(&buf[..n]).encode()?).await?,
+            },
+            _ = &mut exit => break,
+        }
+    }
+    let mut left = REMAINDER;
+    while left > 0 {
+        // An empty read makes the kernel deliver pending writes first, so
+        // WouldBlock means that nothing written before the exit remains.
+        match terminal.get_ref().read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                send.write(DataFrame::Data(&buf[..n]).encode()?).await?;
+                left = left.saturating_sub(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || shell::pty_closed(&e) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn drain_output(
     mut send: Output<'_, '_>,
     stdout: RegisteredFd,
     mut stderr: Option<RegisteredFd>,
-    pty: bool,
 ) -> Result<()> {
     let mut stdout = Some(stdout);
     // Keep the buffers out of the nested session/select futures; moving
@@ -274,7 +341,6 @@ async fn drain_output(
         tokio::select! {
             n = read_output(stdout.as_ref(), &mut out) => match n {
                 Ok(0) => stdout = None,
-                Err(e) if pty && shell::pty_closed(&e) => stdout = None,
                 Err(e) => return Err(e.into()),
                 Ok(n) => send.write(DataFrame::Data(&out[..n]).encode()?).await?,
             },

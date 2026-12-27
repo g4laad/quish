@@ -1,7 +1,7 @@
 //! Interactive shell: both adapters merge stderr into PTY output.
 use super::{
     FrameReader, Frames, Output, Resources, SendHalf, Session, descriptor, drain_chunks,
-    drain_output, flush_writer, read_loop, with_terminal, write_bytes,
+    flush_writer, read_loop, with_terminal, write_bytes,
 };
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
@@ -30,9 +30,10 @@ pub(super) async fn run(
             let stream = tokio::sync::Mutex::new(send);
             with_terminal(reader, &stream, None, |frames| async {
                 session
-                    .complete(
+                    .complete_shell(
                         Input::Master(input).pump(frames),
-                        drain_output(Output::Terminal(&stream), output, None, true),
+                        Output::Terminal(&stream),
+                        output,
                     )
                     .await
             })
