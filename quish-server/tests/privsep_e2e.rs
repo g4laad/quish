@@ -391,12 +391,20 @@ fn interactive_shell_runs_a_command_privsep() {
     let pw = test_password();
     let server = PrivsepServer::start();
 
-    let mut child = spawn_interactive_client(&server, &user, &pw);
+    let out = shell_output(&server, &user, &pw, "echo pty-marker-$$\nexit\n");
+    assert!(
+        out.contains("pty-marker-"),
+        "shell did not run the command (no marker): {out:?}"
+    );
+}
+
+/// Run `input` in an interactive shell, which must end the client within 10 s.
+fn shell_output(server: &PrivsepServer, user: &str, password: &str, input: &str) -> String {
+    let mut child = spawn_interactive_client(server, user, password);
     let mut stdin = child.stdin.take().expect("piped stdin");
     stdin
-        .write_all(b"echo pty-marker-$$\nexit\n")
+        .write_all(input.as_bytes())
         .expect("write to client stdin");
-    stdin.flush().expect("flush client stdin");
 
     let mut stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel();
@@ -405,20 +413,22 @@ fn interactive_shell_runs_a_command_privsep() {
         let _ = stdout.read_to_string(&mut buf);
         let _ = tx.send(buf);
     });
-    let out = match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(buf) => buf,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("interactive client produced no stdout within 10s");
-        }
-    };
-    let status = child.wait().expect("wait interactive client");
+    let out = rx.recv_timeout(Duration::from_secs(10));
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    child.wait().expect("wait interactive client");
+    out.expect("interactive client did not end within 10s")
+}
 
-    assert!(
-        out.contains("pty-marker-"),
-        "shell did not run the command (no marker); status={status:?}, stdout={out:?}"
-    );
+#[test]
+#[ignore]
+fn shell_user_can_reopen_the_terminal_by_name_privsep() {
+    let server = PrivsepServer::start();
+    // The echoed input contains the expression, only the output its value.
+    let input = "exec 3<>$(tty) && echo reopened-$((40 + 2))\nexit\n";
+    let out = shell_output(&server, &test_user(), &test_password(), input);
+    assert!(out.contains("reopened-42"), "{out:?}");
 }
 
 #[test]

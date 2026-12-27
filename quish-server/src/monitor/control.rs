@@ -386,10 +386,11 @@ impl State {
         if !opened {
             return reply(sock, id, Response::Failed).await;
         }
-        if let Err(denial) = self.login(grant) {
-            return reply(sock, id, denial).await;
-        }
-        let streams = match program.streams() {
+        let uid = match self.login(grant) {
+            Ok(login) => login.user.uid,
+            Err(denial) => return reply(sock, id, denial).await,
+        };
+        let streams = match program.streams(uid) {
             Ok(streams) => streams,
             Err(e) => {
                 warn!(error = %e, "session streams failed");

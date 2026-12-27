@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, fchown};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -161,7 +161,7 @@ pub(super) struct Streams {
 }
 
 impl Program {
-    pub(super) fn streams(&self) -> Result<Streams> {
+    pub(super) fn streams(&self, uid: u32) -> Result<Streams> {
         match self {
             Self::Shell { .. } => {
                 let master =
@@ -176,6 +176,9 @@ impl Program {
                     .open(&path)
                     .context("open pts")?
                     .into();
+                // It belongs to whoever opened the master. Programs such as
+                // screen and pinentry reopen it by name as the user.
+                fchown(&slave, Some(uid), None).context("chown pts")?;
                 Ok(Streams {
                     child: [slave.try_clone()?, slave.try_clone()?, slave],
                     tty: Some(path),
