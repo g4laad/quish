@@ -192,8 +192,12 @@ mod tests {
         }
 
         let runtime = Runtime::open()?;
-        let _starting = runtime.bind(&"0".repeat(64))?;
-        let ready = runtime.bind(&"1".repeat(64))?;
+        let bind = |id: String| {
+            let lock = runtime.try_lock(&id)?.context("lock taken")?;
+            runtime.bind(&id, lock)
+        };
+        let _starting = bind("0".repeat(64))?;
+        let ready = bind("1".repeat(64))?;
         let master = async {
             let reply = Reply::Status(Status {
                 id: id.clone(),

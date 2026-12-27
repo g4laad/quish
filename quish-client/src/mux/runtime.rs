@@ -8,7 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{self, AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{
+    self, AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Stat,
+};
 use rustix::io::Errno;
 use rustix::net::{self, SocketAddrUnix};
 use rustix::process::geteuid;
@@ -22,11 +24,13 @@ pub(crate) struct Runtime {
     dir: Arc<OwnedFd>,
 }
 
+/// A published socket and, unless retired, the election lock for its name.
 pub(crate) struct Bound {
     listener: UnixListener,
     runtime: Runtime,
     id: String,
     inode: OwnedFd,
+    lock: Option<File>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -69,7 +73,7 @@ impl Runtime {
         Self::open_at(Path::new(&root)).context("opening private master directory")
     }
 
-    fn open_at(root: &Path) -> Result<Self> {
+    pub(super) fn open_at(root: &Path) -> Result<Self> {
         ensure!(
             root.is_absolute() && !root.components().any(|c| c == Component::ParentDir),
             "XDG_RUNTIME_DIR must be absolute without '..'"
@@ -182,8 +186,8 @@ impl Runtime {
         Ok(acquired)
     }
 
-    /// The caller holds the verified election lock until after `Bound` drops.
-    pub(crate) fn bind(&self, id: &str) -> Result<Bound> {
+    /// `lock` is the verified election lock. It outlives the published name.
+    pub(crate) fn bind(&self, id: &str, lock: File) -> Result<Bound> {
         if let Some(inode) = self.socket(id)? {
             // A full backlog is not a stale owner. Probe without blocking the
             // executor or sending any bytes to a possibly live listener.
@@ -215,16 +219,23 @@ impl Runtime {
             runtime: self.clone(),
             id: id.to_owned(),
             inode,
+            lock: Some(lock),
         })
     }
 
-    fn unlink(&self, id: &str, inode: &OwnedFd) -> Result<()> {
+    /// Only the lock holder replaces a name, so it stays ours after this check.
+    fn check_owned(&self, id: &str, inode: &OwnedFd) -> Result<()> {
         let current = fs::statat(&*self.dir, id, AtFlags::SYMLINK_NOFOLLOW)?;
         validate(&current, FileType::Socket, geteuid().as_raw())?;
         ensure!(
             same_inode(&current, &fs::fstat(inode)?),
             "master socket was replaced"
         );
+        Ok(())
+    }
+
+    fn unlink(&self, id: &str, inode: &OwnedFd) -> Result<()> {
+        self.check_owned(id, inode)?;
         fs::unlinkat(&*self.dir, id, AtFlags::empty())?;
         Ok(())
     }
@@ -235,6 +246,25 @@ impl Bound {
         let (stream, _) = self.listener.accept().await?;
         verify_peer(&stream, geteuid().as_raw())?;
         Ok(stream)
+    }
+
+    /// Leave the public name to a successor, but stay reachable for local
+    /// control under this master's own random ID. The lock goes last: until the
+    /// name is free, a successor could not bind it.
+    pub(crate) fn retire(&mut self, generation: &str) -> Result<()> {
+        ensure!(valid_id(generation), "invalid master ID");
+        self.runtime.check_owned(&self.id, &self.inode)?;
+        let dir = &*self.runtime.dir;
+        fs::renameat_with(
+            dir,
+            self.id.as_str(),
+            dir,
+            generation,
+            RenameFlags::NOREPLACE,
+        )?;
+        generation.clone_into(&mut self.id);
+        self.lock = None;
+        Ok(())
     }
 }
 
@@ -272,6 +302,11 @@ mod tests {
         let runtime = Runtime::open_at(root.path()).unwrap();
         let path = root.path().join("quish").join(ID);
         (root, runtime, path)
+    }
+
+    fn bind(runtime: &Runtime) -> Bound {
+        let lock = runtime.try_lock(ID).unwrap().unwrap();
+        runtime.bind(ID, lock).unwrap()
     }
 
     #[test]
@@ -321,8 +356,7 @@ mod tests {
         disk::rename(&dir, &pinned).unwrap();
         symlink(root.path(), &dir).unwrap();
         disk::write(&path, "untouched").unwrap();
-        let _lock = runtime.try_lock(ID).unwrap().unwrap();
-        let bound = runtime.bind(ID).unwrap();
+        let bound = bind(&runtime);
         let _client = runtime.connect(ID).await.unwrap().unwrap();
         let _server = bound.accept().await.unwrap();
         assert_eq!(runtime.ids().unwrap(), [ID]);
@@ -337,13 +371,18 @@ mod tests {
         for invalid in ["../escape", &ID.to_uppercase(), &ID[1..]] {
             assert!(runtime.connect(invalid).await.is_err());
             assert!(runtime.try_lock(invalid).is_err());
-            assert!(runtime.bind(invalid).is_err());
+            assert!(
+                runtime
+                    .bind(invalid, tempfile::tempfile().unwrap())
+                    .is_err()
+            );
         }
-        let _lock = runtime.try_lock(ID).unwrap().unwrap();
+        let lock = runtime.try_lock(ID).unwrap().unwrap();
+        let bind = || runtime.bind(ID, lock.try_clone().unwrap());
         disk::write(&path, "not a socket").unwrap();
         chmod(&path, 0o600);
         assert!(runtime.connect(ID).await.is_err());
-        assert!(runtime.bind(ID).is_err());
+        assert!(bind().is_err());
         assert_eq!(disk::read(&path).unwrap(), b"not a socket");
         disk::remove_file(&path).unwrap();
         let target = path.with_extension("target");
@@ -351,12 +390,12 @@ mod tests {
         chmod(&target, 0o600);
         symlink(&target, &path).unwrap();
         assert!(runtime.connect(ID).await.is_err());
-        assert!(runtime.bind(ID).is_err());
+        assert!(bind().is_err());
         assert!(path.is_symlink());
         disk::rename(&target, &path).unwrap();
         chmod(&path, 0o660);
         assert!(runtime.connect(ID).await.is_err());
-        assert!(runtime.bind(ID).is_err());
+        assert!(bind().is_err());
         assert!(path.exists());
     }
 
@@ -368,25 +407,54 @@ mod tests {
         chmod(&path, 0o600);
         assert!(runtime.connect(ID).await.unwrap().is_none());
         assert!(path.exists());
-        let _lock = runtime.try_lock(ID).unwrap().unwrap();
-        let bound = runtime.bind(ID).unwrap();
+        let bound = bind(&runtime);
+        assert!(runtime.try_lock(ID).unwrap().is_none());
         assert_eq!(
             disk::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(runtime.bind(ID).is_err());
+        let lock = bound.lock.as_ref().unwrap().try_clone().unwrap();
+        assert!(runtime.bind(ID, lock).is_err());
         let _client = runtime.connect(ID).await.unwrap().unwrap();
         drop(bound);
         assert!(!path.exists());
     }
 
     #[tokio::test]
+    async fn retired_master_stays_reachable_and_never_touches_its_successor() {
+        let (_root, runtime, path) = setup();
+        let generation = "f".repeat(ID_LEN);
+        let mut old = bind(&runtime);
+        old.retire(&generation).unwrap();
+        assert!(runtime.connect(ID).await.unwrap().is_none());
+        let successor = bind(&runtime);
+        assert_eq!(runtime.ids().unwrap(), [ID, &generation]);
+        let _client = runtime.connect(&generation).await.unwrap().unwrap();
+        old.accept().await.unwrap();
+        // The successor holds the name now, whatever the old master does.
+        assert!(runtime.try_lock(ID).unwrap().is_none());
+        drop(old);
+        assert_eq!(runtime.ids().unwrap(), [ID]);
+        let _client = runtime.connect(ID).await.unwrap().unwrap();
+        successor.accept().await.unwrap();
+
+        // Losing the name to anything else keeps the lock, so nobody can bind.
+        let mut replaced = successor;
+        disk::remove_file(&path).unwrap();
+        drop(StdListener::bind(&path).unwrap());
+        chmod(&path, 0o600);
+        assert!(replaced.retire(&generation).is_err());
+        assert!(runtime.try_lock(ID).unwrap().is_none());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
     async fn dropping_old_generation_preserves_replacement_listener() {
         let (_root, runtime, path) = setup();
-        let _lock = runtime.try_lock(ID).unwrap().unwrap();
-        let first = runtime.bind(ID).unwrap();
+        let first = bind(&runtime);
         disk::remove_file(&path).unwrap();
-        let second = runtime.bind(ID).unwrap();
+        let lock = first.lock.as_ref().unwrap().try_clone().unwrap();
+        let second = runtime.bind(ID, lock).unwrap();
         drop(first);
         let _client = runtime.connect(ID).await.unwrap().unwrap();
         let _server = second.accept().await.unwrap();
@@ -395,8 +463,7 @@ mod tests {
     #[tokio::test]
     async fn peer_credentials_and_socket_owner_must_match_effective_uid() {
         let (_root, runtime, path) = setup();
-        let _lock = runtime.try_lock(ID).unwrap().unwrap();
-        let bound = runtime.bind(ID).unwrap();
+        let bound = bind(&runtime);
         let client = runtime.connect(ID).await.unwrap().unwrap();
         let server = bound.accept().await.unwrap();
         let wrong_uid = geteuid().as_raw() ^ 1;

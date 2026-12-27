@@ -441,6 +441,9 @@ Server login expiry still limits new channels, including later files in a
 copy or new forwarded connections. If admission expires during channel
 setup, `login expired` means the server refused to start that operation.
 Failed operations are not replayed.
+A shell or command that is still running keeps its expired login alive, while
+the next `auto` invocation logs in again. `control list` shows the old login as
+draining, and only `control exit --id` still reaches it.
 Forwards belong only to the invocation that requested them. When admission
 expires, listeners release their ports while established bridges drain.
 Upgrade both endpoints together for bidirectional TCP half-close support.

@@ -115,7 +115,7 @@ impl<C: Connection> Master<'_, C> {
 /// One owner serializes readiness, attachment, revocation and idle expiry.
 /// Handshakes and channel pumps remain independent, including while idle.
 pub(super) async fn run(
-    listener: &Bound,
+    listener: &mut Bound,
     first: UnixStream,
     key: &str,
     persist: Duration,
@@ -158,6 +158,11 @@ pub(super) async fn run(
             _ = conn.closed() => break "transport closed",
             _ = conn.admission().expired(), if drain_reason.is_none() => {
                 drain_reason = Some("login expired");
+                // Active leases may last for days. Let a new login take over the
+                // name meanwhile. After `stop`, the user wants no new master.
+                if !active.is_empty() && let Err(error) = listener.retire(&id) {
+                    tracing::debug!(master = %id, %error, "cannot retire");
+                }
                 continue;
             }
             _ = async { if let Some(deadline) = idle { sleep_until(deadline).await; } }, if idle.is_some() => break "idle timeout",
@@ -287,8 +292,82 @@ pub(crate) async fn with_lease(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Runtime;
     use super::*;
     use quish_client::Admission;
+
+    /// A lease that outlives its login must not block the next login, unless the
+    /// user stopped the master to keep new ones out.
+    #[tokio::test]
+    async fn expiry_frees_the_name_for_a_successor_but_stop_keeps_it() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let key = "a".repeat(64);
+        for stopped in [false, true] {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            let known_hosts = dir.path().join("known_hosts");
+            crate::known_hosts::Action::Add {
+                host: "localhost:4433".into(),
+                sha256: quish_proto::cert_fingerprint(b"certificate"),
+                minimum: Default::default(),
+            }
+            .apply(&known_hosts)?;
+            let host = Host::new(known_hosts, "localhost:4433")?;
+            host.verify(b"certificate", 0, || None)?;
+            host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)?;
+
+            let runtime = Runtime::open_at(dir.path())?;
+            let lock = runtime.try_lock(&key)?.unwrap();
+            let mut listener = runtime.bind(&key, lock)?;
+            let until = Instant::now() + Duration::from_secs(60);
+            let (_live, closed) = tokio::sync::watch::channel(false);
+            let conn = relay::Shared::new(
+                Admission::new(until, until),
+                || Box::pin(async { anyhow::bail!("no channels") }),
+                closed,
+            );
+            let (mut lease, first) = UnixStream::pair()?;
+            let master = run(&mut listener, first, &key, Duration::ZERO, &host, &conn);
+            let exchange = async {
+                wire::send(&mut lease, &Request::Attach(key.clone())).await?;
+                let Reply::Attached(generation, ..) = wire::recv(&mut lease).await? else {
+                    panic!("no lease");
+                };
+                let generation = quish_proto::lowercase_hex(&generation);
+                if stopped {
+                    let mut control = runtime.connect(&key).await?.unwrap();
+                    wire::send(&mut control, &Request::Stop(generation.clone())).await?;
+                    assert!(matches!(wire::recv(&mut control).await?, Reply::Ok));
+                }
+                conn.admission().expire();
+                assert_eq!(lease.read_u8().await?, DRAIN);
+                let name = if stopped { &key } else { &generation };
+                let mut control = loop {
+                    if let Some(control) = runtime.connect(name).await? {
+                        break control;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                wire::send(&mut control, &Request::Check).await?;
+                let Reply::Status(status) = wire::recv(&mut control).await? else {
+                    panic!("no status");
+                };
+                assert!(status.id == generation && status.draining && status.active == 1);
+                assert_eq!(runtime.try_lock(&key)?.is_some(), !stopped);
+                assert_eq!(runtime.connect(&key).await?.is_some(), stopped);
+                drop(lease);
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(master, exchange)
+            })
+            .await??;
+            drop(listener);
+            assert!(runtime.ids()?.is_empty());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn malformed_handshakes_never_reach_dispatch() -> Result<()> {

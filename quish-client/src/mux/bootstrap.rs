@@ -224,7 +224,7 @@ pub(crate) fn master() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let listener = report(&mut socket, runtime.bind(&id))?;
+            let mut listener = report(&mut socket, runtime.bind(&id, lock))?;
             let login = Driver::connect(&start.target, Credentials::Bootstrap(&start.method));
             // Observe socket hangup even if the starter cancels without exiting.
             // A separate task can interrupt our synchronous prompt I/O.
@@ -242,7 +242,7 @@ pub(crate) fn master() -> Result<()> {
             let result = async {
                 wire::send(&mut first, &Prompt::Ready).await?;
                 service::run(
-                    &listener,
+                    &mut listener,
                     first,
                     &id,
                     start.persist,
