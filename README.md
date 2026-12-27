@@ -132,7 +132,8 @@ files. After an interrupted installation, recover the original pair from trusted
 backup or provision under a different basename and authorize it separately.
 
 Instead of flags you can use a TOML config (`quishd --config /etc/quish/server.toml`,
-see `dist/server.toml`); any CLI flag overrides the file. Privileged ports (`<1024`)
+see `dist/server.toml`); any CLI flag overrides the file. The packaged systemd
+service loads that path: edit it and restart `quishd`. Privileged ports (`<1024`)
 work — the worker binds while still root, then drops privileges.
 
 ## Client auth

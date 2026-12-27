@@ -7,4 +7,14 @@ Upgrade clients and servers together. Both endpoints must speak application prot
 - Upgrade verifiers before generating new identities. `quish keygen` now defaults to `ssh-mldsa44-ed25519`. Test each user and job on a fresh connection before enforcing composite or MFA policy. Rotate hosts separately. No older endpoint may bypass active minima.
 - Keep an independently tested management login. Roll back only to policy-compatible binaries and only restore an uncompromised, still-authorized pair during overlap. Otherwise repair through management access. Never erase pins or reauthorize revoked keys.
 
+## Check before upgrading the server
+
+Keep a second way in, such as a console, and test a fresh login, shell and `quish cp` for each kind of account.
+
+- **The packaged service now reads `/etc/quish/server.toml`.** It used to ignore the file, so settings such as `deny_users`, `pubkey_totp` or `allow_forward` had no effect. Any edits you made there take effect on the next restart. Review them first: check that `listen` and `host_key` are set, and that users are enrolled before MFA is required. An invalid or missing file stops the service from starting. A drop-in that replaces `ExecStart` still wins; move its flags into the file.
+- **PAM now decides every login, including keys and OIDC tokens.** An expired account, or one that must change its password, is refused. Origin rules such as `pam_access` now see the client address. Builds without PAM still do not check account expiry.
+- **A failed PAM session now refuses the shell or command.** It used to start with only a warning, so limits such as `maxlogins` were not enforced. If a required session module fails on your host today, shells and commands will stop working until you fix `/etc/pam.d/quish`. File copies and forwards open no PAM session.
+
+The server log gives the reason for each PAM refusal; clients see only a generic failure.
+
 See **Deployment → Cryptography rollout** in the tagged README for inventory, measurements, recovery and retirement gates.

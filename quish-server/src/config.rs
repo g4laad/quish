@@ -116,3 +116,21 @@ impl OidcConfig {
         Ok(config)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The packaged service starts from this file alone, without flags.
+    #[test]
+    fn shipped_config_is_enough_for_the_packaged_service() {
+        let config: FileConfig = toml::from_str(include_str!("../../dist/server.toml")).unwrap();
+        assert_eq!(config.listen, Some("[::]:443".parse().unwrap()));
+        assert_eq!(config.privsep_user.as_deref(), Some("quish"));
+        assert_eq!(config.privsep_dir.as_deref(), Some("/run/quishd"));
+        assert_eq!(
+            config.host_key.as_deref(),
+            Some(Path::new("/var/lib/quishd/host_key.der"))
+        );
+    }
+}
