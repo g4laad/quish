@@ -291,7 +291,8 @@ async fn crashed_master_does_not_replay_and_auto_recovers_stale_socket() {
 #[tokio::test]
 #[ignore]
 async fn silent_network_loss_releases_forward_and_restart_needs_new_trust() {
-    tokio::time::timeout(Duration::from_secs(45), async {
+    // The client gives up on a silent server after two minutes.
+    tokio::time::timeout(Duration::from_secs(165), async {
         let home = private_home();
         let home = home.path();
         let server = DevServer::start("testuser");
