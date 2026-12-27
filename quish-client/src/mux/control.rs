@@ -43,14 +43,7 @@ impl Selector {
         let cfg = crate::config::load()?;
         let options = Options::default().resolve(&raw.host, &cfg);
         let resolved = crate::resolve_target(raw, &cfg)?;
-        let identity = match &self.identity {
-            Some(path) => Some(path.clone()),
-            None => resolved
-                .identity
-                .as_deref()
-                .map(crate::config::expand_tilde)
-                .transpose()?,
-        };
+        let identity = resolved.identity(self.identity.as_deref())?;
         let method = Method::select(
             identity.as_deref(),
             self.oidc_profile.clone().or(options.oidc_profile),

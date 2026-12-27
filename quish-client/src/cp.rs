@@ -215,13 +215,7 @@ fn resolve_cp_target(
         path: args.connect_path.clone(),
     };
     let resolved = crate::resolve_target(raw, cfg)?;
-    let identity = match args.identity.clone() {
-        Some(p) => Some(p),
-        None => resolved
-            .identity
-            .map(|s| crate::config::expand_tilde(&s))
-            .transpose()?,
-    };
+    let identity = resolved.identity(args.identity.as_deref())?;
     Ok((resolved.target, identity))
 }
 

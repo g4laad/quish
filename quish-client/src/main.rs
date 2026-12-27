@@ -14,7 +14,10 @@ mod prompt;
 mod signals;
 mod terminal;
 
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -201,9 +204,20 @@ fn parse_target(s: &str) -> Result<RawTarget> {
 pub(crate) struct Resolved {
     pub(crate) target: Target,
     /// Block identity → `[defaults]` identity, still unexpanded (`~/` intact).
-    pub(crate) identity: Option<String>,
+    configured_identity: Option<String>,
     pub(crate) local_forward: Vec<String>,
     pub(crate) remote_forward: Vec<String>,
+}
+
+impl Resolved {
+    /// The `-i` flag, or else the configured identity.
+    pub(crate) fn identity(&self, flag: Option<&Path>) -> Result<Option<PathBuf>> {
+        match (flag, &self.configured_identity) {
+            (Some(flag), _) => Ok(Some(flag.to_owned())),
+            (None, Some(configured)) => config::expand_tilde(configured).map(Some),
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 /// Apply the merge matrix (see `config.rs`): a case-sensitive `[hosts.<token>]`
@@ -231,7 +245,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
         path.starts_with('/'),
         "secret path `{path}` must start with '/'"
     );
-    let identity = block
+    let configured_identity = block
         .and_then(|b| b.identity.clone())
         .or_else(|| cfg.defaults.identity.clone());
     let local_forward = block.map(|b| b.local_forward.clone()).unwrap_or_default();
@@ -243,7 +257,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
             port,
             path,
         },
-        identity,
+        configured_identity,
         local_forward,
         remote_forward,
     })
@@ -485,21 +499,13 @@ fn cli() -> Result<()> {
     let raw = parse_target(&target_str)?;
     let options = args.connect.mux.resolve(&raw.host, &cfg);
     let resolved = resolve_target(raw, &cfg)?;
+    let identity = resolved.identity(args.connect.identity.as_deref())?;
 
     // CLI `-L`/`-R` append to the block's lists (both apply; ssh semantics).
     let mut local_forward = resolved.local_forward;
     let mut remote_forward = resolved.remote_forward;
     local_forward.extend(args.connect.local_forward);
     remote_forward.extend(args.connect.remote_forward);
-
-    // Identity chain: `-i` flag → block identity → `[defaults]` identity → none.
-    let identity = match args.connect.identity {
-        Some(p) => Some(p),
-        None => resolved
-            .identity
-            .map(|s| config::expand_tilde(&s))
-            .transpose()?,
-    };
 
     // Output that belongs to the result was written before `run` returned.
     let code = block_on(
@@ -773,7 +779,7 @@ mod tests {
         let r = resolve_target(parse_target("literal.example.com").unwrap(), &cfg).unwrap();
         assert_eq!(r.target.host, "literal.example.com");
         assert_eq!(r.target.port, 4433);
-        assert_eq!(r.identity.as_deref(), Some("~/id_default"));
+        assert_eq!(r.configured_identity.as_deref(), Some("~/id_default"));
     }
 
     #[test]
@@ -784,25 +790,18 @@ mod tests {
         b.identity = Some("~/id_block".into());
         cfg.hosts.insert("prod".into(), b);
         // Block identity beats [defaults].
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let r = resolve_target(parse_target("prod").unwrap(), &cfg).unwrap();
-        assert_eq!(r.identity.as_deref(), Some("~/id_block"));
+        assert_eq!(r.identity(None).unwrap(), Some(home.join("id_block")));
         // With no block identity, [defaults] is used.
         let mut cfg2 = config::ClientConfig::default();
         cfg2.defaults.identity = Some("~/id_default".into());
         cfg2.hosts.insert("prod".into(), empty_block("h"));
         let r2 = resolve_target(parse_target("prod").unwrap(), &cfg2).unwrap();
-        assert_eq!(r2.identity.as_deref(), Some("~/id_default"));
-        // The `-i` flag wins over both (mirrors main()'s chain).
-        let flag: Option<std::path::PathBuf> = Some("/flag/id".into());
-        let chosen = match flag {
-            Some(p) => Some(p),
-            None => r
-                .identity
-                .map(|s| config::expand_tilde(&s))
-                .transpose()
-                .unwrap(),
-        };
-        assert_eq!(chosen, Some(std::path::PathBuf::from("/flag/id")));
+        assert_eq!(r2.identity(None).unwrap(), Some(home.join("id_default")));
+        // The `-i` flag wins over both.
+        let flag = Path::new("/flag/id");
+        assert_eq!(r.identity(Some(flag)).unwrap().as_deref(), Some(flag));
     }
 
     #[test]
