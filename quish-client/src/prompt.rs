@@ -117,7 +117,7 @@ pub(crate) async fn ask(question: &str, echo: bool) -> anyhow::Result<Zeroizing<
     if !echo {
         terminal.hide().context("hiding typed input")?;
     }
-    write!(terminal.tty, "{question}")?;
+    write!(terminal.tty, "{}", crate::terminal::printable(question))?;
     let mut line = terminal.answer().await?;
     ensure!(!line.is_empty(), "no answer");
     while matches!(line.last(), Some(b'\r' | b'\n')) {

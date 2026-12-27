@@ -1,4 +1,4 @@
-//! Ctrl-C at a login prompt, with the real client on its own terminal.
+//! What the real client shows on a terminal before a session starts.
 
 use std::{
     fs::File,
@@ -19,8 +19,8 @@ use rustix::{
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
-/// A server that completes the QUIC handshake and then stays silent.
-fn server() -> (tokio::runtime::Runtime, SocketAddr) {
+/// A server that answers every login with one question.
+fn server(question: &'static str) -> (tokio::runtime::Runtime, SocketAddr) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let context = runtime.enter();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -43,9 +43,8 @@ fn server() -> (tokio::runtime::Runtime, SocketAddr) {
     runtime.spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             tokio::spawn(async move {
-                if let Ok(connection) = incoming.await {
-                    connection.closed().await;
-                }
+                // The client gives up at any point of this exchange.
+                let _ = challenge(incoming, question).await;
             });
         }
     });
@@ -53,8 +52,37 @@ fn server() -> (tokio::runtime::Runtime, SocketAddr) {
     (runtime, addr)
 }
 
-/// Type each answer once its question appears, and return the exit code.
-fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> Option<i32> {
+async fn challenge(incoming: quinn::Incoming, question: &str) -> anyhow::Result<()> {
+    let connection = h3_quinn::Connection::new(incoming.await?);
+    let mut requests = h3::server::builder()
+        .enable_extended_connect(true)
+        .build::<_, bytes::Bytes>(connection)
+        .await?;
+    while let Some(request) = requests.accept().await? {
+        let (_, mut stream) = request.resolve_request().await?;
+        let challenge = quish_proto::Challenge {
+            token: "token".into(),
+            prompts: vec![quish_proto::Prompt {
+                message: question.into(),
+                echo: false,
+            }],
+        };
+        let response = http::Response::builder()
+            .status(http::StatusCode::UNAUTHORIZED)
+            .header(
+                quish_proto::HEADER_CHALLENGE,
+                quish_proto::encode_challenge(&challenge),
+            )
+            .body(())?;
+        stream.send_response(response).await?;
+        stream.finish().await?;
+    }
+    Ok(())
+}
+
+/// Type each answer once its question appears. Return the exit code and what was
+/// on the screen at the last question.
+fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> (Option<i32>, String) {
     let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     grantpt(&controller).unwrap();
     unlockpt(&controller).unwrap();
@@ -114,14 +142,21 @@ fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> Option<i32
     };
     let modes = tcgetattr(&terminal).unwrap().local_modes;
     assert!(modes.contains(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG));
-    status.code()
+    (status.code(), seen)
 }
+
+fn private_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    home
+}
+
+const APPROVE: (&str, &[u8]) = ("(yes/no/fingerprint)? ", b"yes\n");
 
 #[test]
 fn ctrl_c_at_a_prompt_ends_every_mode_with_130() {
-    let (_runtime, addr) = server();
-    let home = tempfile::tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (_runtime, addr) = server("code: ");
+    let home = private_home();
     let target = format!("u@{addr}");
     let port = addr.port().to_string();
     for args in [
@@ -129,19 +164,42 @@ fn ctrl_c_at_a_prompt_ends_every_mode_with_130() {
         &["--control-master", "auto", &target, "true"],
         &["cp", "-P", &port, "/dev/null", "u@127.0.0.1:x"],
     ] {
-        let code = converse(home.path(), args, &[("(yes/no/fingerprint)? ", b"\x03")]);
+        let (code, _) = converse(home.path(), args, &[(APPROVE.0, b"\x03")]);
         assert_eq!(code, Some(130), "{args:?}");
         assert!(!home.path().join(".config/quish/known_hosts").exists());
     }
     // Approving the host leads to the password. The terminal must echo again.
-    let approve = ("(yes/no/fingerprint)? ", &b"yes\n"[..]);
     let interrupt = ("password: ", &b"half\x03"[..]);
-    let code = converse(home.path(), &[&target, "true"], &[approve, interrupt]);
+    let (code, _) = converse(home.path(), &[&target, "true"], &[APPROVE, interrupt]);
     assert_eq!(code, Some(130));
     for mode in ["no", "auto"] {
         let args = ["--control-master", mode, &target, "true"];
-        assert_eq!(converse(home.path(), &args, &[interrupt]), Some(130));
+        assert_eq!(converse(home.path(), &args, &[interrupt]).0, Some(130));
     }
     let args = ["cp", "-P", &port, "/dev/null", "u@127.0.0.1:x"];
-    assert_eq!(converse(home.path(), &args, &[interrupt]), Some(130));
+    assert_eq!(converse(home.path(), &args, &[interrupt]).0, Some(130));
+}
+
+#[test]
+fn server_question_cannot_control_the_terminal() {
+    let (_runtime, addr) = server("\x1b]0;owned\x07\u{9b}2J code: ");
+    let home = private_home();
+    let target = format!("u@{addr}");
+    let answers = [APPROVE, ("password: ", b"x\n"), ("code: ", b"\x03")];
+    for mode in ["no", "auto"] {
+        let args = ["--control-master", mode, &target, "true"];
+        let answers = if mode == "no" {
+            &answers[..]
+        } else {
+            &answers[1..]
+        };
+        let (code, screen) = converse(home.path(), &args, answers);
+        assert_eq!(code, Some(130));
+        assert!(
+            screen.contains("\\u{1b}]0;owned\\u{7}\\u{9b}2J code: "),
+            "{screen:?}"
+        );
+        let controls = |c: char| c.is_control() && !matches!(c, '\r' | '\n');
+        assert!(!screen.contains(controls), "{screen:?}");
+    }
 }

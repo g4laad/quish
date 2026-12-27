@@ -20,6 +20,26 @@ use tokio::time::Instant;
 use crate::prompt::interruptible;
 use quish_client::{ChannelReader, ChannelWriter, Connection};
 
+/// Make text that may quote the server safe to show. It must not move the
+/// cursor, change the terminal or reorder what surrounds it. Command output is
+/// different: that belongs to the user and stays as is.
+pub fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let unsafe_control = c.is_control() && !matches!(c, '\n' | '\t');
+        let reorders = matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if unsafe_control || reorders {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// Current terminal size, or `(80, 24)` if stdin isn't a tty.
 pub fn winsize() -> (u16, u16) {
     match tcgetwinsize(rustix::stdio::stdin()) {
@@ -401,6 +421,16 @@ async fn read_output(mut reader: ChannelReader, tx: mpsc::Sender<Result<ChannelM
 mod tests {
     use super::*;
     use std::io::{self, ErrorKind};
+
+    #[test]
+    fn printable_escapes_controls_and_keeps_text() {
+        let text = "Straße 東京 👩‍💻\n\tcode: ";
+        assert_eq!(printable(text), text);
+        assert_eq!(
+            printable("a\x1b[2J\x07\r\x7f\u{9b}31m\u{202e}b\u{2066}"),
+            "a\\u{1b}[2J\\u{7}\\r\\u{7f}\\u{9b}31m\\u{202e}b\\u{2066}"
+        );
+    }
 
     #[tokio::test]
     async fn interrupted_input_retries_but_later_error_is_not_eof() {

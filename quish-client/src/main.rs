@@ -545,7 +545,7 @@ fn main() {
         if error.is::<prompt::Interrupted>() {
             std::process::exit(130);
         }
-        eprintln!("quish: {error:#}");
+        eprintln!("quish: {}", terminal::printable(&format!("{error:#}")));
         std::process::exit(1);
     }
 }
@@ -706,7 +706,10 @@ async fn forward_during(
                 Ok(control) => {
                     listeners.push(serve_remote_forward(conn, control, spec).right_future());
                 }
-                Err(error) => warn!("remote forward of port {}: {error:#}", spec.rport),
+                Err(error) => {
+                    let error = terminal::printable(&format!("{error:#}"));
+                    warn!("remote forward of port {}: {error}", spec.rport);
+                }
             }
         }
         Ok(listeners)
@@ -714,7 +717,8 @@ async fn forward_during(
     .await?;
     let forwarding = listeners.for_each(|result| {
         if let Err(error) = result {
-            warn!("forward stopped: {error:#}");
+            let error = terminal::printable(&format!("{error:#}"));
+            warn!("forward stopped: {error}");
         }
         std::future::ready(())
     });
@@ -831,7 +835,8 @@ async fn serve_remote_forward(
     });
     serve_forwards(conn.admission(), incoming, |conn_ref| async move {
         if let Err(e) = remote_forward_data(conn, lhost, spec.lport, conn_ref).await {
-            warn!(error = %e, "remote-forward connection ended");
+            let error = terminal::printable(&e.to_string());
+            warn!(%error, "remote-forward connection ended");
         }
     })
     .await
@@ -870,7 +875,8 @@ async fn accept_loop(
     });
     serve_forwards(conn.admission(), incoming, |tcp| async {
         if let Err(e) = bridge(conn, tcp, &open).await {
-            warn!(error = %e, "forward connection ended");
+            let error = terminal::printable(&e.to_string());
+            warn!(%error, "forward connection ended");
         }
     })
     .await
