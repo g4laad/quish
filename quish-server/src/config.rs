@@ -52,6 +52,7 @@ pub struct FileConfig {
     /// Takes effect in both dev and privsep (daemon) modes.
     pub allow_users: Option<Vec<String>>,
     /// Users refused even if they authenticate. Always wins over `allow_users`.
+    /// In privsep mode this covers all names sharing their Unix UIDs.
     /// Overridden wholesale by any `--deny-user` CLI flag. Takes effect in both
     /// dev and privsep (daemon) modes.
     pub deny_users: Option<Vec<String>>,

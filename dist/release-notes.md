@@ -14,7 +14,9 @@ Keep a second way in, such as a console, and test a fresh login, shell and `quis
 - **The packaged service now reads `/etc/quish/server.toml`.** It used to ignore the file, so settings such as `deny_users`, `pubkey_totp` or `allow_forward` had no effect. Any edits you made there take effect on the next restart. Review them first: check that `listen` and `host_key` are set, and that users are enrolled before MFA is required. An invalid or missing file stops the service from starting. A drop-in that replaces `ExecStart` still wins; move its flags into the file.
 - **PAM now decides every login, including keys and OIDC tokens.** An expired account, or one that must change its password, is refused. Origin rules such as `pam_access` now see the client address. Builds without PAM still do not check account expiry.
 - **A failed PAM session now refuses the shell or command.** It used to start with only a warning, so limits such as `maxlogins` were not enforced. If a required session module fails on your host today, shells and commands will stop working until you fix `/etc/pam.d/quish`. File copies and forwards open no PAM session.
+- **`authorized_keys` that others can write to is now ignored**, as in OpenSSH. The user or root must own the file and every directory up to the home, with no group or other write access. Systems with a default umask of 002 often create these group-writable. Before upgrading, run `chmod go-w ~ ~/.config ~/.config/quish ~/.config/quish/authorized_keys` as each affected user.
+- **`deny_users` now matches the user ID.** Every login name that shares a denied user's UID is refused too.
 
-The server log gives the reason for each PAM refusal; clients see only a generic failure.
+The server log gives the reason for each PAM or `authorized_keys` refusal; clients see only a generic failure.
 
 See **Deployment → Cryptography rollout** in the tagged README for inventory, measurements, recovery and retirement gates.

@@ -144,7 +144,7 @@ pub(super) fn build_registry(
     );
     let verifier = Verifier::new(per_user_totp_secret);
     let mut pubkey: Box<dyn AuthBackend> =
-        Box::new(PubkeyBackend::with_resolver(Box::new(per_user_keys)));
+        Box::new(PubkeyBackend::with_resolver(Arc::new(per_user_keys)));
     if pubkey_totp {
         pubkey = Box::new(TotpBackend::new(pubkey, verifier.clone()));
     }
@@ -175,7 +175,46 @@ pub(super) fn build_registry(
 /// Resolve a user's `~/.config/quish/authorized_keys` (root reads any home).
 fn per_user_keys(user: &str) -> Option<PathBuf> {
     let u = User::from_name(user).ok()??;
-    Some(u.dir.join(".config/quish/authorized_keys"))
+    let path = u.dir.join(".config/quish/authorized_keys");
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    if let Err(error) = check_owner_only_writes(&path, &u.dir, u.uid.as_raw()) {
+        tracing::warn!(%user, %error, "ignoring authorized_keys that others could change");
+        return None;
+    }
+    Some(path)
+}
+
+/// Like OpenSSH's StrictModes: only the user or root may change `path` or any
+/// directory leading to it from `home`. Anyone else could add a key and log in.
+/// Follow directory symlinks, checking everything above a target outside `home`.
+fn check_owner_only_writes(path: &Path, home: &Path, uid: u32) -> Result<()> {
+    let check = |path: &Path, meta: std::fs::Metadata| {
+        ensure!(
+            [0, uid].contains(&meta.uid()) && meta.mode() & 0o022 == 0,
+            "{} must belong to the user or root and not be writable by group or others",
+            path.display()
+        );
+        Ok(())
+    };
+    check(path, path.symlink_metadata()?)?;
+    let real_home = home.canonicalize()?;
+    // Check each step as written, not only the final target: replacing a link
+    // needs write access to the directory that holds it.
+    for step in path.ancestors().skip(1) {
+        let real = step.canonicalize()?;
+        for dir in real.ancestors() {
+            check(dir, dir.metadata()?)?;
+            if dir == real_home {
+                break;
+            }
+        }
+        if step == home {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Treat a missing, malformed or unsafe enrollment as an authentication failure.
@@ -227,6 +266,62 @@ mod tests {
             build_registry(true, false, Default::default(), None).is_ok(),
             cfg!(feature = "pam")
         );
+    }
+
+    #[test]
+    fn authorized_keys_path_must_be_writable_only_by_its_owner() {
+        let home = private_dir();
+        let home = home.path();
+        let uid = nix::unistd::geteuid().as_raw();
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let config = home.join(".config");
+        let dir = config.join("quish");
+        let keys = dir.join("authorized_keys");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&keys, "").unwrap();
+        mode(&config, 0o755);
+        mode(&dir, 0o755);
+        mode(&keys, 0o644);
+        let check = || check_owner_only_writes(&keys, home, uid);
+        check().unwrap();
+        for (path, safe) in [
+            (home, 0o700),
+            (&config, 0o755),
+            (&dir, 0o755),
+            (&keys, 0o644),
+        ] {
+            for unsafe_bit in [0o020, 0o002] {
+                mode(path, safe | unsafe_bit);
+                let error = check().unwrap_err().to_string();
+                assert!(error.starts_with(path.to_str().unwrap()), "{error}");
+            }
+            mode(path, safe);
+        }
+        check().unwrap();
+        if uid != 0 {
+            assert!(check_owner_only_writes(&keys, home, uid + 1).is_err());
+        }
+
+        // A link may lead elsewhere only through directories that are safe too.
+        let real = home.join("dotfiles");
+        fs::rename(&config, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &config).unwrap();
+        check().unwrap();
+        mode(&real, 0o775);
+        assert!(check().is_err());
+        mode(&real, 0o755);
+        // The system's shared temporary directory is writable by everyone.
+        let outside = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let target = outside.path().join("config");
+        fs::rename(&real, &target).unwrap();
+        fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        assert!(check().is_err());
     }
 
     #[test]

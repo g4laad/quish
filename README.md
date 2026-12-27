@@ -145,6 +145,10 @@ work — the worker binds while still root, then drops privileges.
   generate `id_ecdsa_p384` and `id_ed25519`. `-i` accepts unencrypted OpenSSH
   keys of all three types. Append the complete printed public
   line to the server's `~user/.config/quish/authorized_keys`, not SSH's file.
+  The user or root must own that file and every directory up to the home, with no
+  group or other write access. Otherwise its keys are ignored and the server logs
+  a warning. If needed, run
+  `chmod go-w ~ ~/.config ~/.config/quish ~/.config/quish/authorized_keys`.
   Keep the old login open and the old key authorized. Unset `QUISH_OIDC_TOKEN`
   and verify `quish -i ~/.config/quish/id_mldsa44_ed25519 user@host` in a fresh
   connection. Verify independent recovery access, remove separately authorized
@@ -603,7 +607,8 @@ keep-alive so idle shells survive); centralized constant-time auth-failure floor
 
 Server-side authorization: `allow_users` / `deny_users` (config keys, or the
 repeatable `--allow-user` / `--deny-user` flags) scope who may log in, sshd-style.
-`deny_users` always wins; a non-empty `allow_users` is an exhaustive allowlist;
+`deny_users` always wins and covers every name sharing a denied user's UID (so
+`root` also denies `toor`); a non-empty `allow_users` is an exhaustive allowlist;
 both empty means every authenticated user is permitted. The policy is enforced at
 the auth verdict, so a rejected user is indistinguishable from a bad credential
 (the same generic, constant-time-floored 401 — no policy-specific signal reaches

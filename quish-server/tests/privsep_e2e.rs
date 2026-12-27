@@ -1800,6 +1800,41 @@ fn pam_limits_apply_only_to_their_own_session_privsep() {
     assert_eq!(monitor_limits(), before, "limits leaked into the monitor");
 }
 
+/// Someone else who can write to the key file could add their own key.
+#[test]
+#[ignore]
+fn group_writable_authorized_keys_are_ignored_privsep() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = test_user();
+    let server = PrivsepServer::start();
+    let target = format!("{user}@{}", server.addr);
+    let keys = private_dir();
+    let key = keys.path().join("id");
+    let key = key.to_str().unwrap();
+    let generated = Command::new(quish_client())
+        .args(["keygen", "-o", key])
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let directory = PathBuf::from(format!("/home/{user}/.config/quish"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let authorized = directory.join("authorized_keys");
+    std::fs::copy(format!("{key}.pub"), &authorized).unwrap();
+    let login = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&authorized, mode).unwrap();
+        run_client(&server, &["-i", key, &target, "id", "-un"], None)
+    };
+    let (unsafe_mode, safe_mode) = (login(0o664), login(0o644));
+    std::fs::remove_file(&authorized).unwrap();
+    assert!(!unsafe_mode.status.success(), "{unsafe_mode:?}");
+    assert!(
+        String::from_utf8_lossy(&unsafe_mode.stderr).contains("authentication failed"),
+        "{unsafe_mode:?}"
+    );
+    assert!(safe_mode.status.success(), "{safe_mode:?}");
+}
+
 /// An expired account must not log in with a key, nor open another session on a
 /// connection that logged in before it expired.
 #[tokio::test]

@@ -447,7 +447,8 @@ fn run_keygen(
     println!("Wrote public key to  {} (mode 0644)", pub_path.display());
     println!();
     println!("To authorize this key, append the public line above to the target");
-    println!("user's server-side ~<user>/.config/quish/authorized_keys, then connect:");
+    println!("user's server-side ~<user>/.config/quish/authorized_keys. No group or other");
+    println!("user may have write access to that file or its directories. Then connect:");
     println!("  quish -i {} user@host", output.display());
     Ok(())
 }

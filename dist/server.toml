@@ -77,7 +77,7 @@ admission_lifetime_secs = 3600
 # pubkey_totp = false                      # --pubkey-totp
 
 # Restrict which authenticated users may log in (sshd-style AllowUsers/DenyUsers).
-# `deny_users` always wins; a non-empty `allow_users` is an exhaustive allowlist
+# `deny_users` always wins, for every name with the same UID; a non-empty `allow_users` is an exhaustive allowlist
 # (anyone not named is refused). Both empty/unset = every authenticated user is
 # allowed. Enforced at the auth verdict, so a policy denial is byte- and
 # timing-identical to a bad credential (same floored 401). Overridden wholesale

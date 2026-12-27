@@ -177,7 +177,8 @@ pub trait AuthBackend: Send + Sync {
 /// the registry so a policy denial is indistinguishable from any other failure
 /// (identical verdict, same constant-time floor).
 ///
-/// Semantics (sshd-like): `deny_users` always wins; a non-empty `allow_users`
+/// Semantics (sshd-like): `deny_users` always wins, and [`AccountRegistry`] extends
+/// it to every name sharing a denied UID; a non-empty `allow_users`
 /// is an exhaustive allowlist. Requiring a composite proof never grants access
 /// to an otherwise excluded user.
 #[derive(Debug, Clone, Default)]
@@ -230,8 +231,17 @@ impl AccountRegistry {
                     .account_check
                     .filter(|_| factor != FirstFactor::Password);
                 let peer = conn.peer_addr.ip();
+                let denied = self.registry.policy.deny_users.clone();
                 let account = tokio::task::spawn_blocking(move || {
                     let uid = lookup(&name).ok()?;
+                    // Another name for a denied account is still that account.
+                    // Denied names need not exist, now or at startup.
+                    if denied
+                        .iter()
+                        .any(|user| lookup(user).is_ok_and(|id| id == uid))
+                    {
+                        return None;
+                    }
                     check
                         .is_none_or(|check| check(&name, peer))
                         .then_some(Account { name, uid })
@@ -647,6 +657,34 @@ mod tests {
             .unwrap();
             let h = basic_header(name, "whatever");
             assert_eq!(reg.verdict(Some(&h), &conn()).await, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_account_is_denied_under_every_name() {
+        fn lookup(name: &str) -> anyhow::Result<u32> {
+            match name {
+                "root" | "toor" => Ok(0),
+                "alice" => Ok(1000),
+                _ => anyhow::bail!("unresolved account"),
+            }
+        }
+        // A denied name without an account must not block anyone else.
+        let policy = UserPolicy {
+            deny_users: vec!["ghost".into(), "root".into()],
+            ..Default::default()
+        };
+        for (name, allowed) in [("root", false), ("toor", false), ("alice", true)] {
+            let registry = Registry::new(
+                vec![Box::new(DevInsecureBackend::new(name.into()))],
+                Duration::ZERO,
+                policy.clone(),
+            )
+            .with_account_ids(lookup)
+            .unwrap();
+            let header = basic_header(name, "pw");
+            let verdict = registry.verdict(Some(&header), &conn()).await;
+            assert_eq!(matches!(verdict, Verdict::Allow { .. }), allowed, "{name}");
         }
     }
 

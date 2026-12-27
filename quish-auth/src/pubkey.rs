@@ -198,8 +198,9 @@ fn now_secs() -> u64 {
 
 /// Resolves a username to its `authorized_keys` path. Lets the monitor point at
 /// the *target* user's home (`~alice/.config/quish/authorized_keys`) while dev
-/// mode uses one fixed file.
-pub type KeysResolver = Box<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+/// mode uses one fixed file. May block, and must return only a path that nobody
+/// but the user or root can change.
+pub type KeysResolver = std::sync::Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
 /// Verifies signed tokens against a per-user `authorized_keys` file.
 pub struct PubkeyBackend {
@@ -216,7 +217,7 @@ impl PubkeyBackend {
     /// One fixed `authorized_keys` file for every user (dev / single-home setups).
     /// Deliberately separate from `~/.ssh/authorized_keys`.
     pub fn new(authorized_keys: PathBuf) -> Self {
-        Self::with_resolver(Box::new(move |_| Some(authorized_keys.clone())))
+        Self::with_resolver(std::sync::Arc::new(move |_| Some(authorized_keys.clone())))
     }
 
     /// Resolve the `authorized_keys` path per target username.
@@ -244,13 +245,13 @@ impl AuthBackend for PubkeyBackend {
         if timestamp.abs_diff(now_secs()) > TIMESTAMP_WINDOW_SECS {
             return Verdict::Deny;
         }
-        let Some(path) = (self.resolver)(username) else {
-            return Verdict::Deny;
-        };
-        // Keep file I/O and composite verification off the monitor reactor.
+        // Keep account lookup, file I/O and composite verification off the monitor reactor.
         // Match the complete identity before doing any signature work.
+        let resolver = self.resolver.clone();
+        let user = username.clone();
         let authorized = move |key: &KeyData| {
-            read_authorized_keys(&path)
+            resolver(&user)
+                .and_then(|path| read_authorized_keys(&path))
                 .is_some_and(|contents| contents.lines().any(|line| key_line_matches(line, key)))
         };
         let binding = conn.channel_binding;
@@ -385,7 +386,7 @@ mod tests {
 
         const SECRET: &[u8] = b"12345678901234567890";
         let keys = keys_file_with(P384_PUBLIC);
-        let backend = PubkeyBackend::with_resolver(Box::new(move |name| {
+        let backend = PubkeyBackend::with_resolver(std::sync::Arc::new(move |name| {
             (name != "unknown").then(|| keys.clone())
         }));
         let verifier =
