@@ -81,7 +81,7 @@ impl Capabilities {
 /// speaks. `None` (header absent) and any unparseable/mismatched value are
 /// unsupported. Kept here so server and client agree on the rule.
 pub fn version_supported(header: Option<&str>) -> bool {
-    header == Some("3")
+    header.is_some_and(|version| version == PROTOCOL_VERSION.to_string())
 }
 
 /// Default secret path; anything else gets a generic 404 before quish logic runs.
