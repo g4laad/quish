@@ -758,10 +758,12 @@ async fn lifecycle_worker_survives_running_out_of_descriptors() {
             );
         }
         // The commands that did not fit end without an exit status.
-        let mut refused = streams.split_off(2);
-        for stream in &mut refused {
-            assert!(!matches!(stream.recv_data().await, Ok(Some(_))));
+        let mut refused = 0;
+        for stream in &mut streams {
+            let ended = tokio::time::timeout(Duration::from_secs(1), stream.recv_data()).await;
+            refused += u32::from(ended.is_ok_and(|frame| !matches!(frame, Ok(Some(_)))));
         }
+        assert_eq!(refused, 2);
         drop(streams);
         client.close();
         while lifecycle::fd_count(pid) > idle {
