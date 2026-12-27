@@ -7,54 +7,17 @@ use rustls::sign::Signer;
 use tracing::{info, warn};
 
 use crate::ipc::{self, SignRequest, SignResponse};
+use crate::ratelimit::TokenBucket;
 
-/// Burst capacity of the host-key signing token bucket. One legitimate full TLS
-/// handshake needs exactly one signature, so this is far above any real signing
-/// rate for an interactive-shell server.
-const SIGN_BURST: u32 = 32;
-/// Time to regain one signing token (~2 signatures/sec sustained). A compromised
-/// worker can use the monitor as a signing oracle (inherent to any signing proxy);
-/// this bounds the abuse throughput. Sized well above legitimate handshake rates.
-const SIGN_REFILL: Duration = Duration::from_millis(500);
+/// Host-key signatures available at once, and the time to regain one (100/s
+/// sustained). A compromised worker can use the monitor as a signing oracle
+/// (inherent to any signing proxy); this bounds the abuse throughput. Every
+/// connecting client shares the budget, so it must stay well above what the
+/// worker's per-source handshake rate lets a few hosts spend.
+const SIGN_BURST: u32 = 256;
+const SIGN_REFILL: Duration = Duration::from_millis(10);
 /// Emit an audit line every this many signatures served (journal volume signal).
 const SIGN_AUDIT_INTERVAL: u64 = 100;
-
-/// Single-thread token bucket guarding host-key signatures. The signing loop is a
-/// dedicated serial thread, so no locking is needed.
-struct SignThrottle {
-    tokens: u32,
-    last: Instant,
-}
-
-impl SignThrottle {
-    fn new() -> Self {
-        Self {
-            tokens: SIGN_BURST,
-            last: Instant::now(),
-        }
-    }
-
-    /// Refill by whole tokens for the time elapsed since `last`, then try to spend
-    /// one. Returns `true` if a signature is permitted.
-    fn allow(&mut self, now: Instant) -> bool {
-        let refill_ns = SIGN_REFILL.as_nanos();
-        let elapsed_ns = now.saturating_duration_since(self.last).as_nanos();
-        let gained = u32::try_from(elapsed_ns / refill_ns).unwrap_or(u32::MAX);
-        if gained > 0 {
-            self.tokens = self.tokens.saturating_add(gained).min(SIGN_BURST);
-            // Advance `last` by exactly the intervals consumed so fractional
-            // progress isn't discarded.
-            let step = SIGN_REFILL.checked_mul(gained).unwrap_or(SIGN_REFILL);
-            self.last = self.last.checked_add(step).unwrap_or(now);
-        }
-        if self.tokens > 0 {
-            self.tokens -= 1;
-            true
-        } else {
-            false
-        }
-    }
-}
 
 /// Reconnecting the worker must not reset the rate limit or change the signer.
 pub(super) fn spawn_sign_thread(listener: UnixListener, signer: Box<dyn Signer>) {
@@ -70,7 +33,7 @@ pub(super) fn spawn_sign_thread(listener: UnixListener, signer: Box<dyn Signer>)
 
 struct SigningService {
     signer: Box<dyn Signer>,
-    throttle: SignThrottle,
+    throttle: TokenBucket,
     signed: u64,
 }
 
@@ -78,7 +41,7 @@ impl SigningService {
     fn new(signer: Box<dyn Signer>) -> Self {
         Self {
             signer,
-            throttle: SignThrottle::new(),
+            throttle: TokenBucket::new(SIGN_BURST, SIGN_REFILL),
             signed: 0,
         }
     }
@@ -266,29 +229,5 @@ mod tests {
         }
         message[73..79].copy_from_slice(b"client");
         assert!(!is_server_certificate_verify(&message));
-    }
-
-    #[test]
-    fn sign_throttle_allows_burst_then_refuses() {
-        let mut t = SignThrottle::new();
-        let now = Instant::now();
-        for i in 0..SIGN_BURST {
-            assert!(t.allow(now), "burst token {i} should be allowed");
-        }
-        assert!(!t.allow(now), "over-burst request must be refused");
-    }
-
-    #[test]
-    fn sign_throttle_refills_after_interval() {
-        let mut t = SignThrottle::new();
-        let now = Instant::now();
-        for _ in 0..SIGN_BURST {
-            assert!(t.allow(now));
-        }
-        assert!(!t.allow(now), "bucket is empty");
-        // Exactly one refill interval later, exactly one token is back.
-        let later = now + SIGN_REFILL;
-        assert!(t.allow(later), "one token should have refilled");
-        assert!(!t.allow(later), "only one token should have refilled");
     }
 }

@@ -16,7 +16,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
 use quish_proto::single_header;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tracing::{info, warn};
 
 use crate::channel::{self, ForwardManager, FullStream as ReqStream};
@@ -92,10 +92,20 @@ impl ChallengeStore {
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Max concurrent channels (bidi request streams) per connection.
 const MAX_CHANNELS_PER_CONN: u32 = 16;
+/// Request streams before login. Login rounds are sequential, and H3 buffers up
+/// to 1 MiB of incomplete HEADERS per stream whatever the receive window is.
+const PRELOGIN_REQUESTS: u32 = 2;
+/// Connection-wide unread data before login, across every stream.
+const PRELOGIN_RECEIVE_WINDOW: u32 = 64 * 1024;
+/// H3 needs three (control and two QPACK). Leave room for extension streams.
+const MAX_UNI_STREAMS: u32 = 8;
 /// RFC 9114 field-section size: names + values + 32 bytes per field, including
 /// pseudo-fields. A composite Authorization (<5600 bytes) leaves over 2 KiB
 /// for the other CONNECT fields. Channel DATA frame limits do not apply here.
 const MAX_FIELD_SECTION_SIZE: u64 = 8 * 1024;
+/// Absolute limit from the first packet to a completed login. Leaves room for a
+/// first-use fingerprint check, a password, failure backoff and a one-time code.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(300);
 /// A fresh connection must send its first request within this window.
 const FIRST_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// Hard ceiling on how long one auth attempt may take (guards a hung monitor).
@@ -237,12 +247,23 @@ fn h3_server() -> h3::server::Builder {
     builder
 }
 
-/// QUIC transport limits shared by dev and privsep endpoints.
+/// QUIC transport limits shared by dev and privsep endpoints. These bound an
+/// anonymous peer; [`raise_limits`] applies the working limits after login.
 pub fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("valid idle timeout")));
-    t.max_concurrent_bidi_streams(MAX_CHANNELS_PER_CONN.into());
+    t.max_concurrent_bidi_streams(PRELOGIN_REQUESTS.into());
+    t.max_concurrent_uni_streams(MAX_UNI_STREAMS.into());
+    t.receive_window(PRELOGIN_RECEIVE_WINDOW.into());
+    // Unused, but Quinn would otherwise buffer them for us.
+    t.datagram_receive_buffer_size(None);
     Arc::new(t)
+}
+
+/// After login the per-stream windows and channel count bound buffering.
+fn raise_limits(conn: &quinn::Connection) {
+    conn.set_receive_window(quinn::VarInt::MAX);
+    conn.set_max_concurrent_bi_streams(MAX_CHANNELS_PER_CONN.into());
 }
 
 /// How auth + session spawning are satisfied.
@@ -373,51 +394,59 @@ pub async fn run(
 ) -> Result<()> {
     info!(addr = ?endpoint.local_addr().ok(), "quishd listening");
 
-    let limiter = Arc::new(RateLimiter::default());
-    let forwards = Arc::new(forwards);
-    let next_conn = Arc::new(AtomicU64::new(1));
+    let server = Arc::new(Server {
+        path,
+        backend,
+        limiter: Arc::default(),
+        next_conn: AtomicU64::new(1),
+        max_auth_fails,
+        login_deadline: LOGIN_DEADLINE,
+        forwards,
+    });
+    serve(endpoint, server).await;
+    Ok(())
+}
+
+/// State shared by every connection.
+struct Server {
+    path: String,
+    backend: Arc<Backend>,
+    limiter: Arc<RateLimiter>,
+    next_conn: AtomicU64,
+    max_auth_fails: u32,
+    login_deadline: Duration,
+    forwards: ForwardManager,
+}
+
+async fn serve(endpoint: quinn::Endpoint, server: Arc<Server>) {
     while let Some(incoming) = endpoint.accept().await {
-        // Per-IP connection cap: reject before the handshake if over the limit.
-        let Some(guard) = limiter.admit(incoming.remote_address().ip()) else {
+        // Forged source addresses must not cost a host-key signature or fill
+        // the victim's connection slots. A Retry is stateless and smaller than
+        // the packet it answers. It cannot fail for an unvalidated address.
+        if !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
+        // Per-source limits: reject before the handshake if over either one.
+        let Some(guard) = server.limiter.admit(incoming.remote_address().ip()) else {
             incoming.refuse();
             continue;
         };
-        let path = path.clone();
-        let backend = backend.clone();
-        let limiter = limiter.clone();
-        let next_conn = next_conn.clone();
-        let forwards = forwards.clone();
+        let server = server.clone();
         tokio::spawn(async move {
             let _guard = guard; // released when the connection ends
-            if let Err(e) = handle_connection(
-                incoming,
-                path,
-                backend,
-                limiter,
-                next_conn,
-                max_auth_fails,
-                forwards,
-            )
-            .await
-            {
+            if let Err(e) = handle_connection(incoming, server).await {
                 warn!(error = %e, "connection ended with error");
             }
         });
     }
-    Ok(())
 }
 
-async fn handle_connection(
-    incoming: quinn::Incoming,
-    path: String,
-    backend: Arc<Backend>,
-    limiter: Arc<RateLimiter>,
-    next_conn: Arc<AtomicU64>,
-    max_auth_fails: u32,
-    forwards: Arc<ForwardManager>,
-) -> Result<()> {
-    let conn = incoming
+async fn handle_connection(incoming: quinn::Incoming, server: Arc<Server>) -> Result<()> {
+    let login_deadline = Instant::now() + server.login_deadline;
+    let conn = timeout_at(login_deadline, incoming)
         .await
+        .context("QUIC handshake timed out")?
         .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
         .context("QUIC handshake")?;
     let peer_addr = conn.remote_address();
@@ -435,34 +464,39 @@ async fn handle_connection(
         challenge: None,
     };
 
-    let mut h3conn = h3_server()
-        .build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(conn.clone()))
-        .await
-        .context("h3 handshake")?;
+    // Setup waits for the peer to grant stream credit.
+    let mut h3conn = timeout_at(
+        login_deadline,
+        h3_server().build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(conn.clone())),
+    )
+    .await
+    .context("h3 handshake timed out")?
+    .context("h3 handshake")?;
 
-    let conn_id = next_conn.fetch_add(1, Ordering::Relaxed);
+    let conn_id = server.next_conn.fetch_add(1, Ordering::Relaxed);
     info!(%conn_id, peer = %peer_addr, "connection established");
     tracing::debug!(%conn_id, required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(), "TLS policy satisfied");
     let (login, mut changes) = watch::channel(Login::Pending {
-        attempts: max_auth_fails,
+        attempts: server.max_auth_fails,
     });
     let context = Arc::new(Connection {
-        path,
-        backend,
-        limiter,
+        server,
+        quic: conn.clone(),
         conn_info,
         conn_id: AtomicU64::new(conn_id),
-        next_conn,
         login,
-        forwards,
     });
     // Only admitted channels hold subscriptions after this observer goes away.
     // Malformed or incomplete requests cannot keep a drained login alive.
     let drained = async {
-        let state = *changes
-            .wait_for(|s| matches!(s, Login::Ready { .. } | Login::Closed))
-            .await
-            .expect("connection owns the sender");
+        let settled = changes.wait_for(|s| matches!(s, Login::Ready { .. } | Login::Closed));
+        let state = match timeout_at(login_deadline, settled).await {
+            Ok(state) => *state.expect("connection owns the sender"),
+            Err(_) => {
+                tracing::debug!(%conn_id, "login deadline passed");
+                return;
+            }
+        };
         drop(changes);
         if let Login::Ready { deadline, .. } = state {
             deadline.wait().await;
@@ -511,6 +545,7 @@ async fn handle_connection(
     // No late task may enqueue Authenticate after Close or re-park a challenge.
     requests.shutdown().await;
     context
+        .server
         .backend
         .close(context.conn_id.load(Ordering::Relaxed))
         .await;
@@ -518,14 +553,11 @@ async fn handle_connection(
 }
 
 struct Connection {
-    path: String,
-    backend: Arc<Backend>,
-    limiter: Arc<RateLimiter>,
+    server: Arc<Server>,
+    quic: quinn::Connection,
     conn_info: ConnInfo,
     conn_id: AtomicU64,
-    next_conn: Arc<AtomicU64>,
     login: watch::Sender<Login>,
-    forwards: Arc<ForwardManager>,
 }
 
 impl Connection {
@@ -540,7 +572,7 @@ impl Connection {
             .context("resolving request")?;
         if req.method() != Method::CONNECT
             || req.extensions().get::<Protocol>() != Some(&Protocol::WEB_TRANSPORT)
-            || req.uri().path() != self.path
+            || req.uri().path() != self.server.path
         {
             return reject(stream, StatusCode::NOT_FOUND).await;
         }
@@ -576,7 +608,7 @@ impl Connection {
     }
 
     async fn deny(&self, stream: ReqStream) -> Result<()> {
-        tokio::time::sleep(self.backend.fail_delay()).await;
+        tokio::time::sleep(self.server.backend.fail_delay()).await;
         reject(stream, StatusCode::UNAUTHORIZED).await
     }
 
@@ -603,7 +635,7 @@ impl Connection {
             return reject(stream, StatusCode::BAD_REQUEST).await;
         }
         let ip = self.conn_info.peer_addr.ip();
-        tokio::time::sleep(self.limiter.backoff(ip)).await;
+        tokio::time::sleep(self.server.limiter.backoff(ip)).await;
         let started = Instant::now();
         let answer = single_header(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
             .and_then(quish_proto::decode_challenge_answer);
@@ -615,12 +647,16 @@ impl Connection {
         let conn_id = self.conn_id.load(Ordering::Relaxed);
         let outcome = timeout(
             auth_timeout,
-            self.backend
-                .authenticate(conn_id, authorization, answer.as_ref(), &self.conn_info),
+            self.server.backend.authenticate(
+                conn_id,
+                authorization,
+                answer.as_ref(),
+                &self.conn_info,
+            ),
         )
         .await;
         if let Ok(AuthOutcome::Challenge(challenge)) = outcome {
-            sleep_until(started + self.backend.fail_delay()).await;
+            sleep_until(started + self.server.backend.fail_delay()).await;
             self.login.send_replace(accepted);
             respond_challenge(&mut stream, &challenge).await?;
             return stream.finish().await.map_err(Into::into);
@@ -644,20 +680,21 @@ impl Connection {
                 Ok(())
             })
             .await?;
-            self.limiter.record_success(ip);
+            raise_limits(&self.quic);
+            self.server.limiter.record_success(ip);
             info!(%conn_id, "quish session authenticated");
             return Ok(());
         }
 
-        sleep_until(started + self.backend.fail_delay()).await;
-        self.limiter.record_failure(ip);
+        sleep_until(started + self.server.backend.fail_delay()).await;
+        self.server.limiter.record_failure(ip);
         let reset = async {
             if retire {
                 // Timeout or expiry in transit: a verdict may already have
                 // committed. Retire that monitor identity before permitting
                 // any retry, never reset or replace a committed principal.
-                self.backend.close(conn_id).await;
-                let fresh = self.next_conn.fetch_add(1, Ordering::Relaxed);
+                self.server.backend.close(conn_id).await;
+                let fresh = self.server.next_conn.fetch_add(1, Ordering::Relaxed);
                 self.conn_id.store(fresh, Ordering::Relaxed);
             }
             self.login.send_replace(Login::Pending {
@@ -678,7 +715,7 @@ impl Connection {
         let Login::Ready { grant, deadline } = accepted else {
             return self.deny(stream).await;
         };
-        match self.backend.admit(grant, deadline).await? {
+        match self.server.backend.admit(grant, deadline).await? {
             Admission::Denied => return self.deny(stream).await,
             Admission::Expired => return reject(stream, StatusCode::GONE).await,
             Admission::Allowed => {}
@@ -695,7 +732,15 @@ impl Connection {
             .send_response(response.body(())?)
             .await
             .context("send response")?;
-        channel::serve(stream, &self.backend, grant, &self.forwards, caps, deadline).await
+        channel::serve(
+            stream,
+            &self.server.backend,
+            grant,
+            &self.server.forwards,
+            caps,
+            deadline,
+        )
+        .await
     }
 }
 

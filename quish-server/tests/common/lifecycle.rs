@@ -100,7 +100,7 @@ fn peak_kib(pid: u32) -> u64 {
 }
 
 /// Fresh server, no HTTP requests or credentials. Keep the sample within
-/// both the signing burst and per-IP limits, even if closes are still draining.
+/// both the per-source handshake burst and connection limits, even if closes are still draining.
 #[tokio::test]
 #[ignore]
 async fn preauth_baseline() {

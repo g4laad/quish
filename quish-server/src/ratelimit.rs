@@ -1,18 +1,74 @@
-//! Per-IP DoS controls for the worker's accept path: a hard cap on concurrent
-//! connections per source IP, and an exponential backoff applied before each
-//! auth attempt from an IP with recent failures. In-memory, swept lazily.
+//! Per-source DoS controls for the worker's accept path: a hard cap on concurrent
+//! connections, a handshake rate, and an exponential backoff applied before each
+//! auth attempt after recent failures. In-memory, swept lazily. A source is an
+//! IPv4 address or an IPv6 /64, which one host can usually address freely.
 //!
 //! This is complementary to — not a replacement for — the auth registry's
 //! constant-time failure floor: the floor hides *which* credential failed; the
 //! backoff slows *repeated* guessing from one source.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Drop stale per-IP entries older than this (conns == 0) to bound the map.
-const ENTRY_TTL: Duration = Duration::from_secs(600);
+/// How long an idle source's auth failures are remembered.
+const FAILURE_TTL: Duration = Duration::from_secs(600);
+
+/// Handshakes one source may start at once, and the time to regain one. Well
+/// below the monitor's global signing budget, so no single source can spend it.
+const HANDSHAKE_BURST: u32 = 32;
+const HANDSHAKE_REFILL: Duration = Duration::from_millis(500);
+
+/// Whole-token bucket. Fractional refill progress is carried over.
+pub(crate) struct TokenBucket {
+    capacity: u32,
+    refill: Duration,
+    tokens: u32,
+    last: Instant,
+}
+
+impl TokenBucket {
+    pub(crate) fn new(capacity: u32, refill: Duration) -> Self {
+        Self {
+            capacity,
+            refill,
+            tokens: capacity,
+            last: Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last);
+        let gained = u32::try_from(elapsed.as_nanos() / self.refill.as_nanos()).unwrap_or(u32::MAX);
+        if gained > 0 {
+            self.tokens = self.tokens.saturating_add(gained).min(self.capacity);
+            let step = self.refill.checked_mul(gained).unwrap_or(elapsed);
+            self.last = self.last.checked_add(step).unwrap_or(now);
+        }
+    }
+
+    /// Spend one token if any is left.
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        let allowed = self.tokens > 0;
+        self.tokens -= u32::from(allowed);
+        allowed
+    }
+
+    fn is_full(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.tokens == self.capacity
+    }
+}
+
+/// The unit that limits apply to.
+fn source(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
+        ip => ip,
+    }
+}
 
 /// Tunables (constructed once at worker start).
 pub struct RateLimiter {
@@ -26,6 +82,7 @@ struct Entry {
     conns: usize,
     fails: u32,
     last_seen: Instant,
+    handshakes: TokenBucket,
 }
 
 impl Entry {
@@ -34,7 +91,15 @@ impl Entry {
             conns: 0,
             fails: 0,
             last_seen: Instant::now(),
+            handshakes: TokenBucket::new(HANDSHAKE_BURST, HANDSHAKE_REFILL),
         }
+    }
+
+    /// Whether dropping the entry would lift any limit still in force.
+    fn in_use(&mut self, now: Instant) -> bool {
+        self.conns > 0
+            || (self.fails > 0 && now.duration_since(self.last_seen) < FAILURE_TTL)
+            || !self.handshakes.is_full(now)
     }
 }
 
@@ -54,15 +119,16 @@ impl RateLimiter {
         }
     }
 
-    /// Admit a new connection from `ip`, or `None` if it is over the cap. The
-    /// returned guard releases the slot on drop.
+    /// Admit a new connection from `ip`, or `None` if it is over the connection
+    /// cap or handshake rate. The returned guard releases the slot on drop.
     pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
         let mut map = self.inner.lock().unwrap();
         let now = Instant::now();
-        map.retain(|_, e| e.conns > 0 || now.duration_since(e.last_seen) < ENTRY_TTL);
+        map.retain(|_, e| e.in_use(now));
 
+        let ip = source(ip);
         let entry = map.entry(ip).or_insert_with(Entry::new);
-        if entry.conns >= self.max_conns_per_ip {
+        if entry.conns >= self.max_conns_per_ip || !entry.handshakes.allow(now) {
             return None;
         }
         entry.conns += 1;
@@ -77,7 +143,7 @@ impl RateLimiter {
     /// `base * 2^(fails-1)`, capped at `max_backoff`.
     pub fn backoff(&self, ip: IpAddr) -> Duration {
         let map = self.inner.lock().unwrap();
-        let fails = map.get(&ip).map(|e| e.fails).unwrap_or(0);
+        let fails = map.get(&source(ip)).map(|e| e.fails).unwrap_or(0);
         if fails == 0 {
             return Duration::ZERO;
         }
@@ -89,14 +155,14 @@ impl RateLimiter {
 
     pub fn record_failure(&self, ip: IpAddr) {
         let mut map = self.inner.lock().unwrap();
-        let entry = map.entry(ip).or_insert_with(Entry::new);
+        let entry = map.entry(source(ip)).or_insert_with(Entry::new);
         entry.fails = entry.fails.saturating_add(1);
         entry.last_seen = Instant::now();
     }
 
     pub fn record_success(&self, ip: IpAddr) {
         let mut map = self.inner.lock().unwrap();
-        if let Some(entry) = map.get_mut(&ip) {
+        if let Some(entry) = map.get_mut(&source(ip)) {
             entry.fails = 0;
             entry.last_seen = Instant::now();
         }
@@ -141,6 +207,61 @@ mod tests {
         drop(g1);
         assert!(rl.admit(ip()).is_some(), "slot freed on drop");
         drop(g2);
+    }
+
+    #[test]
+    fn handshake_rate_survives_disconnects_and_is_per_source() {
+        let rl = Arc::new(RateLimiter::default());
+        for _ in 0..HANDSHAKE_BURST {
+            assert!(rl.admit(ip()).is_some());
+        }
+        assert!(rl.admit(ip()).is_none(), "reconnecting must not reset it");
+        assert!(rl.admit("10.0.0.2".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn ipv6_sources_are_grouped_by_prefix_and_mapped_ipv4_is_ipv4() {
+        let rl = RateLimiter::default();
+        let fails = |ip: &str| !rl.backoff(ip.parse().unwrap()).is_zero();
+        rl.record_failure("2001:db8:0:1::1".parse().unwrap());
+        assert!(fails("2001:db8:0:1:ffff::2"));
+        assert!(!fails("2001:db8:0:2::1"));
+        rl.record_failure("::ffff:10.0.0.1".parse().unwrap());
+        assert!(fails("10.0.0.1"));
+        assert!(!fails("10.0.0.2"));
+        rl.record_success("2001:db8:0:1::3".parse().unwrap());
+        assert!(!fails("2001:db8:0:1::1"));
+    }
+
+    #[test]
+    fn entries_last_only_while_a_limit_applies() {
+        let refilled = Instant::now() + HANDSHAKE_REFILL * (HANDSHAKE_BURST + 1);
+        let mut entry = Entry::new();
+        assert!(!entry.in_use(Instant::now()));
+        assert!(entry.handshakes.allow(Instant::now()));
+        assert!(entry.in_use(Instant::now()));
+        assert!(!entry.in_use(refilled));
+        entry.fails = 1;
+        assert!(entry.in_use(refilled));
+        assert!(!entry.in_use(refilled + FAILURE_TTL));
+        entry.conns = 1;
+        assert!(entry.in_use(refilled + FAILURE_TTL));
+    }
+
+    #[test]
+    fn bucket_allows_burst_then_refills_one_token_per_interval() {
+        let refill = Duration::from_millis(10);
+        let mut bucket = TokenBucket::new(3, refill);
+        let now = bucket.last;
+        for _ in 0..3 {
+            assert!(bucket.allow(now));
+        }
+        assert!(!bucket.allow(now));
+        // One and a half intervals yield one token and keep the remainder.
+        let later = now + refill * 3 / 2;
+        assert!(bucket.allow(later));
+        assert!(!bucket.allow(later));
+        assert!(bucket.allow(now + refill * 2));
     }
 
     #[test]
