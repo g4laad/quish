@@ -58,6 +58,11 @@ Remote output stays on stdout and stderr. A nonzero remote exit also prints
 its status on stderr and returns that code. Client errors return 1, and
 Ctrl-C while connecting or at a prompt returns 130.
 
+When a shell or command ends, or its connection is lost, the server also ends
+the jobs it left running, **including those started with `nohup`**. This differs
+from OpenSSH. To keep a job running, start it in its own session with
+`setsid job >job.log 2>&1 </dev/null &`, or use `tmux` or a systemd user service.
+
 ### Privilege separation
 
 `quishd` starts as root and **re-execs** an unprivileged worker (`std::process`
@@ -87,7 +92,8 @@ Builds without PAM do not check account expiry. Remove the user's
 `authorized_keys` or use `deny_users` to block a login there.
 
 A fully compromised worker still can't read the host key, forge an identity, or
-`setuid`. See `CLAUDE.md` for the full design.
+`setuid`. See `AGENTS.md` for the constraints that
+keep it so.
 
 ## Build
 
@@ -646,6 +652,11 @@ both empty means every authenticated user is permitted. The policy is enforced a
 the auth verdict, so a rejected user is indistinguishable from a bad credential
 (the same generic, constant-time-floored 401 — no policy-specific signal reaches
 the client). Both dev and privsep modes.
+
+**A `nologin` shell does not block file copies or forwards.** An account whose
+shell is `/usr/sbin/nologin` gets no shell or command, but if it can authenticate
+it can still use `quish cp`, and port forwards where enabled. Use `deny_users` or
+`allow_users` to keep such accounts out.
 
 The network-facing worker is privilege-separated: it binds as root, then
 `chroot`s to an empty dir, `setuid`s to the unprivileged `quish` account, and
