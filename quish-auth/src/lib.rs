@@ -391,8 +391,8 @@ fn denied<U>(failure_category: &'static str) -> Verdict<U> {
 fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
     let header = header?;
     if let Some(rest) = header.strip_prefix("Basic ") {
-        let decoded = BASE64_STANDARD.decode(rest.trim()).ok()?;
-        let s = String::from_utf8(decoded).ok()?;
+        let decoded = Zeroizing::new(BASE64_STANDARD.decode(rest.trim()).ok()?);
+        let s = std::str::from_utf8(&decoded).ok()?;
         let (user, pass) = s.split_once(':')?;
         Some(Credentials::Password {
             username: user.to_string(),
@@ -445,8 +445,9 @@ pub fn bearer_header(token_b64: &str) -> String {
     format!("Bearer {token_b64}")
 }
 
-/// Dev-mode backend: accepts *any* password for one fixed username. Never compile
-/// this into a real deployment — it exists so local e2e can run without root/PAM.
+/// Dev-mode backend: accepts *any* password for one fixed username, so that local
+/// tests need neither root nor PAM. Only `quishd --dev-insecure-user` uses it, and
+/// that mode serves sessions as the current user.
 #[derive(Debug)]
 pub struct DevInsecureBackend {
     user: String,
