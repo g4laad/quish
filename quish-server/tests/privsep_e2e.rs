@@ -2139,6 +2139,37 @@ fn locked_account_cannot_log_in_without_pam_privsep() {
 
 #[test]
 #[ignore]
+fn empty_password_is_refused_even_if_pam_allows_it_privsep() {
+    const POLICY: &str = "/etc/pam.d/quish";
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            std::fs::write(POLICY, &self.0).unwrap();
+            let command = format!("echo '{}:{}' | chpasswd", test_user(), test_password());
+            let _ = Command::new("sh").args(["-c", &command]).status();
+        }
+    }
+    let server = PrivsepServer::start();
+    let restore = Restore(std::fs::read_to_string(POLICY).unwrap());
+    let lax = restore
+        .0
+        .replace("pam_unix.so nodelay", "pam_unix.so nodelay nullok");
+    assert_ne!(lax, restore.0);
+    std::fs::write(POLICY, lax).unwrap();
+    let status = Command::new("passwd")
+        .args(["-d", &test_user()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let target = format!("{}@{}", test_user(), server.addr);
+    assert_login_refused(&run_client(&server, &[&target, "true"], Some("")));
+    drop(restore);
+    let out = run_client(&server, &[&target, "true"], Some(&test_password()));
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+#[ignore]
 fn etc_nologin_admits_only_root_privsep() {
     struct Maintenance;
     impl Drop for Maintenance {

@@ -61,7 +61,10 @@ impl AuthBackend for PamBackend {
                 Ok(c) => c,
                 Err(_) => return false,
             };
-            ctx.authenticate(Flag::NONE).is_ok() && ctx.acct_mgmt(Flag::NONE).is_ok()
+            // Policies often allow empty passwords for local logins (`nullok`).
+            // Like OpenSSH, never accept one from the network.
+            let flags = Flag::DISALLOW_NULL_AUTHTOK;
+            ctx.authenticate(flags).is_ok() && ctx.acct_mgmt(flags).is_ok()
         })
         .await
         .unwrap_or(false);
