@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use nix::unistd::{Pid, Uid, User};
 use quish_auth::{Account, AccountRegistry, ChallengeResponse, ConnInfo, Verdict};
 use rustix::process;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id, JoinSet};
 use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
 use tracing::{info, warn};
@@ -38,6 +38,8 @@ struct Login {
     /// Reported by the worker; for PAM only.
     peer: IpAddr,
     deadline: Deadline,
+    /// Dropped with the login, which withdraws shells and commands still opening.
+    open: watch::Sender<()>,
 }
 
 /// A login session waiting for its helper to open PAM.
@@ -348,7 +350,9 @@ impl State {
         if opening.len() >= ipc::SPAWN_LIMIT {
             return reply(sock, id, Response::Failed).await;
         }
-        let peer = self.logins[&grant.conn_id].peer;
+        let current = &self.logins[&grant.conn_id];
+        let mut closed = current.open.subscribe();
+        let peer = current.peer;
         let login = match login::open(&user, &program, peer) {
             Ok(login) => login,
             Err(e) => {
@@ -363,7 +367,11 @@ impl State {
                 program,
                 login,
             };
-            let opened = (&mut pending.login.opened).await.is_ok();
+            // A stuck PAM module must not hold this slot after a disconnect.
+            let opened = tokio::select! {
+                opened = &mut pending.login.opened => opened.is_ok(),
+                _ = closed.changed() => false,
+            };
             (pending, opened)
         });
         Ok(())
@@ -446,6 +454,7 @@ impl State {
                     user,
                     peer,
                     deadline,
+                    open: watch::Sender::new(()),
                 });
                 info!(%conn_id, "authenticated");
                 Response::Authenticated {
@@ -564,6 +573,7 @@ mod tests {
                 user: current_account(),
                 peer: PEER,
                 deadline: Deadline::new(LIFETIME, None).unwrap(),
+                open: watch::Sender::new(()),
             });
             let grant = login.grant;
             local

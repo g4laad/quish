@@ -3,7 +3,8 @@
 //! PAM session modules change the process that calls them: `pam_limits` sets its
 //! resource limits and `pam_loginuid` its audit identity. The helper takes those
 //! changes instead of the monitor, so they reach only its own session and vanish
-//! with it. A module that blocks or crashes also affects only that session.
+//! with it. A module that blocks or crashes also affects only that session: the
+//! monitor kills a helper that spends longer than [`PAM_TIMEOUT`] in PAM.
 //!
 //! Over a socketpair, the helper reports [`Event::Opened`] once PAM is ready. The
 //! monitor rechecks the login and replies with [`Start`] and the session's
@@ -16,17 +17,23 @@ use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use nix::unistd::{Pid, User};
 use quish_proto::Signal;
 use rustix::process;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 use tokio_seqpacket::UnixSeqpacket;
+use tracing::warn;
 
 use super::sessions::{Program, helper_command, observe_exit, supervise_child};
 use crate::ipc::{self, Recv};
+
+/// Limit for opening PAM, and again for ending the session and closing PAM.
+const PAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Start {
@@ -65,7 +72,7 @@ pub(super) fn open(user: &User, program: &Program, peer: IpAddr) -> Result<Openi
     let (ready, opened) = oneshot::channel();
     let (start, streams) = oneshot::channel();
     let (signals, rx) = mpsc::channel(8);
-    let exit = super::control::supervise(drive(child, ours, ready, streams, rx));
+    let exit = super::control::supervise(drive(child, ours, ready, streams, rx, PAM_TIMEOUT));
     Ok(Opening {
         opened,
         start,
@@ -81,11 +88,33 @@ async fn drive(
     ready: oneshot::Sender<()>,
     start: oneshot::Receiver<(Start, [OwnedFd; 3])>,
     signals: mpsc::Receiver<Signal>,
+    limit: Duration,
 ) -> Result<i32> {
-    let result = converse(&sock, ready, start, signals).await;
+    // Even if the login ends meanwhile, let PAM finish opening so that the
+    // helper can close it.
+    let result = match timeout(limit, ipc::ctrl_recv(&sock)).await {
+        Ok(Ok(Recv::Msg(Event::Opened, _))) => converse(&sock, ready, start, signals).await,
+        Ok(_) => Err(anyhow!("login helper refused the session")),
+        Err(_) => {
+            // Its modules may have started processes in its group.
+            let _ = process::kill_process_group(
+                process::Pid::from_child(&child),
+                process::Signal::KILL,
+            );
+            Err(anyhow!("PAM took too long to open a session"))
+        }
+    };
     drop(sock);
-    observe_exit(process::Pid::from_child(&child)).await?;
-    child.wait()?;
+    let pid = process::Pid::from_child(&child);
+    match timeout(limit, observe_exit(pid)).await {
+        Ok(exited) => exited?,
+        Err(_) => {
+            warn!("PAM took too long to close a session; killing its helper");
+            let _ = process::kill_process_group(pid, process::Signal::KILL);
+        }
+    }
+    // Reap off the reactor: a killed helper may still be leaving the kernel.
+    tokio::task::spawn_blocking(move || child.wait()).await??;
     result
 }
 
@@ -97,9 +126,6 @@ async fn converse(
 ) -> Result<i32> {
     const CANCELLED: i32 = -1;
 
-    let Recv::Msg(Event::Opened, _) = ipc::ctrl_recv(sock).await? else {
-        bail!("login helper refused the session");
-    };
     let _ = ready.send(());
     let Ok((start, streams)) = start.await else {
         return Ok(CANCELLED);
@@ -199,4 +225,35 @@ fn serve(control: OwnedFd, pam_env: Option<String>) -> Result<Option<i32>> {
             };
             Ok(Some(code?))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn helper_stuck_in_pam_is_killed_and_reaped() {
+        // The module's own child would otherwise keep the pipe open.
+        let (mut output, writer) = std::io::pipe().unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 60; exit 0"])
+            .stdout(writer)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (ours, _theirs) = UnixSeqpacket::pair().unwrap();
+        let (ready, opened) = oneshot::channel();
+        let (_start, streams) = oneshot::channel();
+        let (_signals, rx) = mpsc::channel(1);
+        let limit = Duration::from_millis(50);
+        let result = timeout(
+            Duration::from_secs(5),
+            drive(child, ours, ready, streams, rx, limit),
+        )
+        .await
+        .expect("stuck helper was not killed");
+        assert!(result.unwrap_err().to_string().contains("too long"));
+        assert!(opened.await.is_err());
+        std::io::Read::read_to_end(&mut output, &mut Vec::new()).unwrap();
+    }
 }

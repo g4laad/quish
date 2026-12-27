@@ -123,6 +123,7 @@ struct Pending {
 pub struct MonitorClient {
     outgoing: mpsc::Sender<(Request, Pending)>,
     auth: Arc<Semaphore>,
+    logins: Arc<Semaphore>,
     spawns: Arc<Semaphore>,
     urgent: Arc<Semaphore>,
     pub fail_delay: Duration,
@@ -139,6 +140,7 @@ impl MonitorClient {
         Self {
             outgoing,
             auth: Arc::new(Semaphore::new(ipc::AUTH_LIMIT)),
+            logins: Arc::new(Semaphore::new(ipc::SPAWN_LIMIT)),
             spawns: Arc::new(Semaphore::new(ipc::SPAWN_LIMIT)),
             urgent: Arc::new(Semaphore::new(32)),
             fail_delay: crate::FAIL_DELAY,
@@ -205,18 +207,28 @@ impl MonitorClient {
     }
 
     pub(crate) async fn call(&self, req: Request) -> Result<Reply> {
-        let slots = match &req {
+        let permit = self.reserve(&req).await?;
+        self.exchange(req, permit).await
+    }
+
+    /// Wait for capacity to send `req`, if its kind is limited.
+    async fn reserve(&self, req: &Request) -> Result<Option<OwnedSemaphorePermit>> {
+        let slots = match req {
             Request::Authenticate { .. } => &self.auth,
             // Lasts as long as the command, and each live session has one at most.
             // A shared limit would let one user's commands block everyone's exits.
-            Request::Status { .. } => return self.exchange(req, None).await,
+            Request::Status { .. } => return Ok(None),
             Request::Close { .. } | Request::Signal { .. } | Request::Terminate { .. } => {
                 &self.urgent
             }
-            _ => &self.spawns,
+            // These wait for PAM. Don't make anything else wait with them.
+            Request::SpawnShell { .. } | Request::SpawnExec { .. } => &self.logins,
+            Request::Admit { .. }
+            | Request::SpawnTransfer { .. }
+            | Request::SpawnTransferWrite { .. }
+            | Request::SpawnMkdir { .. } => &self.spawns,
         };
-        let permit = slots.clone().acquire_owned().await?;
-        self.exchange(req, Some(permit)).await
+        Ok(Some(slots.clone().acquire_owned().await?))
     }
 
     pub async fn authenticate(
@@ -267,11 +279,11 @@ impl MonitorClient {
         request: Request,
     ) -> Result<(Session, [OwnedFd; N])> {
         let client = self.clone();
-        let permit = self.spawns.clone().acquire_owned().await?;
+        let permit = self.reserve(&request).await?;
         // Install the guard *inside* the independent RPC task. If the caller
         // vanishes during spawn, dropping the undelivered result cancels it.
         tokio::spawn(async move {
-            let (response, fds) = client.exchange(request, Some(permit)).await?;
+            let (response, fds) = client.exchange(request, permit).await?;
             let session_id = match response {
                 Response::Spawned { session_id } => session_id,
                 Response::Expired => bail!(Expired),
@@ -620,6 +632,35 @@ mod tests {
         })
         .await
         .expect("long commands blocked an exit status");
+    }
+
+    #[tokio::test]
+    async fn shells_stuck_in_pam_do_not_block_other_channels() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = Arc::new(MonitorClient::new(worker));
+            let grant = Grant::issue(1).unwrap();
+            let mut stuck = tokio::task::JoinSet::new();
+            for _ in 0..ipc::SPAWN_LIMIT {
+                let client = client.clone();
+                stuck.spawn(async move {
+                    let term = "xterm".into();
+                    client.spawn::<1>(Request::SpawnShell { grant, term }).await
+                });
+                receive(&monitor).await;
+            }
+            let serve = async {
+                let (id, req) = receive(&monitor).await;
+                assert!(matches!(req, Request::Admit { .. }));
+                ipc::ctrl_send(&monitor, &(id, Response::Admitted), &[])
+                    .await
+                    .unwrap();
+            };
+            let (admitted, ()) = tokio::join!(client.admit(grant), serve);
+            assert_eq!(admitted.unwrap(), crate::transport::Admission::Allowed);
+        })
+        .await
+        .expect("stuck shells blocked an unrelated channel");
     }
 
     #[tokio::test]
