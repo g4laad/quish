@@ -18,6 +18,12 @@ use tokio::{
 };
 
 const PER_LEASE: usize = 8;
+/// Commands that may share one login at a time.
+const MAX_LEASES: usize = 64;
+/// Local connections that have not sent their request yet.
+const MAX_HANDSHAKES: usize = 64;
+/// Channels of all leases, including those that wait for admission.
+const MAX_CHANNELS: usize = 64;
 type Incoming = (UnixStream, Token);
 
 fn random() -> Result<Token> {
@@ -39,6 +45,40 @@ struct Master<'a, C> {
     generation: Token,
     limits: Limits,
     pending: Semaphore,
+}
+
+/// What a command gets that asks to share the login.
+enum Join {
+    Lease,
+    Refuse(Reply),
+    /// Hang up instead of refusing: the caller then elects a successor.
+    HangUp,
+    /// The idle time is over, although this request came first.
+    TooLate,
+}
+
+/// Why and since when the master accepts fewer commands, or none.
+#[derive(Default)]
+struct State {
+    drain_reason: Option<&'static str>,
+    retired: bool,
+    idle: Option<Instant>,
+}
+
+impl State {
+    fn join(&self, active: usize, expired: bool, host: &Host) -> Join {
+        if self.retired || (self.drain_reason.is_none() && expired) {
+            Join::HangUp
+        } else if self.drain_reason.is_some() || active >= MAX_LEASES {
+            Join::Refuse(Reply::Refused)
+        } else if host.revalidate().is_err() {
+            Join::Refuse(Reply::Untrusted)
+        } else if self.idle.is_some_and(|deadline| Instant::now() >= deadline) {
+            Join::TooLate
+        } else {
+            Join::Lease
+        }
+    }
 }
 
 impl<C: Connection> Master<'_, C> {
@@ -103,12 +143,19 @@ impl<C: Connection> Master<'_, C> {
         id
     }
 
-    async fn attach(&self, socket: &mut UnixStream, id: u64) -> Result<()> {
+    /// Grant a lease. Returns where to send its channels, and its work.
+    async fn attach(
+        &self,
+        mut socket: UnixStream,
+        id: u64,
+    ) -> Result<(mpsc::Sender<Incoming>, impl Future<Output = u64>)> {
         wire::send(
-            socket,
+            &mut socket,
             &Reply::Attached(self.generation, id, self.conn.admission().remaining()),
         )
-        .await
+        .await?;
+        let (tx, rx) = mpsc::channel(PER_LEASE);
+        Ok((tx, self.lease(socket, id, rx)))
     }
 }
 
@@ -127,16 +174,14 @@ pub(super) async fn run(
         conn,
         generation: random()?,
         limits: Limits::new(),
-        pending: Semaphore::new(64),
+        pending: Semaphore::new(MAX_CHANNELS),
     };
     let id = quish_proto::lowercase_hex(&master.generation);
     let mut active = HashMap::new();
     let mut leases = FuturesUnordered::new();
     let mut pending = FuturesUnordered::new();
-    let mut drain_reason = None;
-    let mut retired = false;
-    let mut idle = None;
-    let (mut socket, request) = handshake(first).await?;
+    let mut state = State::default();
+    let (socket, request) = handshake(first).await?;
     ensure!(
         matches!(&request, Request::Attach(k) if k == key),
         "missing starter lease"
@@ -145,38 +190,37 @@ pub(super) async fn run(
     ensure!(!conn.admission().is_expired(), "login expired");
     listener.ready()?;
     let mut next = 0;
-    master.attach(&mut socket, next).await?;
-    let (tx, rx) = mpsc::channel(PER_LEASE);
-    active.insert(next, tx);
-    leases.push(master.lease(socket, next, rx));
+    let (channels, lease) = master.attach(socket, next).await?;
+    active.insert(next, channels);
+    leases.push(lease);
     tracing::debug!(master = %id, "cold start");
     let reason = loop {
-        if let Some(reason) = drain_reason
+        if let Some(reason) = state.drain_reason
             && active.is_empty()
         {
             break reason;
         }
         let (mut socket, request) = tokio::select! {
             _ = conn.closed() => break "transport closed",
-            _ = conn.admission().expired(), if drain_reason.is_none() => {
-                drain_reason = Some("login expired");
+            _ = conn.admission().expired(), if state.drain_reason.is_none() => {
+                state.drain_reason = Some("login expired");
                 // Active leases may last for days. Let a new login take over the
                 // name meanwhile. After `stop`, the user wants no new master.
                 if !active.is_empty() {
                     match listener.retire(&id) {
-                        Ok(()) => retired = true,
+                        Ok(()) => state.retired = true,
                         Err(error) => tracing::debug!(master = %id, %error, "cannot retire"),
                     }
                 }
                 continue;
             }
-            _ = async { if let Some(deadline) = idle { sleep_until(deadline).await; } }, if idle.is_some() => break "idle timeout",
+            _ = async { if let Some(deadline) = state.idle { sleep_until(deadline).await; } }, if state.idle.is_some() => break "idle timeout",
             Some(lease) = leases.next(), if !leases.is_empty() => {
                 active.remove(&lease);
-                if active.is_empty() { idle = Some(Instant::now() + persist); }
+                if active.is_empty() { state.idle = Some(Instant::now() + persist); }
                 continue;
             }
-            accepted = listener.accept(), if pending.len() < 64 => {
+            accepted = listener.accept(), if pending.len() < MAX_HANDSHAKES => {
                 if let Ok(socket) = accepted { pending.push(handshake(socket)); }
                 continue;
             }
@@ -188,40 +232,34 @@ pub(super) async fn run(
                 pid: std::process::id(),
                 age: started.elapsed(),
                 active: active.len(),
-                idle: idle.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                draining: drain_reason.is_some() || conn.admission().is_expired(),
+                idle: state
+                    .idle
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                draining: state.drain_reason.is_some() || conn.admission().is_expired(),
             }),
             Request::Exit(generation) if generation == id => {
                 let _ = wire::send(&mut socket, &Reply::Ok).await;
                 break "exit";
             }
             Request::Stop(generation) if generation == id => {
-                drain_reason = Some("stop");
+                state.drain_reason = Some("stop");
                 Reply::Ok
             }
-            // Hang up instead of refusing: the caller then elects a successor.
-            Request::Attach(k)
-                if k == key
-                    && (retired || (drain_reason.is_none() && conn.admission().is_expired())) =>
-            {
-                continue;
-            }
-            Request::Attach(k) if k == key && drain_reason.is_none() && active.len() < 64 => {
-                if host.revalidate().is_err() {
-                    Reply::Untrusted
-                } else if idle.is_some_and(|deadline| Instant::now() >= deadline) {
-                    // A ready handshake can win select! against an elapsed timer.
-                    break "idle timeout";
-                } else {
-                    next += 1;
-                    if master.attach(&mut socket, next).await.is_ok() {
-                        tracing::debug!(master = %id, "warm attach");
-                        idle = None;
-                        let (tx, rx) = mpsc::channel(PER_LEASE);
-                        active.insert(next, tx);
-                        leases.push(master.lease(socket, next, rx));
+            Request::Attach(k) if k == key => {
+                match state.join(active.len(), conn.admission().is_expired(), host) {
+                    Join::Refuse(reply) => reply,
+                    Join::HangUp => continue,
+                    Join::TooLate => break "idle timeout",
+                    Join::Lease => {
+                        next += 1;
+                        if let Ok((channels, lease)) = master.attach(socket, next).await {
+                            tracing::debug!(master = %id, "warm attach");
+                            state.idle = None;
+                            active.insert(next, channels);
+                            leases.push(lease);
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             Request::Channel {
@@ -259,7 +297,7 @@ pub(crate) async fn with_lease(
         conn,
         generation: random()?,
         limits: Limits::new(),
-        pending: Semaphore::new(64),
+        pending: Semaphore::new(MAX_CHANNELS),
     };
     let (mut lease, control) = UnixStream::pair()?;
     let (dispatch, incoming) = mpsc::channel(PER_LEASE);
@@ -415,7 +453,7 @@ mod tests {
             conn: &conn,
             generation: random()?,
             limits: Limits::new(),
-            pending: Semaphore::new(64),
+            pending: Semaphore::new(MAX_CHANNELS),
         };
         let (mut lease, control) = UnixStream::pair()?;
         let (dispatch, incoming) = mpsc::channel(PER_LEASE);
