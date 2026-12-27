@@ -17,6 +17,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
+use crate::prompt::interruptible;
 use quish_client::{ChannelReader, ChannelWriter, Connection};
 
 /// Current terminal size, or `(80, 24)` if stdin isn't a tty.
@@ -70,7 +71,7 @@ const SIGNAL_WATCH: Duration = Duration::from_secs(2);
 /// Input and output run side by side. The remote command may stop reading until
 /// we drain its output, and our own output may block while a signal is due.
 pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
-    let (writer, recv, caps) = conn.open_channel(&open).await?;
+    let (writer, recv, caps) = interruptible(conn.open_channel(&open)).await?;
     let interactive = matches!(open, ChannelOpen::Shell { .. });
     let _raw = interactive.then(RawMode::enable);
 

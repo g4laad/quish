@@ -327,6 +327,66 @@ async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
 }
 
 #[tokio::test]
+async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certificate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let config = || {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let fingerprint = quish_proto::cert_fingerprint(&der);
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let identity =
+            rustls::sign::CertifiedKey::from_der(vec![der], key.into(), &quish_tls::PROVIDER)
+                .unwrap();
+        let tls = QuicServerConfig::try_from(quish_tls::server(identity).unwrap()).unwrap();
+        (quinn::ServerConfig::with_crypto(Arc::new(tls)), fingerprint)
+    };
+    let (first, approved) = config();
+    let (second, _) = config();
+    let server = quinn::Endpoint::server(first.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (ended, mut handshakes) = tokio::sync::mpsc::channel(4);
+    let acceptor = server.clone();
+    let _acceptor = tokio::spawn(async move {
+        while let Some(incoming) = acceptor.accept().await {
+            ended.send(incoming.await).await.unwrap();
+        }
+    });
+
+    // What happens while the user decides, and whether the login may go on.
+    for (accepted, swapped) in [(false, false), (true, true), (true, false)] {
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = home.path().join("known_hosts");
+        let host = Host::new(path.clone(), "localhost:4433").unwrap();
+        server.set_server_config(Some(first.clone()));
+        let approve = async |key: &str, fp: &str| {
+            assert_eq!((key, fp), ("localhost:4433", approved.as_str()));
+            // The first connection is over, so no handshake timer is running.
+            assert!(handshakes.recv().await.unwrap().is_err());
+            assert!(!path.exists());
+            if swapped {
+                server.set_server_config(Some(second.clone()));
+            }
+            accepted
+        };
+        let connect = establish(&client, addr, "localhost", host, approve);
+        let result = timeout(DEADLINE, connect).await.unwrap();
+        assert_eq!(result.is_ok(), accepted && !swapped, "{:?}", result.err());
+        if accepted {
+            let second = timeout(DEADLINE, handshakes.recv()).await.unwrap();
+            assert_eq!(second.unwrap().is_ok(), !swapped);
+        }
+        let pins = std::fs::read_to_string(&path).unwrap_or_default();
+        let expected = format!("localhost:4433 {approved}\n");
+        assert_eq!(pins, if accepted { expected.as_str() } else { "" });
+    }
+}
+
+#[tokio::test]
 async fn changed_pin_after_tls_blocks_connect_before_credentials() {
     timeout(DEADLINE, async {
         let (transport, host, peer) = pair().await;

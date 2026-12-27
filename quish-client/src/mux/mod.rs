@@ -11,6 +11,7 @@ use crate::{
     Target,
     config::ClientConfig,
     connection::{Direct, Driver},
+    prompt::interruptible,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use bootstrap::{approve, challenge, master};
@@ -260,7 +261,8 @@ pub(crate) async fn run(
         .then(|| Method::select(identity, options.oidc_profile))
         .transpose()?;
     let Some(method) = method.filter(|m| mode == Mode::Require || m.shareable()) else {
-        let (driver, _) = Driver::connect(target, Credentials::Foreground(identity)).await?;
+        let login = Driver::connect(target, Credentials::Foreground(identity));
+        let (driver, _) = interruptible(login).await?;
         return driver
             .run(async |direct| operation(&Session::Direct(direct)).await)
             .await;
@@ -268,7 +270,7 @@ pub(crate) async fn run(
     let id = method.id(target)?;
     let runtime = Runtime::open()?;
     let persist = options.control_persist.map_or(Duration::ZERO, |p| p.0);
-    let (mut lease, generation, lease_id, lifetime) = timeout(STARTUP, async {
+    let attach = timeout(STARTUP, async {
         let mut lease = acquire(&runtime, &id, mode, target, &method, identity, persist).await?;
         wire::send(&mut lease, &Request::Attach(id.clone())).await?;
         // Another process may have started this master, and sees why it failed.
@@ -282,10 +284,11 @@ pub(crate) async fn run(
             Reply::Untrusted => bail!("shared host trust changed; refusing attachment"),
             _ => bail!("master refused attachment"),
         }
-    })
-    .await
-    .context("master startup timed out")?
-    .inspect_err(|_| tracing::debug!("master admission denied"))?;
+    });
+    let (mut lease, generation, lease_id, lifetime) =
+        interruptible(async { attach.await.context("master startup timed out")? })
+            .await
+            .inspect_err(|_| tracing::debug!("master admission denied"))?;
     tracing::debug!(
         master = %quish_proto::lowercase_hex(&generation),
         event = if lease_id == 0 { "cold start" } else { "warm attach" },

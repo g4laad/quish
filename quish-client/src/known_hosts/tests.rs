@@ -46,7 +46,7 @@ fn command(path: &Path, args: &[&str]) -> Result<()> {
 
 fn verify(path: &Path, host: &str, der: &[u8], now: u64) -> Result<Host> {
     let host = Host::new(path.to_owned(), host)?;
-    host.verify(der, now, || None, |_, _| false)?;
+    host.verify(der, now, || None)?;
     host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)?;
     Ok(host)
 }
@@ -63,12 +63,9 @@ fn webpki_host(path: &Path) -> (Host, CertificateDer<'static>) {
     let host = Host::new(path.to_owned(), HOST).unwrap();
     let name = ServerName::try_from("example.com").unwrap();
     let now = UnixTime::now();
-    host.verify(
-        &der,
-        now.as_secs(),
-        || WebPki::verify(&verifier, &der, &[], &name, &[], now),
-        |_, _| panic!("TOFU fallback"),
-    )
+    host.verify(&der, now.as_secs(), || {
+        WebPki::verify(&verifier, &der, &[], &name, &[], now)
+    })
     .unwrap();
     host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
         .unwrap();
@@ -79,11 +76,20 @@ fn webpki_host(path: &Path) -> (Host, CertificateDer<'static>) {
 fn warm_tofu_requires_the_original_pin_without_asking_again() {
     let dir = private_dir();
     let path = dir.path().join("known_hosts");
-    let host = Host::new(path.clone(), HOST).unwrap();
-    host.set_approval(|host, fp| host == HOST && fp == cert_fingerprint(OLD))
-        .unwrap();
-    host.verify(OLD, 0, || None, |_, _| panic!("local prompt"))
-        .unwrap();
+    let first = Host::new(path.clone(), HOST).unwrap();
+    assert!(first.verify(OLD, 0, || None).is_err());
+    assert_eq!(
+        first.unknown(),
+        Some((HOST, cert_fingerprint(OLD).as_str()))
+    );
+    assert!(!path.exists());
+    let host = first.enroll().unwrap();
+    // Even without the new pin, only the approved certificate will do.
+    command(&path, &["remove", HOST]).unwrap();
+    assert!(host.verify(NEW, 0, || panic!("PKI fallback")).is_err());
+    assert!(host.unknown().is_none());
+    command(&path, &["add", HOST, &cert_fingerprint(OLD)]).unwrap();
+    host.verify(OLD, 0, || None).unwrap();
     assert!(host.revalidate().is_err());
     host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
         .unwrap();
@@ -102,7 +108,7 @@ fn warm_pin_rejects_a_policy_change_even_when_the_signature_still_qualifies() {
     let old = cert_fingerprint(OLD);
     seed(&path, format!("{HOST} p384:{old}"));
     let host = Host::new(path.clone(), HOST).unwrap();
-    host.verify(OLD, 0, || None, |_, _| false).unwrap();
+    host.verify(OLD, 0, || None).unwrap();
     host.verified_signature(rustls::SignatureScheme::ECDSA_NISTP384_SHA384)
         .unwrap();
     host.revalidate().unwrap();
@@ -288,12 +294,7 @@ fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
     assert!(prior.before_login().is_err());
     let replacement = Host::new(path.clone(), HOST).unwrap();
     replacement
-        .verify(
-            &der,
-            UnixTime::now().as_secs(),
-            || panic!("PKI fallback"),
-            |_, _| false,
-        )
+        .verify(&der, UnixTime::now().as_secs(), || panic!("PKI fallback"))
         .unwrap();
     assert!(replacement.before_login().is_err());
     assert!(replacement.verified_signature(ML_DSA_65).is_err());
@@ -341,13 +342,8 @@ fn unreadable_or_ambiguous_trust_never_falls_back_to_pki_or_prompt() {
     let new = cert_fingerprint(NEW);
     let reject = || {
         let host = Host::new(path.clone(), HOST).unwrap();
-        let result = host.verify(
-            NEW,
-            1,
-            || panic!("PKI fallback"),
-            |_, _| panic!("TOFU fallback"),
-        );
-        assert!(result.is_err());
+        assert!(host.verify(NEW, 1, || panic!("PKI fallback")).is_err());
+        assert!(host.unknown().is_none(), "TOFU fallback");
     };
     for contents in [
         format!("{HOST} {old}\n{HOST} {new}"),
@@ -378,7 +374,8 @@ fn insecure_directory_cannot_supply_trust_or_receive_an_enrollment() {
     let path = dir.path().join("known_hosts");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
     let host = Host::new(path.clone(), HOST).unwrap();
-    assert!(host.verify(NEW, 0, || None, |_, _| true).is_err());
+    assert!(host.verify(NEW, 0, || None).is_err());
+    assert!(host.unknown().is_none());
     assert!(command(&path, &["add", HOST, &cert_fingerprint(NEW)]).is_err());
     assert!(!path.exists());
 }
@@ -396,15 +393,8 @@ fn interactive_enrollment_cannot_overwrite_a_concurrently_installed_pin() {
     let dir = private_dir();
     let path = dir.path().join("known_hosts");
     let host = Host::new(path.clone(), HOST).unwrap();
-    let result = host.verify(
-        NEW,
-        0,
-        || None,
-        |_, _| {
-            command(&path, &["add", HOST, &cert_fingerprint(OLD)]).unwrap();
-            true
-        },
-    );
-    assert!(result.is_err());
+    assert!(host.verify(NEW, 0, || None).is_err());
+    command(&path, &["add", HOST, &cert_fingerprint(OLD)]).unwrap();
+    assert!(host.enroll().is_err());
     verify(&path, HOST, OLD, 0).unwrap();
 }

@@ -9,6 +9,7 @@ mod connection;
 mod cp;
 mod known_hosts;
 mod mux;
+mod prompt;
 mod terminal;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -525,9 +526,24 @@ fn main() {
         std::process::exit(i32::from(mux::master().is_err()));
     }
     if let Err(error) = cli() {
+        if error.is::<prompt::Interrupted>() {
+            std::process::exit(130);
+        }
         eprintln!("quish: {error:#}");
         std::process::exit(1);
     }
+}
+
+fn block_on(work: impl Future<Output = Result<i32>>) -> Result<i32> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(work);
+    if matches!(&result, Err(error) if error.is::<prompt::Interrupted>()) {
+        // Nothing has started that needs cleanup. Do not wait for a name lookup.
+        runtime.shutdown_background();
+    }
+    result
 }
 
 fn cli() -> Result<()> {
@@ -548,11 +564,7 @@ fn cli() -> Result<()> {
         Some(Command::Control { action }) => return action.run(),
         Some(Command::KnownHosts { action }) => return action.run(),
         Some(Command::Cp(a)) => {
-            let code = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(cp::run_cp(a))?;
-            std::process::exit(code);
+            std::process::exit(block_on(cp::run_cp(a))?);
         }
         Some(Command::Keygen {
             key_type,
@@ -591,18 +603,15 @@ fn cli() -> Result<()> {
             .transpose()?,
     };
 
-    let code = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run(
-            resolved.target,
-            identity,
-            options,
-            args.connect.command,
-            args.connect.no_command,
-            local_forward,
-            remote_forward,
-        ))?;
+    let code = block_on(run(
+        resolved.target,
+        identity,
+        options,
+        args.connect.command,
+        args.connect.no_command,
+        local_forward,
+        remote_forward,
+    ))?;
     if code != 0 {
         eprintln!("quish: remote session exited with status {code}");
     }
@@ -668,21 +677,25 @@ async fn forward_during(
     session: impl Future<Output = Result<i32>>,
 ) -> Result<i32> {
     // Request every listener first, since the command may use it right away.
-    let listeners = stream::FuturesUnordered::new();
-    for spec in forwards {
-        match bind_local(&spec).await {
-            Ok(listener) => listeners.push(accept_loop(conn, listener, spec).left_future()),
-            Err(error) => warn!("{error:#}"),
-        }
-    }
-    for spec in remote_forwards {
-        match open_remote_forward(conn, &spec).await {
-            Ok(control) => {
-                listeners.push(serve_remote_forward(conn, control, spec).right_future());
+    let listeners = prompt::interruptible(async {
+        let listeners = stream::FuturesUnordered::new();
+        for spec in forwards {
+            match bind_local(&spec).await {
+                Ok(listener) => listeners.push(accept_loop(conn, listener, spec).left_future()),
+                Err(error) => warn!("{error:#}"),
             }
-            Err(error) => warn!("remote forward of port {}: {error:#}", spec.rport),
         }
-    }
+        for spec in remote_forwards {
+            match open_remote_forward(conn, &spec).await {
+                Ok(control) => {
+                    listeners.push(serve_remote_forward(conn, control, spec).right_future());
+                }
+                Err(error) => warn!("remote forward of port {}: {error:#}", spec.rport),
+            }
+        }
+        Ok(listeners)
+    })
+    .await?;
     let forwarding = listeners.for_each(|result| {
         if let Err(error) = result {
             warn!("forward stopped: {error:#}");

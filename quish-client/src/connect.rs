@@ -1,9 +1,10 @@
 //! Client QUIC endpoint + server-identity verification.
 //!
 //! An explicit certificate pin takes precedence over Web PKI. Only a host
-//! without a pin can use Web PKI or interactive trust on first use.
+//! without a pin can use Web PKI or interactive trust on first use. An unknown
+//! certificate fails the handshake: a question inside it would stall Quinn.
 
-use std::{fs, io::Write, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use rustls::{
@@ -34,7 +35,7 @@ pub(crate) fn client_tls(
     Ok(quish_tls::client(Arc::new(Verifier { webpki, host }))?)
 }
 
-pub(crate) fn endpoint(host: Arc<Host>) -> Result<quinn::Endpoint> {
+pub(crate) fn config(host: Arc<Host>) -> Result<quinn::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = client_tls(host, roots)?;
@@ -49,11 +50,7 @@ pub(crate) fn endpoint(host: Arc<Host>) -> Result<quinn::Endpoint> {
     transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic));
     client_config.transport_config(Arc::new(transport));
-
-    let mut endpoint =
-        quinn::Endpoint::client("[::]:0".parse().unwrap()).context("binding client endpoint")?;
-    endpoint.set_default_client_config(client_config);
-    Ok(endpoint)
+    Ok(client_config)
 }
 
 #[derive(Debug)]
@@ -114,21 +111,16 @@ impl ServerCertVerifier for Verifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         self.host
-            .verify(
-                end_entity,
-                now.as_secs(),
-                || {
-                    WebPki::verify(
-                        &self.webpki,
-                        end_entity,
-                        intermediates,
-                        server_name,
-                        ocsp,
-                        now,
-                    )
-                },
-                prompt_accept,
-            )
+            .verify(end_entity, now.as_secs(), || {
+                WebPki::verify(
+                    &self.webpki,
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp,
+                    now,
+                )
+            })
             .map_err(|e| rustls::Error::General(format!("{e:#}")))?;
         Ok(ServerCertVerified::assertion())
     }
@@ -163,66 +155,6 @@ impl ServerCertVerifier for Verifier {
             SignatureScheme::ECDSA_NISTP384_SHA384,
             SignatureScheme::ECDSA_NISTP256_SHA256,
         ]
-    }
-}
-
-/// Ask on the controlling terminal whether to trust an unknown host key
-/// (ssh `StrictHostKeyChecking=ask`). Reads `/dev/tty` directly so piped stdin is
-/// left intact, and refuses (never auto-accepts) when no terminal is available.
-pub(crate) fn prompt_accept(host: &str, fp: &str) -> bool {
-    let (Ok(w), Ok(r)) = (
-        fs::OpenOptions::new().write(true).open("/dev/tty"),
-        fs::File::open("/dev/tty"),
-    ) else {
-        eprintln!(
-            "quish: host key for {host} is unknown and no terminal is available \
-             to confirm it; refusing to connect"
-        );
-        return false;
-    };
-    decide(std::io::BufReader::new(r), w, host, fp)
-}
-
-/// Interactive accept / abort / show-fingerprint loop, split from the terminal
-/// I/O so it can be driven by tests. `yes` accepts and pins, `no` aborts,
-/// `fingerprint` prints the SHA-256 and re-asks; EOF or a read error aborts.
-fn decide(mut reader: impl std::io::BufRead, mut w: impl Write, host: &str, fp: &str) -> bool {
-    if writeln!(
-        w,
-        "The authenticity of host '{host}' can't be established.\n\
-         Verify this certificate through an independent trusted channel:\n\
-         SHA-256 fingerprint: {fp}"
-    )
-    .is_err()
-    {
-        return false;
-    }
-    let mut line = String::new();
-    loop {
-        if write!(w, "Accept host key (yes/no/fingerprint)? ").is_err() || w.flush().is_err() {
-            return false;
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => {
-                let _ = writeln!(w, "\nHost key verification aborted.");
-                return false;
-            }
-            Ok(_) => {}
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "yes" | "y" => return true,
-            "no" | "n" => {
-                let _ = writeln!(w, "Host key verification aborted.");
-                return false;
-            }
-            "fingerprint" | "fp" | "f" => {
-                let _ = writeln!(w, "SHA-256 fingerprint: {fp}");
-            }
-            _ => {
-                let _ = writeln!(w, "Please type 'yes', 'no', or 'fingerprint'.");
-            }
-        }
     }
 }
 
@@ -289,7 +221,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("quish/known_hosts");
         let verifier = verifier(&path, root.der());
-        verifier.host.set_approval(|_, _| panic!("TOFU")).unwrap();
         let name = ServerName::try_from("localhost").unwrap();
         let then = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_000_000_000));
         verifier
@@ -319,63 +250,5 @@ mod tests {
                 CertificateError::Expired | CertificateError::ExpiredContext { .. }
             ))
         ));
-    }
-
-    // Drive `decide` with an in-memory reader/writer, returning its verdict and
-    // everything it printed so tests can assert on both.
-    fn run_decide(input: &[u8], fp: &str) -> (bool, String) {
-        let mut out = Vec::new();
-        let accepted = decide(
-            std::io::Cursor::new(input.to_vec()),
-            &mut out,
-            "host:443",
-            fp,
-        );
-        (accepted, String::from_utf8(out).unwrap())
-    }
-
-    #[test]
-    fn accepts_on_yes_or_y() {
-        assert!(run_decide(b"yes\n", "aa:bb:cc").0);
-        assert!(run_decide(b"y\n", "aa:bb:cc").0);
-    }
-
-    #[test]
-    fn aborts_on_no_or_n() {
-        assert!(!run_decide(b"no\n", "aa:bb:cc").0);
-        assert!(!run_decide(b"n\n", "aa:bb:cc").0);
-    }
-
-    #[test]
-    fn accepts_after_trimming_and_lowercasing() {
-        assert!(run_decide(b"  YES \n", "aa:bb:cc").0);
-    }
-
-    #[test]
-    fn fingerprint_command_shows_fp_then_re_prompts_and_accepts() {
-        let (accepted, out) = run_decide(b"fingerprint\nyes\n", "aa:bb:cc");
-        assert!(accepted);
-        assert!(out.contains("aa:bb:cc"), "fingerprint not displayed: {out}");
-    }
-
-    #[test]
-    fn fingerprint_aliases_show_fp() {
-        for alias in [&b"f\nno\n"[..], &b"fp\nno\n"[..]] {
-            let (accepted, out) = run_decide(alias, "aa:bb:cc");
-            assert!(!accepted);
-            assert!(out.contains("aa:bb:cc"), "alias did not display fp: {out}");
-        }
-    }
-
-    #[test]
-    fn invalid_answer_re_prompts_without_accepting() {
-        let (accepted, out) = run_decide(b"maybe\nno\n", "aa:bb:cc");
-        assert!(!accepted);
-        assert!(out.contains("Please type"), "no re-prompt hint: {out}");
-    }
-
-    #[test]
-    fn eof_aborts_without_accepting() {
-        assert!(!run_decide(b"", "aa:bb:cc").0);
     }
 }

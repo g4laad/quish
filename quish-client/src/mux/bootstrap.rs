@@ -86,7 +86,8 @@ pub(super) async fn start(
             .context("master exited during startup without giving a reason")?;
         let reply = match prompt {
             Prompt::Approve(host, fp) => {
-                Zeroizing::new(vec![u8::from(crate::connect::prompt_accept(&host, &fp))])
+                let accepted = crate::prompt::accept_host(&host, &fp).await;
+                Zeroizing::new(vec![u8::from(accepted)])
             }
             Prompt::Secret => Credentials::Foreground(identity).read(&target.user)?.1,
             Prompt::Challenge(prompt) => {
@@ -99,8 +100,8 @@ pub(super) async fn start(
     }
 }
 
-// rustls certificate verification is synchronous. Only one login runs in
-// this process and each challenge is answered before the next request.
+// Blocking here is fine: the transport runs on the worker threads. Only one login
+// runs in this process and each challenge is answered before the next request.
 fn private_socket() -> Result<Socket> {
     Ok(Socket::from(std::io::stdin().as_fd().try_clone_to_owned()?))
 }
@@ -221,7 +222,7 @@ pub(crate) fn master() -> Result<()> {
             let listener = report(&mut socket, runtime.bind(&id))?;
             let login = Driver::connect(&start.target, Credentials::Bootstrap(&start.method));
             // Observe socket hangup even if the starter cancels without exiting.
-            // A separate task can interrupt synchronous rustls / MFA prompt I/O.
+            // A separate task can interrupt our synchronous prompt I/O.
             let mut watchdog = tokio::spawn(watch_starter(socket.try_clone()?));
             let (driver, host) = tokio::select! {
                 biased;

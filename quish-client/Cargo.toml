@@ -55,3 +55,4 @@ workspace = true
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["async-await"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustix = { version = "1.1.6", features = ["pty"] }

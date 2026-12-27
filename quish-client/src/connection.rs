@@ -1,6 +1,6 @@
 //! One QUIC connection and its HTTP/3 driver. Only login handles credentials.
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -15,6 +15,7 @@ use crate::{
     Target, connect,
     known_hosts::Host,
     mux::{self, Kind},
+    prompt,
 };
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection};
 
@@ -51,35 +52,18 @@ impl Driver {
             .next()
             .with_context(|| format!("no address for {host_key}"))?;
         let uri = format!("https://{host_key}{}", target.path);
-        let host = Arc::new(Host::for_target(&host_key)?);
-        if shared {
-            host.set_approval(mux::approve)?;
-        }
-        let endpoint = connect::endpoint(host.clone())?;
-        let started = std::time::Instant::now();
-        let connecting = endpoint
-            .connect(addr, &target.host)
-            .context("starting connection")?;
-        let transport = tokio::time::timeout(connect::HANDSHAKE_TIMEOUT, connecting)
-            .await
-            .unwrap_or(Err(quinn::ConnectionError::TimedOut))
-            .inspect_err(|_| {
-                tracing::debug!(failure_category = "transport", "QUIC handshake failed")
-            })
-            .with_context(|| format!("transport connection to {addr} failed"))?;
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            // Snapshot Quinn before H3 starts. These are UDP payload counters,
-            // including retransmissions, not a count of TLS message bytes.
-            let elapsed = started.elapsed();
-            let stats = transport.stats();
-            tracing::debug!(
-                required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(),
-                handshake_us = elapsed.as_micros(),
-                udp_tx_bytes = stats.udp_tx.bytes,
-                udp_rx_bytes = stats.udp_rx.bytes,
-                "TLS policy satisfied"
-            );
-        }
+        let endpoint = quinn::Endpoint::client("[::]:0".parse().unwrap())
+            .context("binding client endpoint")?;
+        let host = Host::for_target(&host_key)?;
+        let approve = async |host: &str, fp: &str| {
+            if shared {
+                // A detached master asks on the initiating terminal.
+                mux::approve(host, fp)
+            } else {
+                prompt::accept_host(host, fp).await
+            }
+        };
+        let (transport, host) = establish(&endpoint, addr, &target.host, host, approve).await?;
         info!(%addr, "connected");
 
         let request = build_connect_request(uri)?;
@@ -178,6 +162,61 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+/// Connect to a host whose certificate is trusted or gets approved. The user may
+/// take any time to answer, so ask between two handshakes, never during one.
+async fn establish(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    name: &str,
+    host: Host,
+    approve: impl AsyncFnOnce(&str, &str) -> bool,
+) -> Result<(quinn::Connection, Arc<Host>)> {
+    let mut host = Arc::new(host);
+    let transport = match handshake(endpoint, addr, name, &host).await {
+        Ok(transport) => transport,
+        Err(error) => {
+            let Some((key, fp)) = host.unknown() else {
+                return Err(error);
+            };
+            ensure!(approve(key, fp).await, "host key not accepted for {key}");
+            host = Arc::new(host.enroll()?);
+            handshake(endpoint, addr, name, &host).await?
+        }
+    };
+    Ok((transport, host))
+}
+
+async fn handshake(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    name: &str,
+    host: &Arc<Host>,
+) -> Result<quinn::Connection> {
+    let started = std::time::Instant::now();
+    let connecting = endpoint
+        .connect_with(connect::config(host.clone())?, addr, name)
+        .context("starting connection")?;
+    let transport = tokio::time::timeout(connect::HANDSHAKE_TIMEOUT, connecting)
+        .await
+        .unwrap_or(Err(quinn::ConnectionError::TimedOut))
+        .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
+        .with_context(|| format!("transport connection to {addr} failed"))?;
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        // Snapshot Quinn before H3 starts. These are UDP payload counters,
+        // including retransmissions, not a count of TLS message bytes.
+        let elapsed = started.elapsed();
+        let stats = transport.stats();
+        tracing::debug!(
+            required_kx = ?quish_tls::PROVIDER.kx_groups[0].name(),
+            handshake_us = elapsed.as_micros(),
+            udp_tx_bytes = stats.udp_tx.bytes,
+            udp_rx_bytes = stats.udp_rx.bytes,
+            "TLS policy satisfied"
+        );
+    }
+    Ok(transport)
 }
 
 /// The server measured the remaining lifetime sometime between sending the

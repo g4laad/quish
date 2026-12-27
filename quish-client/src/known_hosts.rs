@@ -453,7 +453,9 @@ fn update(
 pub(crate) struct Host {
     path: PathBuf,
     key: String,
-    prompt: OnceLock<fn(&str, &str) -> bool>,
+    /// The only certificate to accept, once the user has approved it.
+    enrolled: Option<String>,
+    unknown: OnceLock<String>,
     approval: OnceLock<Approval>,
 }
 
@@ -480,16 +482,38 @@ impl Host {
         Ok(Self {
             path,
             key: host_key(key)?,
-            prompt: OnceLock::new(),
+            enrolled: None,
+            unknown: OnceLock::new(),
             approval: OnceLock::new(),
         })
     }
 
-    /// A detached master delegates first-use approval to the initiating terminal.
-    pub(crate) fn set_approval(&self, callback: fn(&str, &str) -> bool) -> Result<()> {
-        self.prompt
-            .set(callback)
-            .map_err(|_| anyhow::anyhow!("host approval callback already set"))
+    /// The host and the certificate fingerprint that need the user's approval,
+    /// if that is why the handshake failed.
+    pub(crate) fn unknown(&self) -> Option<(&str, &str)> {
+        Some((&self.key, self.unknown.get()?))
+    }
+
+    /// Pin the certificate that the user approved. The result verifies the next
+    /// connection and accepts no other certificate.
+    pub(crate) fn enroll(&self) -> Result<Self> {
+        let fp = self.unknown.get().context("no certificate to approve")?;
+        add(
+            &self.path,
+            &self.key,
+            Pin {
+                digest: fp.clone(),
+                minimum: Minimum::Classical,
+            },
+        )?;
+        eprintln!("quish: pinned new host key for {} (SHA-256 {fp})", self.key);
+        Ok(Self {
+            path: self.path.clone(),
+            key: self.key.clone(),
+            enrolled: Some(fp.clone()),
+            unknown: OnceLock::new(),
+            approval: OnceLock::new(),
+        })
     }
 
     fn pins(&self) -> Result<Option<Pins>> {
@@ -501,30 +525,24 @@ impl Host {
         der: &[u8],
         now: u64,
         webpki: impl FnOnce() -> Option<WebPki>,
-        prompt: impl FnOnce(&str, &str) -> bool,
     ) -> Result<()> {
         let fp = quish_proto::cert_fingerprint(der);
+        ensure!(
+            self.enrolled
+                .as_ref()
+                .is_none_or(|approved| *approved == fp),
+            "{} presented a different certificate than the one just approved — \
+             possible MITM; refusing to connect",
+            self.key
+        );
         let pins = self.pins()?;
         let trust = if let Some(pins) = &pins {
             Trust::Pin(pins.verify(&self.key, &fp, now)?)
         } else if let Some(proof) = webpki() {
             Trust::WebPki(proof)
         } else {
-            let accepted = match self.prompt.get() {
-                Some(callback) => callback(&self.key, &fp),
-                None => prompt(&self.key, &fp),
-            };
-            ensure!(accepted, "host key not accepted for {}", self.key);
-            add(
-                &self.path,
-                &self.key,
-                Pin {
-                    digest: fp.clone(),
-                    minimum: Minimum::Classical,
-                },
-            )?;
-            eprintln!("quish: pinned new host key for {} (SHA-256 {fp})", self.key);
-            Trust::Pin(Minimum::Classical)
+            let _ = self.unknown.set(fp);
+            bail!("unknown host key for {}", self.key);
         };
         let pending = pins.filter(|p| {
             p.rotation

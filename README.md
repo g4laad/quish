@@ -26,8 +26,8 @@ Use `RUST_LOG=quish=debug` on the client to see the verified host signature
 scheme and required key exchange after connection. Quinn does not expose the
 negotiated group in its normal handshake metadata.
 `handshake_us`, `udp_tx_bytes` and `udp_rx_bytes` are client-side observations
-at Quinn connection completion, before HTTP/3. They include retransmissions
-and any interactive trust decision, so pre-pin before measuring. On the daemon,
+at Quinn connection completion, before HTTP/3. They include retransmissions.
+Pre-pin before measuring: approving a new host takes a second connection. On the daemon,
 `RUST_LOG=quishd=debug,quish_auth=debug` exposes `auth_algorithm`, `backend`
 and `mfa` for approved logins and local `failure_category` fields. A verified
 `totp_digest` alone does not establish that account policy allowed a login.
@@ -55,7 +55,8 @@ be sent, the client disconnects instead, which ends the remote command, and
 exits with 130 or 131. This happens when input that the command does not read
 holds the signal up for about one second, or after stdin EOF with an older peer.
 Remote output stays on stdout and stderr. A nonzero remote exit also prints
-its status on stderr and returns that code. Client errors return 1.
+its status on stderr and returns that code. Client errors return 1, and
+Ctrl-C while connecting or at a prompt returns 130.
 
 ### Privilege separation
 
@@ -215,9 +216,13 @@ larger profile; do not raise the shared header limit.
 
 An explicit `~/.config/quish/known_hosts` pin overrides Web PKI, even for a
 publicly valid replacement. Without a pin, Web PKI or interactive first-use
-approval is required. For automation, pre-pin the exact resolved `host:port`
-(bracket IPv6). Obtain the 64-character SHA-256 digest from provisioning output
-or `sha256sum host_key.crt` over an **independent authenticated channel**.
+approval is required. Take your time to verify the fingerprint: `quish` asks
+between two connections, and the second accepts only the approved certificate.
+With a shared login, all prompts together must be answered within two minutes.
+
+For automation, pre-pin the exact resolved `host:port` (bracket IPv6). Obtain
+the 64-character SHA-256 digest from provisioning output or
+`sha256sum host_key.crt` over an **independent authenticated channel**.
 It covers the entire DER certificate: reissuing with the same key changes it.
 Use the hostname after config alias expansion. Existing `host:port digest`
 entries remain valid. Keep the file and its directory non-writable by group
