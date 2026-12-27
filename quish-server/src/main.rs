@@ -158,7 +158,7 @@ fn main() -> anyhow::Result<()> {
         return monitor::run_login_helper();
     }
 
-    let args = Args::parse();
+    let mut args = Args::parse();
 
     if let Some(path) = args.provision_host_key {
         println!("{}", monitor::provision(&path)?);
@@ -174,115 +174,124 @@ fn main() -> anyhow::Result<()> {
         Some(p) => config::FileConfig::load(p)?,
         None => config::FileConfig::default(),
     };
-    let listen = args
-        .listen
-        .or(file.listen)
-        .unwrap_or_else(|| "[::]:4433".parse().unwrap());
-    let path = args
-        .path
-        .or(file.path)
-        .unwrap_or_else(|| quish_proto::DEFAULT_PATH.to_string());
-    config::check_path(&path)?;
-    let host_key = args.host_key.or(file.host_key);
-    let max_auth_fails = args
-        .max_auth_fails
-        .or(file.max_auth_fails)
-        .unwrap_or(transport::DEFAULT_MAX_AUTH_FAILS);
-    let admission_lifetime = Duration::from_secs(
-        args.admission_lifetime_secs
-            .or(file.admission_lifetime_secs)
-            .map_or(3600, |secs| u64::from(secs.get())),
-    );
-    let allow_forward = args.allow_forward || file.allow_forward.unwrap_or(false);
-    let allow_remote_forward =
-        args.allow_remote_forward || file.allow_remote_forward.unwrap_or(false);
-    let no_seccomp = args.no_seccomp || file.no_seccomp.unwrap_or(false);
-    let totp = args.totp || file.totp.unwrap_or(false);
-    let policy = quish_auth::UserPolicy {
-        allow_users: if args.allow_users.is_empty() {
-            file.allow_users.unwrap_or_default()
-        } else {
-            args.allow_users
-        },
-        deny_users: if args.deny_users.is_empty() {
-            file.deny_users.unwrap_or_default()
-        } else {
-            args.deny_users
-        },
-        require_composite_users: if args.require_composite_users.is_empty() {
-            file.require_composite_users.unwrap_or_default()
-        } else {
-            args.require_composite_users
-        },
-    };
-    let pubkey_totp = args.pubkey_totp || file.pubkey_totp.unwrap_or(false);
-    anyhow::ensure!(
-        !pubkey_totp || file.oidc.is_none(),
-        "remove [oidc] before enabling pubkey_totp: bearer tokens cannot satisfy key MFA"
-    );
-    let oidc = file
-        .oidc
-        .map(config::OidcConfig::into_backend)
-        .transpose()?;
-
-    if let Some(dev_user) = args.dev_insecure_user {
-        anyhow::ensure!(
-            !totp,
-            "totp requires PAM in production; use --dev-insecure-totp-secret in dev mode"
-        );
-        return run_dev(
-            listen,
-            path,
-            dev_user,
-            args.dev_insecure_totp_secret,
-            pubkey_totp,
-            max_auth_fails,
-            admission_lifetime,
-            allow_forward,
-            allow_remote_forward,
-            policy,
-            oidc,
-        );
+    let dev_user = args.dev_insecure_user.take();
+    let dev_totp_secret = args.dev_insecure_totp_secret.take();
+    let settings = Settings::merge(args, file)?;
+    if let Some(user) = dev_user {
+        return run_dev(user, dev_totp_secret, settings);
     }
     monitor::run(monitor::Config {
-        listen,
-        path,
-        chroot_dir: args
-            .privsep_dir
-            .or(file.privsep_dir)
-            .unwrap_or_else(|| "/run/quishd".to_string()),
-        worker_user: args
-            .privsep_user
-            .or(file.privsep_user)
-            .unwrap_or_else(|| "quish".to_string()),
-        host_key: host_key.context("production requires --host-key or host_key in config; provision a new identity separately with --provision-host-key")?,
-        max_auth_fails,
-        admission_lifetime,
-        allow_forward,
-        allow_remote_forward,
-        no_seccomp,
-        totp,
-        pubkey_totp,
-        policy,
-        oidc,
+        listen: settings.listen,
+        path: settings.path,
+        chroot_dir: settings.privsep_dir,
+        worker_user: settings.privsep_user,
+        host_key: settings.host_key.context("production requires --host-key or host_key in config; provision a new identity separately with --provision-host-key")?,
+        max_auth_fails: settings.max_auth_fails,
+        admission_lifetime: settings.admission_lifetime,
+        allow_forward: settings.allow_forward,
+        allow_remote_forward: settings.allow_remote_forward,
+        no_seccomp: settings.no_seccomp,
+        totp: settings.totp,
+        pubkey_totp: settings.pubkey_totp,
+        policy: settings.policy,
+        oidc: settings.oidc,
     })
 }
 
-/// Single-process dev server: in-process registry + local session spawning.
-#[allow(clippy::too_many_arguments)]
-fn run_dev(
+/// Effective configuration: CLI flag, then config file, then built-in default.
+struct Settings {
     listen: SocketAddr,
     path: String,
-    dev_user: String,
-    dev_totp_secret: Option<String>,
-    pubkey_totp: bool,
+    privsep_dir: String,
+    privsep_user: String,
+    host_key: Option<PathBuf>,
     max_auth_fails: u32,
     admission_lifetime: Duration,
     allow_forward: bool,
     allow_remote_forward: bool,
+    no_seccomp: bool,
+    totp: bool,
+    pubkey_totp: bool,
     policy: quish_auth::UserPolicy,
     oidc: Option<quish_auth::oidc::OidcConfig>,
+}
+
+impl Settings {
+    fn merge(args: Args, file: config::FileConfig) -> anyhow::Result<Self> {
+        let path = args
+            .path
+            .or(file.path)
+            .unwrap_or_else(|| quish_proto::DEFAULT_PATH.to_string());
+        config::check_path(&path)?;
+        let pubkey_totp = args.pubkey_totp || file.pubkey_totp.unwrap_or(false);
+        anyhow::ensure!(
+            !pubkey_totp || file.oidc.is_none(),
+            "remove [oidc] before enabling pubkey_totp: bearer tokens cannot satisfy key MFA"
+        );
+        // Lists replace each other as a whole.
+        let users = |flags: Vec<String>, file: Option<Vec<String>>| {
+            if flags.is_empty() {
+                file.unwrap_or_default()
+            } else {
+                flags
+            }
+        };
+        Ok(Self {
+            listen: args
+                .listen
+                .or(file.listen)
+                .unwrap_or_else(|| (std::net::Ipv6Addr::UNSPECIFIED, 4433).into()),
+            path,
+            privsep_dir: args
+                .privsep_dir
+                .or(file.privsep_dir)
+                .unwrap_or_else(|| "/run/quishd".to_string()),
+            privsep_user: args
+                .privsep_user
+                .or(file.privsep_user)
+                .unwrap_or_else(|| "quish".to_string()),
+            host_key: args.host_key.or(file.host_key),
+            max_auth_fails: args
+                .max_auth_fails
+                .or(file.max_auth_fails)
+                .unwrap_or(transport::DEFAULT_MAX_AUTH_FAILS),
+            admission_lifetime: Duration::from_secs(
+                args.admission_lifetime_secs
+                    .or(file.admission_lifetime_secs)
+                    .map_or(3600, |secs| u64::from(secs.get())),
+            ),
+            allow_forward: args.allow_forward || file.allow_forward.unwrap_or(false),
+            allow_remote_forward: args.allow_remote_forward
+                || file.allow_remote_forward.unwrap_or(false),
+            no_seccomp: args.no_seccomp || file.no_seccomp.unwrap_or(false),
+            totp: args.totp || file.totp.unwrap_or(false),
+            pubkey_totp,
+            policy: quish_auth::UserPolicy {
+                allow_users: users(args.allow_users, file.allow_users),
+                deny_users: users(args.deny_users, file.deny_users),
+                require_composite_users: users(
+                    args.require_composite_users,
+                    file.require_composite_users,
+                ),
+            },
+            oidc: file
+                .oidc
+                .map(config::OidcConfig::into_backend)
+                .transpose()?,
+        })
+    }
+}
+
+/// Single-process dev server: in-process registry + local session spawning.
+fn run_dev(
+    dev_user: String,
+    dev_totp_secret: Option<String>,
+    settings: Settings,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !settings.totp,
+        "totp requires PAM in production; use --dev-insecure-totp-secret in dev mode"
+    );
     use quish_auth::totp::{Secret, TotpBackend, Verifier};
     nofile::raise();
     let mut password: Box<dyn AuthBackend> = Box::new(DevInsecureBackend::new(dev_user));
@@ -291,37 +300,83 @@ fn run_dev(
         let secret = Secret::parse(&record).context("invalid --dev-insecure-totp-secret")?;
         let verifier = Verifier::new(move |_| Some(secret.clone()));
         password = Box::new(TotpBackend::new(password, verifier.clone()));
-        if pubkey_totp {
+        if settings.pubkey_totp {
             pubkey = Box::new(TotpBackend::new(pubkey, verifier));
         }
     } else {
         anyhow::ensure!(
-            !pubkey_totp,
+            !settings.pubkey_totp,
             "dev pubkey_totp requires --dev-insecure-totp-secret"
         );
     }
     let mut backends = vec![password, pubkey];
-    if let Some(oidc) = oidc {
+    if let Some(oidc) = settings.oidc {
         backends.push(Box::new(quish_auth::oidc::OidcBackend::new(oidc)));
     }
-    let registry = Arc::new(Registry::new(backends, FAIL_DELAY, policy));
+    let registry = Arc::new(Registry::new(backends, FAIL_DELAY, settings.policy));
     let backend = Arc::new(transport::Backend::Dev {
         registry,
         challenges: transport::ChallengeStore::default(),
-        admission_lifetime,
+        admission_lifetime: settings.admission_lifetime,
     });
-    let forwards = channel::ForwardManager::new(allow_forward, allow_remote_forward);
+    let forwards =
+        channel::ForwardManager::new(settings.allow_forward, settings.allow_remote_forward);
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async move {
-            let endpoint = transport::dev_endpoint(listen)?;
-            transport::run(endpoint, path, backend, max_auth_fails, forwards).await
+            let endpoint = transport::dev_endpoint(settings.listen)?;
+            transport::run(
+                endpoint,
+                settings.path,
+                backend,
+                settings.max_auth_fails,
+                forwards,
+            )
+            .await
         })
 }
 
 fn authorized_keys_path() -> anyhow::Result<PathBuf> {
     let home = std::env::var("HOME").map_err(|_| anyhow::anyhow!("HOME not set"))?;
     Ok(PathBuf::from(home).join(".config/quish/authorized_keys"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(flags: &[&str], file: &str) -> anyhow::Result<Settings> {
+        let args = Args::parse_from([&["quishd"], flags].concat());
+        Settings::merge(args, toml::from_str(file).unwrap())
+    }
+
+    #[test]
+    fn flags_override_the_file_and_the_file_overrides_defaults() {
+        let file = r#"
+            path = "/file"
+            max_auth_fails = 2
+            allow_forward = true
+            deny_users = ["root", "bob"]
+            allow_users = ["alice"]
+        "#;
+        let merged = settings(&["--path", "/flag", "--deny-user", "eve"], file).unwrap();
+        assert_eq!(merged.path, "/flag");
+        assert_eq!(merged.max_auth_fails, 2);
+        assert!(merged.allow_forward && !merged.allow_remote_forward);
+        // A list from flags replaces the whole list from the file.
+        assert_eq!(merged.policy.deny_users, ["eve"]);
+        assert_eq!(merged.policy.allow_users, ["alice"]);
+        assert_eq!(merged.admission_lifetime, Duration::from_secs(3600));
+        assert_eq!(merged.listen, "[::]:4433".parse().unwrap());
+    }
+
+    #[test]
+    fn unusable_combinations_are_refused() {
+        assert!(settings(&["--path", "quish"], "").is_err());
+        let oidc = "[oidc]\nissuer='i'\naudience='a'\njwks_file='/nonexistent'";
+        let error = settings(&["--pubkey-totp"], oidc).err().unwrap();
+        assert!(error.to_string().contains("remove [oidc]"), "{error}");
+    }
 }

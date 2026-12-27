@@ -35,7 +35,7 @@ pub const ENV_USER: &str = "QUISH_USER";
 /// Decimal TLS signature scheme expected on the monitor's signing socket.
 pub const ENV_SIGN_SCHEME: &str = "QUISH_SIGN_SCHEME";
 pub const ENV_MAX_AUTH_FAILS: &str = "QUISH_MAX_AUTH_FAILS";
-/// Server cert chain (public), base64 DER, `\n`-separated — passed to the worker.
+/// The server's certificate (public) as base64 DER, passed to the worker.
 pub const ENV_CERT: &str = "QUISH_CERT";
 /// Whether `-L` TCP forwarding is enabled; `"true"`/`"false"`. Set by the monitor
 /// on the worker re-exec, read by `worker::run`.
@@ -65,9 +65,9 @@ pub const ENV_SESS_TTY: &str = "QUISH_SESS_TTY";
 /// copies it to stdout. Never set for shell/exec.
 pub const ENV_SESS_TRANSFER_PATH: &str = "QUISH_SESS_TRANSFER_PATH";
 /// Present (= file path) only for UPLOAD transfer channels: the helper
-/// open(O_WRONLY|O_CREAT|O_TRUNC)s this path AFTER dropping to the target user,
-/// refuses non-regular files, then copies stdin into it. Never set together
-/// with `ENV_SESS_TRANSFER_PATH`.
+/// receives framed data on stdin into an unnamed file and publishes it at this
+/// path once complete, all AFTER dropping to the target user. Never set
+/// together with `ENV_SESS_TRANSFER_PATH`.
 pub const ENV_SESS_TRANSFER_WRITE_PATH: &str = "QUISH_SESS_TRANSFER_WRITE_PATH";
 /// The creation mode (decimal string of a u32) for an upload. Read only when
 /// `ENV_SESS_TRANSFER_WRITE_PATH` is set.
