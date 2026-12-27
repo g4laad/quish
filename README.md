@@ -495,8 +495,15 @@ reach or expose `127.0.0.0/8` / `::1`, never a routable address.
 
 ```sh
 # expose the client's 127.0.0.1:3000 as 127.0.0.1:8080 on the server
-quish -R 8080:127.0.0.1:3000 user@host      # server started with --allow-remote-forward
+quish -N -R 8080:127.0.0.1:3000 user@host   # server started with --allow-remote-forward
 ```
+
+As in OpenSSH, forwards run alongside the shell or command, including those from
+a host block in the configuration. Use `-N` to forward without either, until
+interrupted. With a shell or command, a forward that cannot start is only a
+warning; with `-N` it is an error. When the shell or command ends, `quish` stops
+listening, waits for connections already forwarded to finish, then exits with its
+status. Ctrl-C ends that wait.
 
 ## Deployment
 

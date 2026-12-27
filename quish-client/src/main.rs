@@ -57,7 +57,11 @@ struct ConnectArgs {
     #[arg(short = 'R', long = "remote-forward")]
     remote_forward: Vec<String>,
 
-    /// Command to run (empty = interactive shell).
+    /// Run no shell or command: only forward ports until interrupted.
+    #[arg(short = 'N', long, conflicts_with = "command")]
+    no_command: bool,
+
+    /// Command to run (empty = interactive shell). Forwards run alongside it.
     #[arg(trailing_var_arg = true)]
     command: Vec<String>,
 }
@@ -595,6 +599,7 @@ fn cli() -> Result<()> {
             identity,
             options,
             args.connect.command,
+            args.connect.no_command,
             local_forward,
             remote_forward,
         ))?;
@@ -609,6 +614,7 @@ async fn run(
     identity: Option<std::path::PathBuf>,
     options: mux::Options,
     command: Vec<String>,
+    no_command: bool,
     local_forwards: Vec<String>,
     remote_forwards: Vec<String>,
 ) -> Result<i32> {
@@ -622,8 +628,13 @@ async fn run(
         .map(|s| parse_remote_forward(s))
         .collect::<Result<Vec<_>>>()?;
 
+    anyhow::ensure!(
+        !no_command || !forwards.is_empty() || !remote_forwards.is_empty(),
+        "-N needs a forward: pass -L or -R, or configure one for this host"
+    );
+
     mux::run(&target, identity.as_deref(), options, async |conn| {
-        if !forwards.is_empty() || !remote_forwards.is_empty() {
+        if no_command {
             return run_forwarding(conn, forwards, remote_forwards).await;
         }
         let open = if command.is_empty() {
@@ -638,11 +649,82 @@ async fn run(
                 command: command.join(" "),
             }
         };
-        terminal::run_channel(conn, open).await
+        let session = terminal::run_channel(conn, open);
+        if forwards.is_empty() && remote_forwards.is_empty() {
+            return session.await;
+        }
+        forward_during(conn, forwards, remote_forwards, session).await
     })
     .await
 }
 
+/// Forward while `session` runs, like OpenSSH: a forward that cannot start is
+/// only a warning, and when the session ends the listeners close but connections
+/// already forwarded may finish.
+async fn forward_during(
+    conn: &impl Connection,
+    forwards: Vec<ForwardSpec>,
+    remote_forwards: Vec<RemoteForwardSpec>,
+    session: impl Future<Output = Result<i32>>,
+) -> Result<i32> {
+    // Request every listener first, since the command may use it right away.
+    let listeners = stream::FuturesUnordered::new();
+    for spec in forwards {
+        match bind_local(&spec).await {
+            Ok(listener) => listeners.push(accept_loop(conn, listener, spec).left_future()),
+            Err(error) => warn!("{error:#}"),
+        }
+    }
+    for spec in remote_forwards {
+        match open_remote_forward(conn, &spec).await {
+            Ok(control) => {
+                listeners.push(serve_remote_forward(conn, control, spec).right_future());
+            }
+            Err(error) => warn!("remote forward of port {}: {error:#}", spec.rport),
+        }
+    }
+    let forwarding = listeners.for_each(|result| {
+        if let Err(error) = result {
+            warn!("forward stopped: {error:#}");
+        }
+        std::future::ready(())
+    });
+    tokio::pin!(forwarding, session);
+    let code = tokio::select! {
+        code = &mut session => code?,
+        // Every listener failed, or the login expired. The session continues.
+        () = &mut forwarding => return session.await,
+    };
+    conn.admission().expire();
+    let drained = async {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut forwarding)
+            .await
+            .is_err()
+        {
+            eprintln!("quish: waiting for forwarded connections to finish (Ctrl-C to quit)");
+            forwarding.await;
+        }
+    };
+    tokio::select! {
+        () = drained => {}
+        () = conn.closed() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    Ok(code)
+}
+
+async fn bind_local(spec: &ForwardSpec) -> Result<TcpListener> {
+    let listener = TcpListener::bind((spec.bind, spec.lport))
+        .await
+        .with_context(|| format!("binding local forward {}:{}", spec.bind, spec.lport))?;
+    info!(
+        bind = %spec.bind, lport = spec.lport, rhost = %spec.rhost, rport = spec.rport,
+        "local forward listening"
+    );
+    Ok(listener)
+}
+
+/// Forward without a session (`-N`), failing if any forward cannot start.
 /// All listeners and bridges borrow the connection. Returning, including on a
 /// later bind failure or cancellation, drops them before the driver is joined.
 async fn run_forwarding(
@@ -652,13 +734,7 @@ async fn run_forwarding(
 ) -> Result<i32> {
     let listeners = stream::FuturesUnordered::new();
     for spec in forwards {
-        let listener = TcpListener::bind((spec.bind, spec.lport))
-            .await
-            .with_context(|| format!("binding local forward {}:{}", spec.bind, spec.lport))?;
-        info!(
-            bind = %spec.bind, lport = spec.lport, rhost = %spec.rhost, rport = spec.rport,
-            "local forward listening"
-        );
+        let listener = bind_local(&spec).await?;
         listeners.push(accept_loop(conn, listener, spec).left_future());
     }
     for spec in remote_forwards {
@@ -678,25 +754,41 @@ async fn run_forwarding(
     }
 }
 
-/// Keep the control stream open and its single reader alive across data
-/// channel completions. A failed bridge does not take down the listener.
 async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) -> Result<()> {
+    match open_remote_forward(conn, &spec).await {
+        // Other listeners may already have active data bridges to drain.
+        Err(_) if conn.admission().is_expired() => Ok(()),
+        control => serve_remote_forward(conn, control?, spec).await,
+    }
+}
+
+type RemoteControl = (quish_client::ChannelWriter, quish_client::ChannelReader);
+
+async fn open_remote_forward(
+    conn: &impl Connection,
+    spec: &RemoteForwardSpec,
+) -> Result<RemoteControl> {
     let open = ChannelOpen::RemoteForwardListen {
         bind: spec.bind.to_string(),
         port: spec.rport,
     };
-    let (control, recv, _) = match conn.open_channel(&open).await {
-        // Other listeners may already have active data bridges to drain.
-        Err(_) if conn.admission().is_expired() => return Ok(()),
-        result => result?,
-    };
+    let (control, recv, _) = conn.open_channel(&open).await?;
     info!(
         bind = %spec.bind, rport = spec.rport, lhost = %spec.lhost, lport = spec.lport,
         "remote forward requested"
     );
+    Ok((control, recv))
+}
 
+/// Keep the control stream open and its single reader alive across data
+/// channel completions. A failed bridge does not take down the listener.
+async fn serve_remote_forward(
+    conn: &impl Connection,
+    control: RemoteControl,
+    spec: RemoteForwardSpec,
+) -> Result<()> {
     let lhost = spec.lhost.as_str();
-    let incoming = stream::try_unfold((control, recv), |(control, mut reader)| async move {
+    let incoming = stream::try_unfold(control, |(control, mut reader)| async move {
         let body = match reader.next_frame().await {
             // Admission can be refused by trailer after a successful CONNECT.
             Err(err) if err.is::<quish_client::LoginExpired>() => return Ok(None),

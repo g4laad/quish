@@ -7,7 +7,7 @@ Upgrade clients and servers together. Both endpoints must speak application prot
 - Upgrade verifiers before generating new identities. `quish keygen` now defaults to `ssh-mldsa44-ed25519`. Test each user and job on a fresh connection before enforcing composite or MFA policy. Rotate hosts separately. No older endpoint may bypass active minima.
 - Keep an independently tested management login. Roll back only to policy-compatible binaries and only restore an uncompromised, still-authorized pair during overlap. Otherwise repair through management access. Never erase pins or reauthorize revoked keys.
 
-## Check before upgrading the server
+## Check before upgrading
 
 Keep a second way in, such as a console, and test a fresh login, shell and `quish cp` for each kind of account.
 
@@ -16,6 +16,8 @@ Keep a second way in, such as a console, and test a fresh login, shell and `quis
 - **A failed PAM session now refuses the shell or command.** It used to start with only a warning, so limits such as `maxlogins` were not enforced. If a required session module fails on your host today, shells and commands will stop working until you fix `/etc/pam.d/quish`. File copies and forwards open no PAM session.
 - **`authorized_keys` that others can write to is now ignored**, as in OpenSSH. The user or root must own the file and every directory up to the home, with no group or other write access. Systems with a default umask of 002 often create these group-writable. Before upgrading, run `chmod go-w ~ ~/.config ~/.config/quish ~/.config/quish/authorized_keys` as each affected user.
 - **`deny_users` now matches the user ID.** Every login name that shares a denied user's UID is refused too.
+
+- **Client: `-L` and `-R` now also open a shell or run the command**, as in OpenSSH. They used to replace it, so `quish prod uptime` never ran `uptime` if the host had a configured forward. Add `-N` to scripts and services that only forward ports.
 
 The server log gives the reason for each PAM or `authorized_keys` refusal; clients see only a generic failure.
 

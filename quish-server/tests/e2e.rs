@@ -1092,7 +1092,7 @@ fn local_forward_roundtrips_when_enabled() {
     let target = format!("testuser@{}", server.addr);
     let spec = format!("{lport}:127.0.0.1:{echo_port}");
 
-    let mut client = run_client_child(&server, &["-L", &spec, &target], Some("anything"));
+    let mut client = run_client_child(&server, &["-N", "-L", &spec, &target], Some("anything"));
     // Keep the client's stdin open so it doesn't half-close and exit forward mode.
     let _stdin = client.stdin.take();
 
@@ -1110,13 +1110,116 @@ fn local_forward_roundtrips_when_enabled() {
     let _ = client.wait();
 }
 
+/// A host block's forward must not replace the command, and a second command
+/// must still run while the first one holds the local port.
+#[test]
+#[ignore]
+fn configured_forward_runs_alongside_the_command() {
+    let server = DevServer::start_with_args("testuser", &["--allow-forward"]);
+    let home = tempfile::tempdir().unwrap();
+    server.seed_pin(home.path());
+    let lport = free_local_port();
+    let echo = spawn_echo_server();
+    std::fs::write(
+        home.path().join(".config/quish/config.toml"),
+        format!(
+            "[hosts.prod]\nhost='127.0.0.1'\nport={}\nuser='testuser'\n\
+             local_forward=['{lport}:127.0.0.1:{echo}']\n",
+            server.addr.port()
+        ),
+    )
+    .unwrap();
+    let quish = |args: &[&str]| {
+        let mut cmd = Command::new(Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"));
+        cmd.args(args)
+            .env("HOME", home.path())
+            .env_remove("QUISH_CONFIG")
+            .env("QUISH_PASSWORD", "anything")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let mut first = quish(&["prod", "read -r line; echo \"$line\"; exit 5"])
+        .spawn()
+        .unwrap();
+    let mut conn = connect_retry(lport, Duration::from_secs(10));
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut echoed = |text: &[u8]| {
+        conn.write_all(text).unwrap();
+        let mut got = vec![0; text.len()];
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(got, text);
+    };
+    echoed(b"during");
+
+    let second = quish(&["prod", "echo second"]).output().unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(second.stdout, b"second\n");
+    let warning = String::from_utf8_lossy(&second.stderr);
+    assert!(warning.contains("binding local forward"), "{warning}");
+
+    // The command ends. Its listener closes, but this connection may finish.
+    first.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpStream::connect(("127.0.0.1", lport)).is_ok() {
+        assert!(Instant::now() < deadline, "listener outlived the command");
+        thread::sleep(Duration::from_millis(20));
+    }
+    echoed(b"after");
+    assert!(first.try_wait().unwrap().is_none(), "cut off a connection");
+    drop(conn);
+    let first = first.wait_with_output().unwrap();
+    assert_eq!(first.status.code(), Some(5), "{first:?}");
+    assert_eq!(first.stdout, b"done\n");
+}
+
+/// The command can use a remote forward as soon as it starts.
+#[test]
+#[ignore]
+fn command_reaches_the_client_through_its_remote_forward() {
+    let server = DevServer::start_with_args("testuser", &["--allow-remote-forward"]);
+    let target = format!("testuser@{}", server.addr);
+    let rport = free_local_port();
+    let spec = format!("{rport}:127.0.0.1:{}", spawn_echo_server());
+    let command = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{rport} && echo ping >&3 && read -r line <&3 && echo $line; exit 7"
+    );
+    let out = run_client(&server, &["-R", &spec, &target, &command], Some("anything"));
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.stdout, b"ping\n", "{out:?}");
+}
+
+/// A server that refuses the forward must not stop the command. `-N` has
+/// nothing else to do, so there it is an error.
+#[test]
+#[ignore]
+fn refused_forward_warns_with_a_command_and_fails_without_one() {
+    let server = DevServer::start("testuser");
+    let target = format!("testuser@{}", server.addr);
+    let spec = format!("{}:127.0.0.1:80", free_local_port());
+    let with_command = run_client(
+        &server,
+        &["-R", &spec, &target, "sleep 1; echo ran"],
+        Some("pw"),
+    );
+    assert!(with_command.status.success(), "{with_command:?}");
+    assert_eq!(with_command.stdout, b"ran\n");
+    let warning = String::from_utf8_lossy(&with_command.stderr);
+    assert!(warning.contains("forward stopped"), "{warning}");
+    for args in [&["-N", "-R", &spec, &target][..], &["-N", &target]] {
+        let out = run_client(&server, args, Some("pw"));
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn local_forward_drains_after_either_tcp_half_closes() {
     let server = DevServer::start_with_args("testuser", &["--allow-forward"]);
     let target = format!("testuser@{}", server.addr);
     lifecycle::drain_half_closes(|spec| {
-        run_client_child(&server, &["-L", spec, &target], Some("anything"))
+        run_client_child(&server, &["-N", "-L", spec, &target], Some("anything"))
     })
     .await;
 }
@@ -1133,7 +1236,7 @@ fn local_forward_refused_when_disabled() {
     let target = format!("testuser@{}", server.addr);
     let spec = format!("{lport}:127.0.0.1:{echo_port}");
 
-    let mut client = run_client_child(&server, &["-L", &spec, &target], Some("anything"));
+    let mut client = run_client_child(&server, &["-N", "-L", &spec, &target], Some("anything"));
     let _stdin = client.stdin.take();
 
     let mut conn = connect_retry(lport, Duration::from_secs(10));
@@ -1169,7 +1272,7 @@ fn remote_forward_roundtrips_when_enabled() {
     let target = format!("testuser@{}", server.addr);
     let spec = format!("{rport}:127.0.0.1:{echo_port}");
 
-    let mut client = run_client_child(&server, &["-R", &spec, &target], Some("anything"));
+    let mut client = run_client_child(&server, &["-N", "-R", &spec, &target], Some("anything"));
     // Keep the client's stdin open so it stays in forward mode.
     let _stdin = client.stdin.take();
 
@@ -1199,7 +1302,7 @@ fn remote_forward_refused_when_disabled() {
     let target = format!("testuser@{}", server.addr);
     let spec = format!("{rport}:127.0.0.1:{echo_port}");
 
-    let mut client = run_client_child(&server, &["-R", &spec, &target], Some("anything"));
+    let mut client = run_client_child(&server, &["-N", "-R", &spec, &target], Some("anything"));
     let _stdin = client.stdin.take();
 
     // The server refuses the listener; poll the requested server-side port and

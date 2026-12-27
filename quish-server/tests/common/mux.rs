@@ -117,7 +117,7 @@ async fn forward(
     let port = free_local_port();
     let spec = format!("{port}:{}", service.local_addr().unwrap());
     let child = foreground(home)
-        .args([flag, &spec, "work"])
+        .args(["-N", flag, &spec, "work"])
         .spawn()
         .unwrap();
     let caller = connect_retry(port, Duration::from_secs(5));
@@ -162,6 +162,7 @@ async fn idle_forward_survives_persist_and_stop_serializes_attachment() {
                 "auto",
                 "--control-persist",
                 "1s",
+                "-N",
                 "-L",
                 &format!("{port}:127.0.0.1:80"),
                 &target,
@@ -272,6 +273,7 @@ async fn silent_network_loss_releases_forward_and_restart_needs_new_trust() {
                 "auto",
                 "--control-persist",
                 "1h",
+                "-N",
                 "-L",
                 &format!("{port}:127.0.0.1:80"),
                 &target,
@@ -630,7 +632,7 @@ async fn shared_pty_exec_and_forwards_survive_a_stalled_copy() {
         // A later bind failure must also unwind the earlier successful bind.
         let free = free_local_port();
         let failed = foreground(home)
-            .args(["-L", &format!("{free}:127.0.0.1:80")])
+            .args(["-N", "-L", &format!("{free}:127.0.0.1:80")])
             .args(["-L", &format!("{local_port}:127.0.0.1:80"), "work"])
             .output()
             .await

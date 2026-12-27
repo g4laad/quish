@@ -619,6 +619,7 @@ async fn shared_exit_and_monitor_shutdown_reap_and_close_each_pam_session() {
                 .args([
                     "--control-master",
                     "require",
+                    "-N",
                     "-R",
                     &format!("{port}:127.0.0.1:80"),
                     &target,
@@ -764,7 +765,7 @@ fn spawn_forward_client(server: &PrivsepServer, user: &str, password: &str, spec
     let quish = quish_client();
     let home = server.client_home();
     Command::new(&quish)
-        .args(["-L", spec, &format!("{user}@{}", server.addr)])
+        .args(["-N", "-L", spec, &format!("{user}@{}", server.addr)])
         .env("HOME", &home)
         .env("QUISH_PASSWORD", password)
         .stdin(Stdio::piped())
@@ -887,7 +888,7 @@ fn spawn_remote_forward_client(
     let quish = quish_client();
     let home = server.client_home();
     Command::new(&quish)
-        .args(["-R", spec, &format!("{user}@{}", server.addr)])
+        .args(["-N", "-R", spec, &format!("{user}@{}", server.addr)])
         .env("HOME", &home)
         .env("QUISH_PASSWORD", password)
         .stdin(Stdio::piped())
