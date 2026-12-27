@@ -34,7 +34,7 @@ const MAX_AUTHORIZED_KEYS_BYTES: u64 = 64 * 1024;
 /// and refusing anything that isn't a regular file. Returns `None` on any
 /// problem (missing, symlink, non-regular, unreadable) — caller treats that as
 /// "not authorized", identical to today.
-fn read_authorized_keys(path: &std::path::Path) -> Option<String> {
+fn read_authorized_keys(path: &std::path::Path) -> Option<Vec<u8>> {
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -53,11 +53,14 @@ fn read_authorized_keys(path: &std::path::Path) -> Option<String> {
     if buf.len() as u64 > MAX_AUTHORIZED_KEYS_BYTES {
         return None;
     }
-    String::from_utf8(buf).ok()
+    Some(buf)
 }
 
 /// Does an `authorized_keys` line list `pubkey`? Blank/comment lines never match.
-fn key_line_matches(line: &str, pubkey: &KeyData) -> bool {
+///
+/// The comment after a key may be in any encoding.
+fn key_line_matches(line: &[u8], pubkey: &KeyData) -> bool {
+    let line = String::from_utf8_lossy(line);
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return false;
@@ -252,7 +255,11 @@ impl AuthBackend for PubkeyBackend {
         let authorized = move |key: &KeyData| {
             resolver(&user)
                 .and_then(|path| read_authorized_keys(&path))
-                .is_some_and(|contents| contents.lines().any(|line| key_line_matches(line, key)))
+                .is_some_and(|contents| {
+                    contents
+                        .split(|&b| b == b'\n')
+                        .any(|line| key_line_matches(line, key))
+                })
         };
         let binding = conn.channel_binding;
         let valid = match creds {
@@ -733,7 +740,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
     }
 
     // Write `content` to a fresh unique `authorized_keys` file and return its path.
-    fn keys_file_with(content: &str) -> PathBuf {
+    fn keys_file_with(content: impl AsRef<[u8]>) -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -761,7 +768,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
         // the underlying key would otherwise authorize.
         let signing = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let real = keys_file_with(&openssh_line(pubkey));
+        let real = keys_file_with(openssh_line(pubkey));
         let link = real.with_file_name("symlinked_keys");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
@@ -781,6 +788,26 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
             backend_real.authenticate(&conn(binding), &creds).await,
             Verdict::Allow { user, .. } if user == "frank"
         ));
+    }
+
+    #[tokio::test]
+    async fn comment_in_another_encoding_does_not_disable_other_keys() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let line = openssh_line(signing.verifying_key().to_bytes());
+        let binding = [23u8; 32];
+        let token = sign_token(&signing, "heidi", &binding, now_secs());
+        let creds = Credentials::SignedToken(parse_token(&token).unwrap());
+        // "é" in Latin-1, on another line and in the key's own comment.
+        for content in [
+            [b"# caf\xe9\n", line.as_bytes()].concat(),
+            [line.as_bytes(), b" caf\xe9\n"].concat(),
+        ] {
+            let backend = PubkeyBackend::new(keys_file_with(content));
+            assert!(matches!(
+                backend.authenticate(&conn(binding), &creds).await,
+                Verdict::Allow { .. }
+            ));
+        }
     }
 
     #[tokio::test]
