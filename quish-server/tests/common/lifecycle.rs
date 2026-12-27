@@ -923,27 +923,38 @@ async fn nohup_job_outlives_its_command_or_shell() {
 
 #[tokio::test]
 #[ignore]
-async fn disconnect_kills_pty_background_job() {
+async fn disconnect_kills_background_jobs() {
     bounded(async {
         let server = lifecycle_server();
-        let mut client = server.lifecycle_client().await;
-        let mut shell = client.open(ChannelOpen::Shell {
-            term: "xterm".into(),
-            cols: 80,
-            rows: 24,
-        }).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Interactive shells put jobs in separate process groups. Only the job
-        // holds this socket: PTY echo can't fake readiness or job termination.
-        let script = format!(
-            "/bin/bash -c 'trap \"\" HUP TERM; exec 3<>/dev/tcp/127.0.0.1/{port}; printf R >&3; exec sleep 293' &\n"
-        );
-        shell.send_data(encode(&ChannelMessage::Data(script.into_bytes())).unwrap().into()).await.unwrap();
-        let (mut job, _) = listener.accept().await.unwrap();
-        assert_eq!(job.read_u8().await.unwrap(), b'R');
-        client.close();
-        assert_eq!(job.read(&mut [0]).await.unwrap(), 0, "job survived disconnect");
+        // Losing its input or terminal makes the leader exit by itself, which
+        // must not count as a normal exit. Repeat, as this is a race.
+        for round in 0..20 {
+            let mut client = server.lifecycle_client().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // Interactive shells put jobs in separate process groups. Only the job
+            // holds this socket: PTY echo can't fake readiness or job termination.
+            let job = format!(
+                "/bin/bash -c 'trap \"\" HUP TERM; exec 3<>/dev/tcp/127.0.0.1/{port}; printf R >&3; exec sleep 293' &"
+            );
+            let _stream = if round % 2 == 0 {
+                let mut shell = client.open(ChannelOpen::Shell {
+                    term: "xterm".into(),
+                    cols: 80,
+                    rows: 24,
+                }).await;
+                let input = format!("{job}\n").into_bytes();
+                shell.send_data(encode(&ChannelMessage::Data(input)).unwrap().into()).await.unwrap();
+                shell
+            } else {
+                client.open(ChannelOpen::Exec { command: format!("{job} cat") }).await
+            };
+            let (mut job, _) = listener.accept().await.unwrap();
+            assert_eq!(job.read_u8().await.unwrap(), b'R');
+            client.close();
+            let ended = timeout(Duration::from_secs(3), job.read(&mut [0])).await;
+            assert_eq!(ended.expect("job survived disconnect").unwrap(), 0);
+        }
     }).await;
 }
 

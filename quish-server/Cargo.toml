@@ -75,7 +75,7 @@ quish-auth = { version = "0.2.0", path = "../quish-auth", default-features = fal
 quish-proto = { version = "0.2.0", path = "../quish-proto" }
 quish-tls = { version = "0.1.0", path = "../quish-tls" }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
-rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "process", "termios"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 seccompiler = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }

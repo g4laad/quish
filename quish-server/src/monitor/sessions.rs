@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use nix::fcntl::OFlag;
 use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
 use nix::unistd::{Pid, User};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{self, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions};
 use tokio::sync::mpsc;
@@ -88,13 +89,25 @@ fn signal_jobs(leader: process::Pid, signal: Signal) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether the reader of a pipe, or the master of a terminal, is gone.
+fn is_disconnected(output: &OwnedFd) -> bool {
+    let mut fds = [PollFd::new(output, PollFlags::empty())];
+    retry_on_intr(|| poll(&mut fds, Some(&Timespec::default()))).is_ok()
+        && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+}
+
 /// Sole waiter and signal owner for a spawned session. The caller must not
 /// wait on its Child handle. Dropping the last sender requests cancellation,
 /// which ends the whole session. After a normal exit, leave other processes
 /// alone, as OpenSSH does: even SIGHUP could reach a `nohup` job too early.
+///
+/// `output` is a copy of the program's standard output. Losing the connection
+/// closes its other end, which can make the program exit before the request to
+/// cancel arrives.
 pub(crate) async fn supervise_child(
     pid: Pid,
     mut signals: mpsc::Receiver<quish_proto::Signal>,
+    output: Option<OwnedFd>,
 ) -> io::Result<i32> {
     let pid = process::Pid::from_raw(pid.as_raw()).ok_or(io::ErrorKind::InvalidInput)?;
     let exit = observe_exit(pid);
@@ -118,6 +131,7 @@ pub(crate) async fn supervise_child(
         }
     };
     signals.close();
+    let cancelled = cancelled || output.is_some_and(|output| is_disconnected(&output));
 
     tokio::task::spawn_blocking(move || {
         if cancelled {
@@ -197,9 +211,12 @@ impl Program {
     }
 }
 
+/// A child, the worker's descriptors and the `output` for [`supervise_child`].
+type Spawned = (Child, Vec<OwnedFd>, Option<OwnedFd>);
+
 /// Dev mode: serve a spawn request as the current user, without PAM. Uses the
 /// production helpers, which have no privileges to drop here.
-pub(crate) fn spawn_local(request: Request) -> Result<(Child, Vec<OwnedFd>)> {
+pub(crate) fn spawn_local(request: Request) -> Result<Spawned> {
     let mut user = User::from_uid(nix::unistd::geteuid())?.context("no account for this user")?;
     if let Some(home) = std::env::var_os("HOME") {
         user.dir = home.into();
@@ -210,15 +227,21 @@ pub(crate) fn spawn_local(request: Request) -> Result<(Child, Vec<OwnedFd>)> {
     let program = match request {
         Request::SpawnShell { term, .. } => Program::Shell { term },
         Request::SpawnExec { command, .. } => Program::Exec { command },
-        Request::SpawnTransfer { path, .. } => return spawn_transfer(&user, &path),
-        Request::SpawnTransferWrite { path, mode, .. } => {
-            return spawn_transfer_write(&user, &path, mode);
+        other => {
+            let (child, fds) = match other {
+                Request::SpawnTransfer { path, .. } => spawn_transfer(&user, &path),
+                Request::SpawnTransferWrite { path, mode, .. } => {
+                    spawn_transfer_write(&user, &path, mode)
+                }
+                Request::SpawnMkdir { path, mode, .. } => spawn_mkdir(&user, &path, mode),
+                _ => anyhow::bail!("not a spawn request"),
+            }?;
+            return Ok((child, fds, None));
         }
-        Request::SpawnMkdir { path, mode, .. } => return spawn_mkdir(&user, &path, mode),
-        _ => anyhow::bail!("not a spawn request"),
     };
     let Streams { child, tty, worker } = program.streams(user.uid.as_raw())?;
     let [stdin, stdout, stderr] = child;
+    let output = stdout.try_clone()?;
     let mut cmd = session_command(&user);
     program
         .configure(&mut cmd)
@@ -228,7 +251,8 @@ pub(crate) fn spawn_local(request: Request) -> Result<(Child, Vec<OwnedFd>)> {
     if let Some(tty) = tty {
         cmd.env(ipc::ENV_SESS_TTY, tty);
     }
-    Ok((cmd.spawn().context("spawn session")?, worker))
+    let child = cmd.spawn().context("spawn session")?;
+    Ok((child, worker, Some(output)))
 }
 
 /// Spawn a transfer helper for `user` that opens `path` (as the user) and copies
@@ -327,7 +351,7 @@ mod tests {
             if cancel {
                 signals.take();
             }
-            let code = tokio::time::timeout(Duration::from_secs(3), supervise_child(pid, rx))
+            let code = tokio::time::timeout(Duration::from_secs(3), supervise_child(pid, rx, None))
                 .await
                 .unwrap()
                 .unwrap();

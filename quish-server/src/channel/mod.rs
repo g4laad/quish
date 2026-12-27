@@ -53,8 +53,8 @@ impl Resources<'_> {
         if let Some(client) = self.client {
             return client.spawn(request).await;
         }
-        let (child, fds) = crate::monitor::spawn_local(request)?;
-        let session = Session::local(child.id());
+        let (child, fds, output) = crate::monitor::spawn_local(request)?;
+        let session = Session::local(child.id(), output);
         let fds = fds
             .try_into()
             .map_err(|_| anyhow::anyhow!("wrong session fd count"))?;
@@ -182,10 +182,13 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    fn local(pid: u32) -> Self {
+    fn local(pid: u32, output: Option<OwnedFd>) -> Self {
         let (signals, rx) = mpsc::channel(8);
         let pid = nix::unistd::Pid::from_raw(pid as i32);
-        let exit = tokio::spawn(async move { Ok(crate::monitor::supervise_child(pid, rx).await?) });
+        let exit =
+            tokio::spawn(
+                async move { Ok(crate::monitor::supervise_child(pid, rx, output).await?) },
+            );
         Self {
             signals,
             collect: None,
@@ -241,10 +244,13 @@ impl Session {
                 })?;
             Ok(code)
         };
+        // On cancellation, close the output before the input: the supervisor
+        // tells a lost connection from the program's own exit by its output.
+        tokio::pin!(input);
         tokio::pin!(collect);
         tokio::select! {
             biased;
-            result = input => { result?; collect.await }
+            result = &mut input => { result?; collect.await }
             result = &mut collect => result,
         }
     }

@@ -188,8 +188,9 @@ fn serve(control: OwnedFd, pam_env: Option<String>) -> Result<Option<i32>> {
             let [stdin, stdout, stderr]: [OwnedFd; 3] = fds
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("wrong session fd count"))?;
+            let output = stdout.try_clone()?;
             // The identity and program are already in our environment. Drop the
-            // command with its descriptors, or the worker never sees EOF.
+            // command with its descriptors, except one copy of the output.
             let child = {
                 let mut cmd = Command::new(std::env::current_exe()?);
                 cmd.arg("--internal-run-session")
@@ -212,7 +213,7 @@ fn serve(control: OwnedFd, pam_env: Option<String>) -> Result<Option<i32>> {
                     let _ = signals.send(signal).await;
                 }
             };
-            let exit = supervise_child(Pid::from_raw(child.id() as i32), rx);
+            let exit = supervise_child(Pid::from_raw(child.id() as i32), rx, Some(output));
             tokio::pin!(exit);
             let code = tokio::select! {
                 code = &mut exit => code,

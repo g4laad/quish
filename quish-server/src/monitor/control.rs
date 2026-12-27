@@ -328,7 +328,7 @@ impl State {
         };
         let (signals, rx) = mpsc::channel(8);
         let pid = Pid::from_raw(child.id() as i32);
-        let exit = supervise(async move { Ok(supervise_child(pid, rx).await?) });
+        let exit = supervise(async move { Ok(supervise_child(pid, rx, None).await?) });
         self.publish(sock, id, grant, signals, exit, &fds).await
     }
 
