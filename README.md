@@ -615,7 +615,8 @@ trip per connection); per-source connection cap, handshake rate and exponential
 auth backoff (a source is an IPv4 address or IPv6 /64); small stream and buffer
 limits until login; five minutes to complete a login; random refusal of new
 connections from 128 without a login, total refusal at 512; per-connection
-channel and auth-attempt caps; auth deadline; QUIC idle timeout (with client
+channel and auth-attempt caps; at most 256 live shells, commands and transfers
+per account; auth deadline; QUIC idle timeout (with client
 keep-alive so idle shells survive); centralized constant-time auth-failure floor
 (identical 401 for every failure cause). The frame decoder is fuzzed
 (`cargo +nightly fuzz run decode --fuzz-dir quish-proto/fuzz`).

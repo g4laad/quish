@@ -228,6 +228,7 @@ pub fn install_seccomp(enforce: bool) -> Result<()> {
 /// (login shell, or `shell -c <command>` for exec channels). Never returns on
 /// success (the process image is replaced).
 pub fn run_session_helper() -> Result<()> {
+    crate::nofile::restore()?;
     // Transfer channels branch off before any tty/exec setup: the helper opens
     // the requested file AS the user and streams it, never execing a shell.
     if let Ok(path) = std::env::var(ipc::ENV_SESS_TRANSFER_PATH) {

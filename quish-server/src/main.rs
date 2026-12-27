@@ -16,6 +16,7 @@ mod channel;
 mod config;
 mod ipc;
 mod monitor;
+mod nofile;
 mod privdrop;
 mod publication;
 mod ratelimit;

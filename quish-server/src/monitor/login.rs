@@ -126,6 +126,7 @@ async fn converse(
 /// `--internal-login-session` entry. Stays root and single-threaded while PAM
 /// opens, then supervises the session that drops to the user.
 pub(crate) fn run_login_helper() -> Result<()> {
+    crate::nofile::restore()?;
     // Descriptor 0 would otherwise leak the socket into PAM's own children.
     let control = std::io::stdin().as_fd().try_clone_to_owned()?;
     nix::unistd::dup2_stdin(File::open("/dev/null")?)?;
@@ -170,6 +171,8 @@ fn serve(control: OwnedFd, pam_env: Option<String>) -> Result<Option<i32>> {
             let child = {
                 let mut cmd = Command::new(std::env::current_exe()?);
                 cmd.arg("--internal-run-session")
+                    // Keep the limit that PAM may have set since.
+                    .env_remove(ipc::ENV_SESS_NOFILE)
                     .stdin(stdin)
                     .stdout(stdout)
                     .stderr(stderr);

@@ -259,6 +259,9 @@ pub(super) fn helper_command(mode: &str, u: &User) -> Command {
         .env(ipc::ENV_SESS_USER, &u.name)
         .env(ipc::ENV_SESS_HOME, u.dir.display().to_string())
         .env(ipc::ENV_SESS_SHELL, shell);
+    if let Some(limit) = crate::nofile::original() {
+        cmd.env(ipc::ENV_SESS_NOFILE, limit.to_string());
+    }
     cmd
 }
 

@@ -54,6 +54,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let fingerprint = quish_proto::cert_fingerprint(&identity.cert);
     info!(%fingerprint, ?scheme, "host certificate SHA-256");
     let registry = build_registry(cfg.totp, cfg.pubkey_totp, cfg.policy, cfg.oidc)?;
+    crate::nofile::raise();
 
     // Root-only socket dir: a sibling of the chroot dir so it isn't exposed inside
     // the chroot. Created exclusively (fails if it already exists) so a local

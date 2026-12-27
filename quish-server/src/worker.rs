@@ -492,6 +492,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_descriptors_fail_and_terminate_only_their_own_session() {
+        use std::os::fd::AsFd;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (worker, monitor) = UnixSeqpacket::pair().unwrap();
+            let client = Arc::new(MonitorClient::new(worker));
+            let serve = async {
+                let (id, _) = receive(&monitor).await;
+                // More than the receiver has room for sets MSG_CTRUNC, as
+                // reaching the worker's descriptor limit does.
+                let file = std::fs::File::open("/dev/null").unwrap();
+                let mut storage = [0; 256];
+                let mut anc = tokio_seqpacket::ancillary::AncillaryMessageWriter::new(&mut storage);
+                anc.add_fds([file.as_fd(); 24]).unwrap();
+                let reply =
+                    postcard::to_stdvec(&(id, Response::Spawned { session_id: 9 })).unwrap();
+                monitor
+                    .send_vectored_with_ancillary(&[std::io::IoSlice::new(&reply)], &mut anc)
+                    .await
+                    .unwrap();
+                let (id, req) = receive(&monitor).await;
+                assert!(matches!(req, Request::Terminate { session_id: 9 }));
+                ipc::ctrl_send(&monitor, &(id, Response::Closed), &[])
+                    .await
+                    .unwrap();
+                let (id, _) = receive(&monitor).await;
+                ipc::ctrl_send(&monitor, &(id, Response::Admitted), &[])
+                    .await
+                    .unwrap();
+            };
+            let calls = async {
+                let grant = Grant::issue(1).unwrap();
+                let exec = Request::SpawnExec {
+                    grant,
+                    command: "true".into(),
+                };
+                assert!(client.spawn::<3>(exec).await.is_err());
+                assert_eq!(
+                    client.admit(grant).await.unwrap(),
+                    crate::transport::Admission::Allowed
+                );
+            };
+            tokio::join!(serve, calls);
+        })
+        .await
+        .expect("lost descriptors wedged the control channel");
+    }
+
+    #[tokio::test]
     async fn cancelled_spawn_collects_late_reply_before_sibling_rpc() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (worker, monitor) = UnixSeqpacket::pair().unwrap();

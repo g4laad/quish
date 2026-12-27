@@ -76,6 +76,8 @@ pub const ENV_SESS_TRANSFER_MODE: &str = "QUISH_SESS_TRANSFER_MODE";
 /// `ENV_SESS_TRANSFER_MODE`; an existing directory is success). Never set
 /// together with the other `ENV_SESS_TRANSFER_*` path vars.
 pub const ENV_SESS_MKDIR_PATH: &str = "QUISH_SESS_MKDIR_PATH";
+/// Soft descriptor limit to restore in a session (see [`crate::nofile`]).
+pub const ENV_SESS_NOFILE: &str = "QUISH_SESS_NOFILE";
 /// Client address, read by the login helper for `PAM_RHOST`.
 pub const ENV_SESS_RHOST: &str = "QUISH_SESS_RHOST";
 /// Present (base64) only when the `pam` feature opened a PAM session: the
@@ -158,6 +160,8 @@ pub(crate) type Packet<T> = (u64, T);
 pub(crate) const AUTH_LIMIT: usize = 8;
 pub(crate) const SPAWN_LIMIT: usize = 32;
 pub(crate) const WAIT_LIMIT: usize = 128;
+/// Live sessions per account. Bounds the descriptors one user can hold.
+pub(crate) const USER_SESSION_LIMIT: usize = 256;
 
 /// Proof that the worker received the successful login reply. A predictable
 /// connection ID alone cannot distinguish a request queued before commitment.
@@ -306,7 +310,8 @@ pub async fn ctrl_send<T: Serialize>(
 
 /// Outcome of one control-channel receive.
 pub enum Recv<T> {
-    /// A decoded message plus any passed fds.
+    /// A decoded message plus any passed fds. Empty if the kernel could not
+    /// deliver all of them, for example at the descriptor limit.
     Msg(T, Vec<OwnedFd>),
     /// The frame could not be decoded (oversized/truncated/garbled). The caller
     /// should skip it and keep serving.
@@ -329,15 +334,21 @@ pub async fn ctrl_recv<T: DeserializeOwned>(sock: &UnixSeqpacket) -> Result<Recv
 
     // A truncated packet may itself be a valid postcard prefix. Dropping the
     // ancillary reader also closes any descriptors that did fit.
-    if info.truncated() || info.ancillary_truncated() {
+    if info.truncated() {
         warn!("truncated ipc frame; skipping");
         return Ok(Recv::Bad);
     }
+    let lost = info.ancillary_truncated();
     let mut fds = Vec::new();
     for m in reader.into_messages() {
         if let OwnedAncillaryMessage::FileDescriptors(f) = m {
             fds.extend(f);
         }
+    }
+    if lost {
+        // The message is intact, so its RPC can fail without the others.
+        warn!("could not receive passed descriptors");
+        fds.clear();
     }
     let n = info.bytes_read();
     if n == 0 && fds.is_empty() {
@@ -470,7 +481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ctrl_recv_rejects_truncated_file_descriptors() {
+    async fn ctrl_recv_keeps_the_message_but_no_partial_descriptors() {
         use std::os::fd::AsFd;
 
         let (a, b) = UnixSeqpacket::pair().unwrap();
@@ -484,7 +495,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ctrl_recv::<Response>(&b).await.unwrap(),
-            Recv::Bad
+            Recv::Msg(Response::Spawned { session_id: 1 }, fds) if fds.is_empty()
         ));
     }
 

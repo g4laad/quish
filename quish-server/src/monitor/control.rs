@@ -27,6 +27,7 @@ use crate::transport::Deadline;
 /// supervisor owns all process operations. PAM closes before exit is published.
 struct Session {
     conn_id: u64,
+    uid: u32,
     signals: mpsc::Sender<quish_proto::Signal>,
     exit: Option<oneshot::Receiver<i32>>,
 }
@@ -300,6 +301,11 @@ impl State {
             .map_err(|_| Response::Denied)?;
         // The lookup may have blocked past the admission deadline.
         self.login(grant)?;
+        let uid = user.uid.as_raw();
+        if self.sessions.values().filter(|s| s.uid == uid).count() >= ipc::USER_SESSION_LIMIT {
+            warn!(user = %user.name, "too many sessions; refusing another");
+            return Err(Response::Failed);
+        }
         Ok(user)
     }
 
@@ -325,8 +331,7 @@ impl State {
         let (signals, rx) = mpsc::channel(8);
         let pid = Pid::from_raw(child.id() as i32);
         let exit = supervise(async move { Ok(supervise_child(pid, rx).await?) });
-        self.publish(sock, id, grant.conn_id, signals, exit, &fds)
-            .await
+        self.publish(sock, id, grant, signals, exit, &fds).await
     }
 
     /// Begin a shell or command. PAM opens in the background.
@@ -391,22 +396,15 @@ impl State {
         if login.start.send((start, streams.child)).is_err() {
             return reply(sock, id, Response::Failed).await;
         }
-        self.publish(
-            sock,
-            id,
-            grant.conn_id,
-            login.signals,
-            login.exit,
-            &streams.worker,
-        )
-        .await
+        self.publish(sock, id, grant, login.signals, login.exit, &streams.worker)
+            .await
     }
 
     async fn publish(
         &mut self,
         sock: &UnixSeqpacket,
         id: u64,
-        conn_id: u64,
+        grant: Grant,
         signals: mpsc::Sender<quish_proto::Signal>,
         exit: oneshot::Receiver<i32>,
         fds: &[OwnedFd],
@@ -416,7 +414,8 @@ impl State {
         self.sessions.insert(
             session_id,
             Session {
-                conn_id,
+                conn_id: grant.conn_id,
+                uid: self.logins[&grant.conn_id].user.uid,
                 signals,
                 exit: Some(exit),
             },
@@ -1010,6 +1009,40 @@ mod tests {
             ipc::ctrl_recv::<ipc::Packet<Response>>(&worker).await.unwrap(),
             ipc::Recv::Msg((1, Response::Denied), fds) if fds.is_empty()
         ));
+    }
+
+    #[tokio::test]
+    async fn one_account_cannot_exceed_its_session_limit_across_connections() {
+        let mut st = State::default();
+        let mut grants = Vec::new();
+        for conn_id in [1, 2] {
+            let verdict = Verdict::Allow {
+                user: current_account(),
+                expires_at: None,
+            };
+            let Response::Authenticated { grant, .. } =
+                st.finish_auth(conn_id, PEER, verdict, LIFETIME)
+            else {
+                panic!("login denied");
+            };
+            grants.push(grant);
+        }
+        let live = |conn_id, uid| Session {
+            conn_id,
+            uid,
+            signals: mpsc::channel(1).0,
+            exit: None,
+        };
+        let uid = current_account().uid;
+        for id in 1..ipc::USER_SESSION_LIMIT as u64 {
+            st.sessions.insert(id, live(1, uid));
+        }
+        st.sessions.insert(1000, live(3, uid ^ 1));
+        assert!(st.account(grants[1]).is_ok());
+        st.sessions.insert(1001, live(1, uid));
+        assert!(matches!(st.account(grants[1]), Err(Response::Failed)));
+        st.close(1);
+        assert!(st.account(grants[1]).is_ok());
     }
 
     #[tokio::test]
