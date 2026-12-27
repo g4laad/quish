@@ -1,6 +1,7 @@
 //! Worker control requests and connection-owned authentication and session state.
 
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::Child;
 use std::sync::Arc;
@@ -15,15 +16,15 @@ use tokio::task::{Id, JoinSet};
 use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
 use tracing::{info, warn};
 
+use super::login::{self, Opening, Start};
 use super::sessions::{
-    observe_exit, spawn_exec, spawn_mkdir, spawn_shell, spawn_transfer, spawn_transfer_write,
-    supervise_child,
+    Program, observe_exit, spawn_mkdir, spawn_transfer, spawn_transfer_write, supervise_child,
 };
 use crate::ipc::{self, Grant, Request, Response};
 use crate::transport::Deadline;
 
 /// The control loop owns the session until collection or disconnect; its
-/// supervisor owns all process operations and closes PAM before publishing exit.
+/// supervisor owns all process operations. PAM closes before exit is published.
 struct Session {
     conn_id: u64,
     signals: mpsc::Sender<quish_proto::Signal>,
@@ -33,7 +34,33 @@ struct Session {
 struct Login {
     grant: Grant,
     user: Account,
+    /// Reported by the worker; for PAM only.
+    peer: IpAddr,
     deadline: Deadline,
+}
+
+/// A login session waiting for its helper to open PAM.
+struct Pending {
+    id: u64,
+    grant: Grant,
+    program: Program,
+    login: Opening,
+}
+
+/// Run a supervisor to completion even if nobody waits for its result.
+pub(super) fn supervise(
+    session: impl Future<Output = Result<i32>> + 'static,
+) -> oneshot::Receiver<i32> {
+    let (done, exit) = oneshot::channel();
+    tokio::task::spawn_local(async move {
+        match session.await {
+            Ok(code) => {
+                let _ = done.send(code);
+            }
+            Err(error) => warn!(%error, "session supervision failed"),
+        }
+    });
+    exit
 }
 
 #[derive(Default)]
@@ -76,19 +103,20 @@ async fn control_loop(
     mut st: State,
     lifetime: Duration,
 ) -> Result<()> {
-    let mut auth = JoinSet::<(u64, u64, Verdict<Account>)>::new();
+    let mut auth = JoinSet::<(u64, u64, IpAddr, Verdict<Account>)>::new();
     let mut active = HashMap::<u64, Id>::new();
     let mut waits = JoinSet::new();
+    let mut opening = JoinSet::<(Pending, bool)>::new();
     // Keep one receive alive across completions. Never cancel a partial read.
     let mut read = std::pin::pin!(ipc::ctrl_recv::<ipc::Packet<Request>>(&sock));
     loop {
         let (id, req) = tokio::select! {
             Some(result) = auth.join_next_with_id() => {
-                let (task, (id, conn_id, verdict)) = result?;
+                let (task, (id, conn_id, peer, verdict)) = result?;
                 // Close withdraws the right to commit, including for a verdict
                 // already ready but not yet collected from the JoinSet.
                 let response = if active.remove(&conn_id) == Some(task) {
-                    st.finish_auth(conn_id, verdict, lifetime)
+                    st.finish_auth(conn_id, peer, verdict, lifetime)
                 } else {
                     Response::Denied
                 };
@@ -102,6 +130,11 @@ async fn control_loop(
                     _ => Response::Failed,
                 };
                 reply(&sock, id, response).await?;
+                continue;
+            }
+            Some(result) = opening.join_next() => {
+                let (pending, opened) = result?;
+                st.start(&sock, pending, opened).await?;
                 continue;
             }
             packet = &mut read => {
@@ -159,7 +192,7 @@ async fn control_loop(
                 let registry = registry.clone();
                 let task = auth.spawn(async move {
                     let verdict = registry.verdict(authorization.as_deref(), &conn).await;
-                    (id, conn_id, verdict)
+                    (id, conn_id, conn.peer_addr.ip(), verdict)
                 });
                 active.insert(conn_id, task.id());
             }
@@ -171,34 +204,26 @@ async fn control_loop(
                 reply(&sock, id, response).await?;
             }
             Request::SpawnShell { grant, term } => {
-                st.spawn(&sock, id, grant, true, |user, env| {
-                    spawn_shell(user, &term, env)
-                })
-                .await?;
+                let program = Program::Shell { term };
+                st.open(&sock, id, grant, program, &mut opening).await?;
             }
             Request::SpawnExec { grant, command } => {
-                st.spawn(&sock, id, grant, true, |user, env| {
-                    spawn_exec(user, &command, env)
-                })
-                .await?;
+                let program = Program::Exec { command };
+                st.open(&sock, id, grant, program, &mut opening).await?;
             }
             Request::SpawnTransfer { grant, path } => {
-                st.spawn(&sock, id, grant, false, |user, _| {
-                    spawn_transfer(user, &path)
-                })
-                .await?;
+                st.spawn(&sock, id, grant, |user| spawn_transfer(user, &path))
+                    .await?;
             }
             Request::SpawnTransferWrite { grant, path, mode } => {
-                st.spawn(&sock, id, grant, false, |user, _| {
+                st.spawn(&sock, id, grant, |user| {
                     spawn_transfer_write(user, &path, mode)
                 })
                 .await?;
             }
             Request::SpawnMkdir { grant, path, mode } => {
-                st.spawn(&sock, id, grant, false, |user, _| {
-                    spawn_mkdir(user, &path, mode)
-                })
-                .await?;
+                st.spawn(&sock, id, grant, |user| spawn_mkdir(user, &path, mode))
+                    .await?;
             }
             Request::Status { session_id } => {
                 if waits.len() < ipc::WAIT_LIMIT
@@ -220,7 +245,8 @@ async fn control_loop(
             }
             Request::Signal { session_id, signal } => {
                 if let Some(session) = st.sessions.get(&session_id) {
-                    let _ = session.signals.send(signal).await;
+                    // Never wait for one session. Eight are already queued.
+                    let _ = session.signals.try_send(signal);
                 }
                 reply(&sock, id, Response::Closed).await?;
             }
@@ -267,65 +293,126 @@ impl State {
         Ok(login)
     }
 
-    async fn spawn<const N: usize>(
+    /// Resolve the login's account again: it can outlive its passwd entry.
+    fn account(&self, grant: Grant) -> Result<User, Response> {
+        let login = self.login(grant)?;
+        let user = crate::privdrop::session_user(&login.user.name, Uid::from_raw(login.user.uid))
+            .map_err(|_| Response::Denied)?;
+        // The lookup may have blocked past the admission deadline.
+        self.login(grant)?;
+        Ok(user)
+    }
+
+    /// Spawn a file helper, which needs no login session.
+    async fn spawn(
         &mut self,
         sock: &UnixSeqpacket,
         id: u64,
         grant: Grant,
-        _login: bool,
-        spawn: impl FnOnce(&User, Option<&str>) -> Result<(Child, [OwnedFd; N])>,
+        spawn: impl FnOnce(&User) -> Result<(Child, Vec<OwnedFd>)>,
     ) -> Result<()> {
-        let conn_id = grant.conn_id;
-        let login = match self.login(grant) {
-            Ok(login) => login,
+        let user = match self.account(grant) {
+            Ok(user) => user,
             Err(denial) => return reply(sock, id, denial).await,
         };
-        // A persistent login can outlive a passwd entry. Verify the binding
-        // before PAM and use this very record for the helper's credentials.
-        let user = &login.user.name;
-        let Ok(account) = crate::privdrop::session_user(user, Uid::from_raw(login.user.uid)) else {
-            return reply(sock, id, Response::Denied).await;
-        };
-        if login.deadline.expired() {
-            return reply(sock, id, Response::Expired).await;
-        }
-        // Open only after authentication, before spawning, so login modules
-        // can set limits and environment. Session failures remain fail-soft.
-        #[cfg(feature = "pam")]
-        let pam = if _login {
-            match quish_auth::pam::open_session(user) {
-                Ok(session) => Some(session),
-                Err(e) => {
-                    warn!(%conn_id, %user, error = %e, "pam open_session failed; spawning without a PAM session");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(feature = "pam")]
-        let env = pam
-            .as_ref()
-            .map(|session| ipc::encode_pam_env(session.env()));
-        #[cfg(not(feature = "pam"))]
-        let env: Option<String> = None;
-
-        // PAM may have blocked past the admission deadline.
-        #[cfg(feature = "pam")]
-        if _login && login.deadline.expired() {
-            return reply(sock, id, Response::Expired).await;
-        }
-        let (child, fds) = match spawn(&account, env.as_deref()) {
+        let (child, fds) = match spawn(&user) {
             Ok(result) => result,
             Err(e) => {
                 warn!(error = %e, "session spawn failed");
                 return reply(sock, id, Response::Failed).await;
             }
         };
+        let (signals, rx) = mpsc::channel(8);
+        let pid = Pid::from_raw(child.id() as i32);
+        let exit = supervise(async move { Ok(supervise_child(pid, rx).await?) });
+        self.publish(sock, id, grant.conn_id, signals, exit, &fds)
+            .await
+    }
+
+    /// Begin a shell or command. PAM opens in the background.
+    async fn open(
+        &mut self,
+        sock: &UnixSeqpacket,
+        id: u64,
+        grant: Grant,
+        program: Program,
+        opening: &mut JoinSet<(Pending, bool)>,
+    ) -> Result<()> {
+        let user = match self.account(grant) {
+            Ok(user) => user,
+            Err(denial) => return reply(sock, id, denial).await,
+        };
+        if opening.len() >= ipc::SPAWN_LIMIT {
+            return reply(sock, id, Response::Failed).await;
+        }
+        let peer = self.logins[&grant.conn_id].peer;
+        let login = match login::open(&user, &program, peer) {
+            Ok(login) => login,
+            Err(e) => {
+                warn!(error = %e, "session spawn failed");
+                return reply(sock, id, Response::Failed).await;
+            }
+        };
+        opening.spawn(async move {
+            let mut pending = Pending {
+                id,
+                grant,
+                program,
+                login,
+            };
+            let opened = (&mut pending.login.opened).await.is_ok();
+            (pending, opened)
+        });
+        Ok(())
+    }
+
+    /// PAM is ready, or refused. The login may have ended or expired meanwhile.
+    async fn start(&mut self, sock: &UnixSeqpacket, pending: Pending, opened: bool) -> Result<()> {
+        let Pending {
+            id,
+            grant,
+            program,
+            login,
+        } = pending;
+        if !opened {
+            return reply(sock, id, Response::Failed).await;
+        }
+        if let Err(denial) = self.login(grant) {
+            return reply(sock, id, denial).await;
+        }
+        let streams = match program.streams() {
+            Ok(streams) => streams,
+            Err(e) => {
+                warn!(error = %e, "session streams failed");
+                return reply(sock, id, Response::Failed).await;
+            }
+        };
+        let start = Start { tty: streams.tty };
+        if login.start.send((start, streams.child)).is_err() {
+            return reply(sock, id, Response::Failed).await;
+        }
+        self.publish(
+            sock,
+            id,
+            grant.conn_id,
+            login.signals,
+            login.exit,
+            &streams.worker,
+        )
+        .await
+    }
+
+    async fn publish(
+        &mut self,
+        sock: &UnixSeqpacket,
+        id: u64,
+        conn_id: u64,
+        signals: mpsc::Sender<quish_proto::Signal>,
+        exit: oneshot::Receiver<i32>,
+        fds: &[OwnedFd],
+    ) -> Result<()> {
         self.next_session += 1;
         let session_id = self.next_session;
-        let (signals, rx) = mpsc::channel(8);
-        let (done, exit) = oneshot::channel();
         self.sessions.insert(
             session_id,
             Session {
@@ -334,29 +421,14 @@ impl State {
                 exit: Some(exit),
             },
         );
-        let pid = Pid::from_raw(child.id() as i32);
-        tokio::task::spawn_local(async move {
-            let result = supervise_child(pid, rx).await;
-            #[cfg(feature = "pam")]
-            drop(pam);
-            match result {
-                Ok(code) => {
-                    let _ = done.send(code);
-                }
-                Err(e) => warn!(%session_id, error = %e, "session supervision failed"),
-            }
-        });
-        ipc::ctrl_send(
-            sock,
-            &(id, Response::Spawned { session_id }),
-            &fds.each_ref().map(AsFd::as_fd),
-        )
-        .await
+        let fds: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+        ipc::ctrl_send(sock, &(id, Response::Spawned { session_id }), &fds).await
     }
 
     fn finish_auth(
         &mut self,
         conn_id: u64,
+        peer: IpAddr,
         verdict: Verdict<Account>,
         lifetime: Duration,
     ) -> Response {
@@ -375,6 +447,7 @@ impl State {
                 let login = slot.insert(Login {
                     grant,
                     user,
+                    peer,
                     deadline,
                 });
                 info!(%conn_id, "authenticated");
@@ -415,6 +488,7 @@ mod tests {
     use crate::transport::{Admission, AuthOutcome};
     use crate::worker::MonitorClient;
 
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     const LIFETIME: Duration = Duration::from_secs(3600);
 
     fn current_account() -> Account {
@@ -491,11 +565,12 @@ mod tests {
             let login = st.logins.entry(conn_id).or_insert_with(|| Login {
                 grant: Grant::issue(conn_id).unwrap(),
                 user: current_account(),
+                peer: PEER,
                 deadline: Deadline::new(LIFETIME, None).unwrap(),
             });
             let grant = login.grant;
             local
-                .run_until(st.spawn(&monitor, 0, grant, false, |_, _| Ok((child, []))))
+                .run_until(st.spawn(&monitor, 0, grant, |_| Ok((child, Vec::new()))))
                 .await
                 .unwrap();
             let ipc::Recv::Msg((0, Response::Spawned { session_id }), _) =
@@ -661,7 +736,7 @@ mod tests {
             challenge: None,
         };
         let first = registry.verdict(Some(&header), &conn).await;
-        let Response::Challenge { challenge } = state.finish_auth(1, first, LIFETIME) else {
+        let Response::Challenge { challenge } = state.finish_auth(1, PEER, first, LIFETIME) else {
             panic!("expected a second factor");
         };
         assert!(matches!(
@@ -685,7 +760,7 @@ mod tests {
             grant,
             account_header,
             ..
-        } = state.finish_auth(1, final_verdict, LIFETIME)
+        } = state.finish_auth(1, PEER, final_verdict, LIFETIME)
         else {
             panic!("second factor denied");
         };
@@ -701,7 +776,7 @@ mod tests {
             .await;
         assert!(matches!(relogin, Verdict::Allow { .. }));
         assert!(matches!(
-            state.finish_auth(1, relogin, LIFETIME),
+            state.finish_auth(1, PEER, relogin, LIFETIME),
             Response::Denied
         ));
         let user = &state.login(grant).unwrap().user;
@@ -834,7 +909,8 @@ mod tests {
             user: current_account(),
             expires_at: None,
         };
-        let Response::Authenticated { grant, .. } = st.finish_auth(1, verdict, LIFETIME) else {
+        let Response::Authenticated { grant, .. } = st.finish_auth(1, PEER, verdict, LIFETIME)
+        else {
             panic!("login denied");
         };
         let registry = build_registry(false, false, Default::default(), None).unwrap();
@@ -920,11 +996,12 @@ mod tests {
             user,
             expires_at: None,
         };
-        let Response::Authenticated { grant, .. } = st.finish_auth(1, verdict, LIFETIME) else {
+        let Response::Authenticated { grant, .. } = st.finish_auth(1, PEER, verdict, LIFETIME)
+        else {
             panic!("login denied");
         };
         let (monitor, worker) = UnixSeqpacket::pair().unwrap();
-        st.spawn::<0>(&monitor, 1, grant, false, |_, _| {
+        st.spawn(&monitor, 1, grant, |_| {
             panic!("spawned as replacement account")
         })
         .await
@@ -944,7 +1021,7 @@ mod tests {
             expires_at: Some(expires_at),
         };
         assert!(matches!(
-            st.finish_auth(1, allow(SystemTime::UNIX_EPOCH), LIFETIME),
+            st.finish_auth(1, PEER, allow(SystemTime::UNIX_EPOCH), LIFETIME),
             Response::Denied
         ));
         assert!(!st.logins.contains_key(&1));
@@ -957,7 +1034,7 @@ mod tests {
                 remaining,
                 expires_at,
                 ..
-            } = st.finish_auth(id, allow(expiry), LIFETIME)
+            } = st.finish_auth(id, PEER, allow(expiry), LIFETIME)
             else {
                 panic!("login denied");
             };

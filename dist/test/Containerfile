@@ -22,8 +22,10 @@ RUN useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin quish && 
 # PAM policy for the `quish` service (matches dist/pam.d/quish).
 COPY dist/pam.d/quish /etc/pam.d/quish
 # pam_lastlog records opens but not closes here. Observe actual PAM callbacks,
-# scoped to the invoking monitor, without changing production PAM policy.
-RUN printf '%s\n' '#!/bin/sh' 'echo "$PAM_TYPE" >> "/run/quish-pam-$PPID"' \
+# scoped to the monitor that started the calling login helper, without changing
+# production PAM policy.
+RUN printf '%s\n' '#!/bin/sh' 'monitor=$(ps -o ppid= -p "$PPID" | tr -d " ")' \
+        'echo "$PAM_TYPE" >> "/run/quish-pam-$monitor"' \
         > /usr/local/bin/quish-test-session && \
     chmod 755 /usr/local/bin/quish-test-session && \
     echo 'session optional pam_exec.so quiet /usr/local/bin/quish-test-session' >> /etc/pam.d/quish

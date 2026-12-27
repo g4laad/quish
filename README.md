@@ -67,10 +67,20 @@ fork+exec — `nix::fork` is `unsafe`, which the workspace forbids):
   pubkey), and session spawning (setuids each session to its authenticated user).
   A login is bound to the account's numeric UID. If the name disappears or
   resolves to another UID, new sessions and file operations require a fresh login.
-  With `--features pam`, a password shell login also runs the PAM **session**
-  stack (`pam_open_session`/`setcred`, held for the session and closed at logout)
-  so the login integrates with the host — `pam_limits`, `pam_env`, and utmp/wtmp
-  accounting (`last`/`lastlog`); see `dist/pam.d/quish`.
+  With `--features pam`, the PAM **account** stack decides every login, including
+  keys and OIDC, so an expired account is refused. Each shell and command checks
+  it again. Copies and forwards on an existing login do not.
+- **login helper** (root, one per shell or command) — with `--features pam`, runs
+  the PAM **session** stack (`pam_open_session`/`setcred`, held for the session and
+  closed at logout) so the login integrates with the host — `pam_limits`,
+  `pam_env`, and utmp/wtmp accounting (`last`/`lastlog`); see `dist/pam.d/quish`.
+  If a required module fails (for example `maxlogins` is reached), the shell or
+  command is refused, as in OpenSSH. PAM modules change the process that calls
+  them, so this keeps one user's limits and audit identity away from the monitor
+  and from other sessions.
+
+Builds without PAM do not check account expiry. Remove the user's
+`authorized_keys` or use `deny_users` to block a login there.
 
 A fully compromised worker still can't read the host key, forge an identity, or
 `setuid`. See `CLAUDE.md` for the full design.

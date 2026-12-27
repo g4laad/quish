@@ -76,9 +76,11 @@ pub const ENV_SESS_TRANSFER_MODE: &str = "QUISH_SESS_TRANSFER_MODE";
 /// `ENV_SESS_TRANSFER_MODE`; an existing directory is success). Never set
 /// together with the other `ENV_SESS_TRANSFER_*` path vars.
 pub const ENV_SESS_MKDIR_PATH: &str = "QUISH_SESS_MKDIR_PATH";
+/// Client address, read by the login helper for `PAM_RHOST`.
+pub const ENV_SESS_RHOST: &str = "QUISH_SESS_RHOST";
 /// Present (base64) only when the `pam` feature opened a PAM session: the
-/// serialized PAM environment (`pam_getenvlist`) the monitor captured after
-/// `open_session`. Encoded by [`encode_pam_env`], merged by the session helper
+/// serialized PAM environment (`pam_getenvlist`) the login helper captured after
+/// opening it. Encoded by [`encode_pam_env`], merged by the session helper
 /// via [`decode_pam_env`] into its exec env (helper-set `HOME`/`USER`/… win).
 /// Absent in no-PAM builds, so the merge is a no-op there.
 pub const ENV_SESS_PAM_ENV: &str = "QUISH_SESS_PAM_ENV";
@@ -90,7 +92,7 @@ pub const ENV_SESS_PAM_ENV: &str = "QUISH_SESS_PAM_ENV";
 /// PAM env values do not contain NUL (they become `execve` env entries) nor, in
 /// practice, `\n`; a `\n` inside a value is the one unrepresentable edge and is
 /// not produced by standard PAM modules.
-/// Only the monitor (under `--features pam`) encodes; the helper always decodes.
+/// Only the login helper (under `--features pam`) encodes; the helper always decodes.
 #[cfg(feature = "pam")]
 pub fn encode_pam_env(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> String {
     use base64::prelude::{BASE64_STANDARD, Engine};

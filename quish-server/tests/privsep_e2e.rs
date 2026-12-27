@@ -1697,8 +1697,8 @@ async fn lifecycle_pam_session_registers_and_logs_out_an_exec_privsep() {
 #[test]
 #[ignore]
 fn pam_session_registers_a_pubkey_login_privsep() {
-    // Plan 022 Phase 2 (Q2=A): the monitor opens the PAM session off `st.users`
-    // by username, independent of the auth method — so a PUBKEY login registers
+    // Plan 022 Phase 2 (Q2=A): the login helper opens the PAM session by
+    // username, independent of the auth method — so a PUBKEY login registers
     // in host accounting just like a password login, with NO `pubkey.rs` change.
     // This proves that method-agnostic open for a pubkey exec channel.
     //
@@ -1768,4 +1768,172 @@ fn pam_session_registers_a_pubkey_login_privsep() {
          (open records {open_before} -> {open_during}); the monitor's method-agnostic \
          session open did not run for a pubkey login"
     );
+}
+
+/// PAM modules change the process that calls them. One user's limits must reach
+/// neither the monitor nor anyone else's session.
+#[test]
+#[ignore]
+fn pam_limits_apply_only_to_their_own_session_privsep() {
+    let user = test_user();
+    let server = PrivsepServer::start();
+    let monitor_limits = || {
+        let path = format!("/proc/{}/limits", server.child.id());
+        std::fs::read_to_string(path).unwrap()
+    };
+    let hard_files = |user: &str, password: &str| {
+        let target = format!("{user}@{}", server.addr);
+        let out = run_client(&server, &[&target, "ulimit -Hn"], Some(password));
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let before = monitor_limits();
+    let unlimited = hard_files("root", &root_password());
+    let config = "/etc/security/limits.d/quish-test.conf";
+    std::fs::write(config, format!("{user} - nofile 77\n")).unwrap();
+    let limited = hard_files(&user, &test_password());
+    let other = hard_files("root", &root_password());
+    std::fs::remove_file(config).unwrap();
+    assert_eq!(limited, "77", "pam_limits did not reach the session");
+    assert_ne!(unlimited, "77");
+    assert_eq!(other, unlimited, "limits leaked into another session");
+    assert_eq!(monitor_limits(), before, "limits leaked into the monitor");
+}
+
+/// An expired account must not log in with a key, nor open another session on a
+/// connection that logged in before it expired.
+#[tokio::test]
+#[ignore]
+async fn expired_account_is_refused_for_keys_and_live_logins_privsep() {
+    let user = test_user();
+    let server = PrivsepServer::start();
+    let target = format!("{user}@{}", server.addr);
+    let keys = private_dir();
+    let key = keys.path().join("id");
+    let key = key.to_str().unwrap();
+    let generated = Command::new(quish_client())
+        .args(["keygen", "-o", key])
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let directory = PathBuf::from(format!("/home/{user}/.config/quish"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let authorized = directory.join("authorized_keys");
+    std::fs::copy(format!("{key}.pub"), &authorized).unwrap();
+    fn expire(date: &str) {
+        let status = Command::new("chage")
+            .args(["-E", date, &test_user()])
+            .status();
+        assert!(status.unwrap().success());
+    }
+    // A failure must not lock every later test out of the account.
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            expire("-1");
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _restore = Restore(authorized);
+    let exec = || run_client(&server, &["-i", key, &target, "id", "-un"], None);
+    let copy = || {
+        let port = server.addr.port().to_string();
+        let source = format!("{user}@{}:/etc/hostname", server.addr.ip());
+        let dest = keys.path().join("copy");
+        let dest = dest.to_str().unwrap();
+        run_client(
+            &server,
+            &["cp", "-P", &port, "-i", key, &source, dest],
+            None,
+        )
+    };
+
+    let mut live = server.lifecycle_client().await;
+    live.sibling().await;
+    let (exec_before, copy_before) = (exec(), copy());
+    expire("0");
+    let (exec_after, copy_after) = (exec(), copy());
+    let mut stream = live
+        .open(quish_proto::ChannelOpen::Exec {
+            command: "echo ran".into(),
+        })
+        .await;
+    let reply = stream.recv_data().await.map(|data| data.is_some());
+
+    for out in [exec_before, copy_before] {
+        assert!(out.status.success(), "{out:?}");
+    }
+    for out in [exec_after, copy_after] {
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("authentication failed"),
+            "{out:?}"
+        );
+    }
+    assert!(
+        !matches!(reply, Ok(true)),
+        "expired account opened a session"
+    );
+}
+
+/// A failed session stage is how modules enforce limits such as `maxlogins`.
+/// File transfers open no session and stay available.
+#[test]
+#[ignore]
+fn failed_pam_session_refuses_commands_privsep() {
+    const POLICY: &str = "/etc/pam.d/quish";
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            std::fs::write(POLICY, &self.0).unwrap();
+        }
+    }
+    let (user, password) = (test_user(), test_password());
+    let server = PrivsepServer::start();
+    let target = format!("{user}@{}", server.addr);
+    let exec = || run_client(&server, &[&target, "echo ran"], Some(&password));
+
+    let original = Restore(std::fs::read_to_string(POLICY).unwrap());
+    let denying = format!("{}session required pam_deny.so\n", original.0);
+    std::fs::write(POLICY, denying).unwrap();
+    let refused = exec();
+    let dir = private_dir();
+    let dest = dir.path().join("copy");
+    let port = server.addr.port().to_string();
+    let source = format!("{user}@{}:/etc/hostname", server.addr.ip());
+    let copy = run_client(
+        &server,
+        &["cp", "-P", &port, &source, dest.to_str().unwrap()],
+        Some(&password),
+    );
+    drop(original);
+    let restored = exec();
+
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(copy.status.success(), "{copy:?}");
+    assert!(restored.status.success(), "{restored:?}");
+}
+
+/// The login helper outlives a killed monitor just long enough to end its
+/// session and close PAM.
+#[tokio::test]
+#[ignore]
+async fn lifecycle_monitor_loss_ends_session_and_closes_pam() {
+    lifecycle::bounded(async {
+        let mut server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        let (_channel, _gate, pid) = client.blocked("trap \"\" HUP TERM").await;
+        assert_eq!(server.pam_events(), "open_session\n");
+        // The trace is named after the helper's parent, now PID 1.
+        let orphan = "/run/quish-pam-1";
+        let _ = std::fs::remove_file(orphan);
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        lifecycle::reaped(pid).await;
+        while std::fs::read_to_string(orphan).unwrap_or_default() != "close_session\n" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }

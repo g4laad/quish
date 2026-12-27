@@ -163,6 +163,12 @@ pub(super) fn build_registry(
     let registry = Registry::new(backends, crate::FAIL_DELAY, policy)
         .with_account_ids(|name| Ok(crate::privdrop::lookup_user(name)?.uid.as_raw()))
         .context("resolving require_composite_users")?;
+    #[cfg(feature = "pam")]
+    let registry = registry.with_account_check(|user, peer| {
+        quish_auth::pam::check_account(user, peer)
+            .inspect_err(|error| tracing::warn!(%user, %error, "PAM account check refused a login"))
+            .is_ok()
+    });
     Ok(Arc::new(registry))
 }
 

@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, SystemTime},
 };
 
@@ -208,22 +208,37 @@ pub struct AccountRegistry {
     registry: Registry,
     lookup: fn(&str) -> anyhow::Result<u32>,
     composite_uids: HashSet<u32>,
+    account_check: Option<fn(&str, IpAddr) -> bool>,
 }
 
 impl AccountRegistry {
+    /// Ask the host's account policy about logins that did not use a password.
+    /// The PAM password backend already includes its own account stage.
+    pub fn with_account_check(mut self, check: fn(&str, IpAddr) -> bool) -> Self {
+        self.account_check = Some(check);
+        self
+    }
+
     /// Raw verdict for the privileged monitor. The worker applies the delay floor.
     pub async fn verdict(&self, authorization: Option<&str>, conn: &ConnInfo) -> Verdict<Account> {
         self.registry
-            .evaluate(authorization, conn, async |name, composite| {
-                // NSS may block. Unresolved users cannot own a login, even if
+            .evaluate(authorization, conn, async |name, factor| {
+                // NSS and PAM may block. Unresolved users cannot own a login, even if
                 // the proof is composite or there are no protected accounts.
                 let lookup = self.lookup;
+                let check = self
+                    .account_check
+                    .filter(|_| factor != FirstFactor::Password);
+                let peer = conn.peer_addr.ip();
                 let account = tokio::task::spawn_blocking(move || {
-                    lookup(&name).map(|uid| Account { name, uid })
+                    let uid = lookup(&name).ok()?;
+                    check
+                        .is_none_or(|check| check(&name, peer))
+                        .then_some(Account { name, uid })
                 })
                 .await
-                .ok()?
-                .ok()?;
+                .ok()??;
+                let composite = factor == FirstFactor::Composite;
                 (composite || !self.composite_uids.contains(&account.uid)).then_some(account)
             })
             .await
@@ -270,6 +285,7 @@ impl Registry {
             registry: self,
             lookup,
             composite_uids,
+            account_check: None,
         })
     }
 
@@ -302,7 +318,7 @@ impl Registry {
         &self,
         authorization: Option<&str>,
         conn: &ConnInfo,
-        resolve: impl AsyncFnOnce(String, bool) -> Option<U>,
+        resolve: impl AsyncFnOnce(String, FirstFactor) -> Option<U>,
     ) -> Verdict<U> {
         let Some(creds) = parse_authorization(authorization) else {
             return denied("malformed");
@@ -326,7 +342,7 @@ impl Registry {
         if !self.policy.permits(&user, composite) {
             return denied("policy");
         }
-        let Some(user) = resolve(user, composite).await else {
+        let Some(user) = resolve(user, factor).await else {
             return denied("policy");
         };
         // Account lookup may have blocked past the verified expiry.
@@ -648,6 +664,45 @@ mod tests {
             registry.verdict(Some(&header), &conn()).await,
             Verdict::Deny
         );
+    }
+
+    #[tokio::test]
+    async fn account_policy_covers_every_login_without_a_password() {
+        struct Any;
+        #[async_trait::async_trait]
+        impl AuthBackend for Any {
+            fn name(&self) -> &'static str {
+                "any"
+            }
+            fn supports(&self, _: &Credentials) -> bool {
+                true
+            }
+            async fn authenticate(&self, _: &ConnInfo, _: &Credentials) -> Verdict {
+                Verdict::Allow {
+                    user: "alice".into(),
+                    expires_at: None,
+                }
+            }
+        }
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = bearer_header(&pubkey::sign_token(&key, "alice", &[0; 32], 42));
+        let jwt = bearer_header("a.b.c");
+        let password = basic_header("alice", "pw");
+        // Refuse by origin, so the check must receive the real peer.
+        let checks: [fn(&str, IpAddr) -> bool; 2] = [
+            |user, peer| user == "alice" && peer.is_loopback(),
+            |_, peer| !peer.is_loopback(),
+        ];
+        for (check, allowed) in checks.into_iter().zip([true, false]) {
+            let registry = Registry::new(vec![Box::new(Any)], Duration::ZERO, Default::default())
+                .with_account_ids(|_| Ok(1000))
+                .unwrap()
+                .with_account_check(check);
+            for (header, allowed) in [(&key, allowed), (&jwt, allowed), (&password, true)] {
+                let verdict = registry.verdict(Some(header), &conn()).await;
+                assert_eq!(matches!(verdict, Verdict::Allow { .. }), allowed);
+            }
+        }
     }
 
     #[test]

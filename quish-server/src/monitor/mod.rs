@@ -4,6 +4,7 @@
 
 mod control;
 mod identity;
+mod login;
 mod sessions;
 mod signing;
 
@@ -23,6 +24,7 @@ use crate::ipc;
 use control::serve_control;
 use identity::{build_registry, host_identity};
 pub(crate) use identity::{generate_identity, provision};
+pub(crate) use login::run_login_helper;
 pub(crate) use sessions::supervise_child;
 use signing::spawn_sign_thread;
 
@@ -101,8 +103,8 @@ pub fn run(cfg: Config) -> Result<()> {
         info!(pid = worker.id(), "worker started");
 
         let mut worker = worker;
-        // PAM guards stay on the thread that opened them. Returning from the
-        // control loop (including send/recv errors) drops every session sender.
+        // Returning from the control loop (including send/recv errors) drops every
+        // session sender. Each login helper then ends its session and closes PAM.
         // Drain even supervisors already detached by a Close or Terminate.
         let sessions = tokio::task::LocalSet::new();
         let pid = process::Pid::from_child(&worker);

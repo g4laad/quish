@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -144,73 +145,61 @@ pub(crate) async fn supervise_child(
     .await?
 }
 
-/// Spawn an interactive shell for `user` on a fresh PTY. Returns the child (for
-/// reaping) and the PTY master (its fd is passed to the worker).
-///
-/// `pam_env` (when `Some`) is the serialized PAM environment from the open
-/// session (see `ipc::encode_pam_env`); it is handed to the session helper via
-/// `ENV_SESS_PAM_ENV`. Always `None` in no-PAM builds.
-pub(super) fn spawn_shell(
-    user: &User,
-    term: &str,
-    pam_env: Option<&str>,
-) -> Result<(Child, [OwnedFd; 1])> {
-    let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY).context("posix_openpt")?;
-    grantpt(&master).context("grantpt")?;
-    unlockpt(&master).context("unlockpt")?;
-    let slave_path = ptsname_r(&master).context("ptsname")?;
-
-    let s0 = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&slave_path)
-        .context("open pts")?;
-    let s1 = s0.try_clone()?;
-    let s2 = s0.try_clone()?;
-
-    let mut cmd = session_command(user);
-    cmd.env(ipc::ENV_SESS_TERM, term)
-        .env(ipc::ENV_SESS_TTY, &slave_path)
-        .stdin(Stdio::from(s0))
-        .stdout(Stdio::from(s1))
-        .stderr(Stdio::from(s2));
-    if let Some(env) = pam_env {
-        cmd.env(ipc::ENV_SESS_PAM_ENV, env);
-    }
-    let child = cmd.spawn().context("spawn shell session")?;
-    Ok((child, [master.into()]))
+/// What a login session runs.
+pub(super) enum Program {
+    Shell { term: String },
+    Exec { command: String },
 }
 
-/// Spawn `command` for `user` with piped stdio. Returns the child and the three
-/// pipe fds (stdin, stdout, stderr) passed to the worker.
-///
-/// `pam_env` (when `Some`) is the serialized PAM environment from the open
-/// session (see `ipc::encode_pam_env`); it is handed to the session helper via
-/// `ENV_SESS_PAM_ENV`. Always `None` in no-PAM builds.
-pub(super) fn spawn_exec(
-    user: &User,
-    command: &str,
-    pam_env: Option<&str>,
-) -> Result<(Child, [OwnedFd; 3])> {
-    let mut cmd = session_command(user);
-    cmd.env(ipc::ENV_SESS_COMMAND, command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(env) = pam_env {
-        cmd.env(ipc::ENV_SESS_PAM_ENV, env);
+/// Both ends of a login session's standard streams.
+pub(super) struct Streams {
+    pub child: [OwnedFd; 3],
+    /// PTY slave path for a shell to acquire as its controlling terminal.
+    pub tty: Option<String>,
+    /// PTY master, or the stdin, stdout and stderr pipe ends, for the worker.
+    pub worker: Vec<OwnedFd>,
+}
+
+impl Program {
+    pub(super) fn streams(&self) -> Result<Streams> {
+        match self {
+            Self::Shell { .. } => {
+                let master =
+                    posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY).context("posix_openpt")?;
+                grantpt(&master).context("grantpt")?;
+                unlockpt(&master).context("unlockpt")?;
+                let path = ptsname_r(&master).context("ptsname")?;
+                let slave: OwnedFd = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(OFlag::O_NOCTTY.bits())
+                    .open(&path)
+                    .context("open pts")?
+                    .into();
+                Ok(Streams {
+                    child: [slave.try_clone()?, slave.try_clone()?, slave],
+                    tty: Some(path),
+                    worker: vec![master.into()],
+                })
+            }
+            Self::Exec { .. } => {
+                let (stdin, input) = io::pipe()?;
+                let (output, stdout) = io::pipe()?;
+                let (errors, stderr) = io::pipe()?;
+                Ok(Streams {
+                    child: [stdin.into(), stdout.into(), stderr.into()],
+                    tty: None,
+                    worker: vec![input.into(), output.into(), errors.into()],
+                })
+            }
+        }
     }
-    let mut child = cmd.spawn().context("spawn exec session")?;
-    let i = child.stdin.take().context("no stdin")?;
-    let o = child.stdout.take().context("no stdout")?;
-    let e = child.stderr.take().context("no stderr")?;
-    Ok((child, [i.into(), o.into(), e.into()]))
 }
 
 /// Spawn a transfer helper for `user` that opens `path` (as the user) and copies
 /// it to its stdout. Only stdout is piped; the helper never reads stdin. Returns
 /// the child (for reaping) and the stdout read fd passed to the worker.
-pub(super) fn spawn_transfer(user: &User, path: &str) -> Result<(Child, [OwnedFd; 1])> {
+pub(super) fn spawn_transfer(user: &User, path: &str) -> Result<(Child, Vec<OwnedFd>)> {
     let mut child = session_command(user)
         .env(ipc::ENV_SESS_TRANSFER_PATH, path)
         .stdin(Stdio::null())
@@ -218,11 +207,11 @@ pub(super) fn spawn_transfer(user: &User, path: &str) -> Result<(Child, [OwnedFd
         .spawn()
         .context("spawn transfer session")?;
     let o = child.stdout.take().context("no stdout")?;
-    Ok((child, [o.into()]))
+    Ok((child, vec![o.into()]))
 }
 
 /// Spawn a mkdir helper for `user` with no worker-facing pipes.
-pub(super) fn spawn_mkdir(user: &User, path: &str, mode: u32) -> Result<(Child, [OwnedFd; 0])> {
+pub(super) fn spawn_mkdir(user: &User, path: &str, mode: u32) -> Result<(Child, Vec<OwnedFd>)> {
     let child = session_command(user)
         .env(ipc::ENV_SESS_MKDIR_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
@@ -230,7 +219,7 @@ pub(super) fn spawn_mkdir(user: &User, path: &str, mode: u32) -> Result<(Child, 
         .stdout(Stdio::null())
         .spawn()
         .context("spawn mkdir session")?;
-    Ok((child, []))
+    Ok((child, Vec::new()))
 }
 
 /// Spawn an upload helper; stdin carries framed chunks and a counted commit.
@@ -238,7 +227,7 @@ pub(super) fn spawn_transfer_write(
     user: &User,
     path: &str,
     mode: u32,
-) -> Result<(Child, [OwnedFd; 1])> {
+) -> Result<(Child, Vec<OwnedFd>)> {
     let mut child = session_command(user)
         .env(ipc::ENV_SESS_TRANSFER_WRITE_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
@@ -247,12 +236,16 @@ pub(super) fn spawn_transfer_write(
         .spawn()
         .context("spawn upload transfer session")?;
     let i = child.stdin.take().context("no stdin")?;
-    Ok((child, [i.into()]))
+    Ok((child, vec![i.into()]))
 }
 
-/// Base `--internal-run-session` command for `user` (identity envs common to
-/// shell and exec).
-fn session_command(u: &User) -> Command {
+/// `--internal-run-session` command for `user`, without a program.
+fn session_command(user: &User) -> Command {
+    helper_command("--internal-run-session", user)
+}
+
+/// Re-exec this binary as root with the identity to drop to.
+pub(super) fn helper_command(mode: &str, u: &User) -> Command {
     let shell = if u.shell.as_os_str().is_empty() {
         "/bin/sh".to_string()
     } else {
@@ -260,7 +253,7 @@ fn session_command(u: &User) -> Command {
     };
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = Command::new(exe);
-    cmd.arg("--internal-run-session")
+    cmd.arg(mode)
         .env(ipc::ENV_SESS_UID, u.uid.as_raw().to_string())
         .env(ipc::ENV_SESS_GID, u.gid.as_raw().to_string())
         .env(ipc::ENV_SESS_USER, &u.name)
