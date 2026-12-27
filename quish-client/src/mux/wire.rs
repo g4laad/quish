@@ -42,10 +42,21 @@ pub(super) struct Status {
     pub draining: bool,
 }
 
-pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-    let body = postcard::to_stdvec(&(VERSION, value))?;
+/// The big-endian length before a frame.
+pub(super) fn prefix(body: &[u8]) -> Result<[u8; 4]> {
     ensure!(body.len() <= MAX, "local frame too large");
-    Ok(body)
+    Ok((body.len() as u32).to_be_bytes())
+}
+
+/// Check a received prefix before allocating for the frame.
+pub(super) fn frame_len(prefix: [u8; 4], cap: usize) -> Result<usize> {
+    let len = u32::from_be_bytes(prefix) as usize;
+    ensure!(len <= cap, "invalid local frame length");
+    Ok(len)
+}
+
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    Ok(postcard::to_stdvec(&(VERSION, value))?)
 }
 pub(super) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     let ((version, value), rest): ((u8, T), _) = postcard::take_from_bytes(body)?;
@@ -59,8 +70,7 @@ pub(super) async fn send(socket: &mut UnixStream, value: &impl Serialize) -> Res
     write(socket, &encode(value)?).await
 }
 pub(super) async fn write(socket: &mut UnixStream, body: &[u8]) -> Result<()> {
-    ensure!(body.len() <= MAX, "local frame too large");
-    socket.write_u32(body.len() as u32).await?;
+    socket.write_all(&prefix(body)?).await?;
     socket.write_all(body).await?;
     Ok(())
 }
@@ -72,8 +82,9 @@ pub(super) async fn recv_bounded<T: DeserializeOwned>(
     socket: &mut UnixStream,
     cap: usize,
 ) -> Result<T> {
-    let len = socket.read_u32().await? as usize;
-    ensure!((2..=cap).contains(&len), "invalid local frame length");
+    let mut prefix = [0; 4];
+    socket.read_exact(&mut prefix).await?;
+    let len = frame_len(prefix, cap)?;
     let mut body = Zeroizing::new(Vec::new());
     let n = socket.take(len as u64).read_to_end(&mut body).await?;
     ensure!(n == len, "truncated local frame");

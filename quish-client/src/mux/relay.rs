@@ -30,8 +30,9 @@ pub(crate) struct Shared {
     closed: watch::Receiver<bool>,
 }
 
+/// The master's answer to a `ChannelOpen`, after `wire::Reply` let the socket in.
 #[derive(Serialize, Deserialize)]
-enum Reply {
+enum OpenReply {
     Opened {
         upload_end: bool,
         exec_stdin_eof: bool,
@@ -69,19 +70,19 @@ impl Shared {
         let mut stream = (self.dial)().await?;
         let reply = async {
             stream.write_all(&request).await?;
-            receive::<Reply>(&mut stream).await
+            receive::<OpenReply>(&mut stream).await
         }
         .await
         .context("master lost during channel open; outcome unknown")?;
         match reply {
-            Reply::Unknown => bail!("sending ChannelOpen; outcome unknown"),
-            Reply::Rejected { expired, message } => {
+            OpenReply::Unknown => bail!("sending ChannelOpen; outcome unknown"),
+            OpenReply::Rejected { expired, message } => {
                 if expired {
                     self.admission.expire();
                 }
                 bail!("channel open rejected: {message}");
             }
-            Reply::Opened {
+            OpenReply::Opened {
                 upload_end,
                 exec_stdin_eof,
             } => {
@@ -151,9 +152,9 @@ pub(super) async fn serve(
             // Expiry can race a send failure. Stop further admission without
             // replacing a possibly ambiguous outcome with a rejection.
             let reply = if error.is::<crate::connection::OpenOutcomeUnknown>() {
-                Reply::Unknown
+                OpenReply::Unknown
             } else {
-                Reply::Rejected {
+                OpenReply::Rejected {
                     expired: conn.admission().is_expired(),
                     message: error.to_string(),
                 }
@@ -162,7 +163,7 @@ pub(super) async fn serve(
             return Ok(());
         }
     };
-    let reply = Reply::Opened {
+    let reply = OpenReply::Opened {
         upload_end: caps.upload_end,
         exec_stdin_eof: caps.exec_stdin_eof,
     };

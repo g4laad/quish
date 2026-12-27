@@ -111,17 +111,15 @@ fn private_socket() -> Result<Socket> {
     Ok(Socket::from(std::io::stdin().as_fd().try_clone_to_owned()?))
 }
 fn read(socket: &mut Socket) -> Result<Zeroizing<Vec<u8>>> {
-    let mut size = [0; 4];
-    socket.read_exact(&mut size)?;
-    let len = u32::from_be_bytes(size) as usize;
-    ensure!(len <= wire::MAX, "invalid bootstrap frame");
-    let mut body = Zeroizing::new(vec![0; len]);
+    let mut prefix = [0; 4];
+    socket.read_exact(&mut prefix)?;
+    let mut body = Zeroizing::new(vec![0; wire::frame_len(prefix, wire::MAX)?]);
     socket.read_exact(&mut body)?;
     Ok(body)
 }
 fn write(socket: &mut Socket, message: &Prompt) -> Result<()> {
     let body = wire::encode(message)?;
-    socket.write_all(&(body.len() as u32).to_be_bytes())?;
+    socket.write_all(&wire::prefix(&body)?)?;
     socket.write_all(&body)?;
     Ok(())
 }
