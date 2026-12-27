@@ -164,8 +164,8 @@ impl Program {
     pub(super) fn streams(&self, uid: u32) -> Result<Streams> {
         match self {
             Self::Shell { .. } => {
-                let master =
-                    posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY).context("posix_openpt")?;
+                let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC)
+                    .context("posix_openpt")?;
                 grantpt(&master).context("grantpt")?;
                 unlockpt(&master).context("unlockpt")?;
                 let path = ptsname_r(&master).context("ptsname")?;
