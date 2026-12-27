@@ -18,6 +18,10 @@ Keep a second way in, such as a console, and test a fresh login, shell and `quis
 - **`deny_users` now matches the user ID.** Every login name that shares a denied user's UID is refused too.
 
 - **Repeated wrong one-time codes now pause an account.** The fifth in a row after a correct password or key refuses further codes for 30 seconds, doubling to at most 15 minutes. Check unattended jobs that set `QUISH_TOTP`.
+- **Accounts without a working shell are refused**, as in OpenSSH. A login shell that is missing or not executable blocks the login. One that runs no commands, such as `/usr/sbin/nologin`, now also blocks `quish cp`, but not port forwards.
+- **Builds without PAM now refuse locked accounts**, whose password in `/etc/shadow` starts with `!`. `useradd` creates accounts like this, and many systems ship root like this. For each account that only uses keys, run `usermod -p '*' USER` before upgrading.
+- **Only root can log in while `/etc/nologin` exists**, if the PAM policy contains `account required pam_nologin.so`. The shipped policy now does. Package upgrades may keep your existing `/etc/pam.d/quish`, so add the line there.
+- **Background jobs now survive when their shell or command exits**, as in OpenSSH. They still end if the connection is lost. Check scripts that relied on the server to clean up.
 - **Client: `-L` and `-R` now also open a shell or run the command**, as in OpenSSH. They used to replace it, so `quish prod uptime` never ran `uptime` if the host had a configured forward. Add `-N` to scripts and services that only forward ports.
 
 The server log gives the reason for each PAM or `authorized_keys` refusal; clients see only a generic failure.
