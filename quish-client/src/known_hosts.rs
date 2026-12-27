@@ -106,6 +106,16 @@ pub(crate) enum Action {
         #[arg(value_parser = fingerprint)]
         new_sha256: String,
     },
+    /// Undo a rotation, for example with a mistyped replacement. Only the old pin
+    /// remains. Not available once that has expired.
+    Cancel {
+        #[arg(value_parser = host_key, value_name = "HOST:PORT")]
+        host: String,
+        #[arg(value_parser = fingerprint)]
+        old_sha256: String,
+        #[arg(value_parser = fingerprint)]
+        new_sha256: String,
+    },
     /// Remove a decommissioned host. Not available during rotation.
     Remove {
         #[arg(value_parser = host_key, value_name = "HOST:PORT")]
@@ -174,17 +184,25 @@ impl Action {
                 old_sha256,
                 new_sha256,
             } => update(path, &host, |pins| {
-                let pins = pins.context("no pin for this host and port")?;
-                let rotation = pins.rotation.context("no rotation in progress")?;
-                ensure!(
-                    pins.current.digest == old_sha256 && rotation.replacement.digest == new_sha256,
-                    "fingerprints do not match this rotation"
-                );
+                let (_, rotation) = matching_rotation(pins, &old_sha256, &new_sha256)?;
                 ensure!(
                     rotation.verified,
                     "a fresh successful login with the replacement certificate is required"
                 );
                 Ok(Change::Write(Pins::single(rotation.replacement)))
+            }),
+            Self::Cancel {
+                host,
+                old_sha256,
+                new_sha256,
+            } => update(path, &host, |pins| {
+                let (current, rotation) = matching_rotation(pins, &old_sha256, &new_sha256)?;
+                // Never bring a pin back that the deadline has already ended.
+                ensure!(
+                    UNIX_EPOCH.elapsed()?.as_secs() < rotation.expires,
+                    "the old pin has expired; only the replacement can be used"
+                );
+                Ok(Change::Write(Pins::single(current)))
             }),
             Self::Remove { host } => update(path, &host, |pins| {
                 let Some(pins) = pins else {
@@ -392,6 +410,17 @@ fn lookup(contents: &str, host: &str) -> Result<Option<(usize, Pins)>> {
         }
     }
     Ok(found)
+}
+
+/// The current pin and its rotation, if they are exactly what the user named.
+fn matching_rotation(pins: Option<Pins>, old: &str, new: &str) -> Result<(Pin, Rotation)> {
+    let pins = pins.context("no pin for this host and port")?;
+    let rotation = pins.rotation.context("no rotation in progress")?;
+    ensure!(
+        pins.current.digest == old && rotation.replacement.digest == new,
+        "fingerprints do not match this rotation"
+    );
+    Ok((pins.current, rotation))
 }
 
 enum Change {

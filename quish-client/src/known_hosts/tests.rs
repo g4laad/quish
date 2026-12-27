@@ -267,6 +267,43 @@ fn retire_requires_this_rotation_and_a_fresh_login_to_the_new_certificate() {
 }
 
 #[test]
+fn cancel_restores_only_the_named_and_still_valid_old_pin() {
+    let dir = private_dir();
+    let path = dir.path().join("known_hosts");
+    let old = cert_fingerprint(OLD);
+    let typo = cert_fingerprint(b"typo");
+    let cancel = ["cancel", HOST, old.as_str(), typo.as_str()];
+    seed(&path, format!("{HOST} p384:{old}\nother:4433 {typo}\n"));
+    assert!(command(&path, &cancel).is_err());
+    command(
+        &path,
+        &["rotate", HOST, &old, &typo, "--window-secs", "300"],
+    )
+    .unwrap();
+    for (host, from, to) in [
+        (HOST, &typo, &old),
+        (HOST, &old, &old),
+        (HOST, &typo, &typo),
+        ("other:4433", &old, &typo),
+    ] {
+        assert!(command(&path, &["cancel", host, from, to]).is_err());
+    }
+    command(&path, &cancel).unwrap();
+    assert_eq!(
+        read(&path).unwrap(),
+        format!("other:4433 {typo}\n{HOST} p384:{old}\n")
+    );
+    // The right digest can now be staged.
+    let new = cert_fingerprint(NEW);
+    command(&path, &["rotate", HOST, &old, &new, "--window-secs", "300"]).unwrap();
+
+    let expired = format!("{HOST} rotate {old} {typo} 1000000000 12 pending\n");
+    seed(&path, &expired);
+    assert!(command(&path, &cancel).is_err());
+    assert_eq!(read(&path).unwrap(), expired);
+}
+
+#[test]
 fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
     use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384, ML_DSA_65};
     let dir = private_dir();

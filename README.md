@@ -276,7 +276,10 @@ The overlap is 1–604800 seconds. Only the new pin works after the deadline;
 retirement requires a successful fresh login with it. `known-hosts list` shows
 the old and new pins, start (Unix nanoseconds), expiry (Unix seconds), and
 `pending` or `verified` login status. Roll back only to a
-still-trusted, uncompromised pair during overlap. On unexpected changes, stop
+still-trusted, uncompromised pair during overlap. To undo a rotation, such as one
+with a mistyped digest, run `quish known-hosts cancel example.org:4433 "$OLD" "$NEW"`
+with both digests from the list before the old pin expires. Only that pin then
+remains, and you can start again. On unexpected changes, stop
 and verify the deployment through the management channel. Never clear trust to
 accept a replacement. User keys and account policy are independent of rotation.
 
