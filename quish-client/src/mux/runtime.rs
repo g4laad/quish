@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use super::RETRY;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{
     self, AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Stat,
@@ -152,10 +153,15 @@ impl Runtime {
         };
         // Connect to the checked inode, never a path that could have turned
         // into a symlink. Only ECONNREFUSED establishes a stale socket.
-        let stream = match UnixStream::connect(proc_fd(&inode)).await {
-            Ok(stream) => stream,
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused => return Ok(None),
-            Err(e) => return Err(e).context("connecting to master"),
+        let stream = loop {
+            match UnixStream::connect(proc_fd(&inode)).await {
+                Ok(stream) => break stream,
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => return Ok(None),
+                // More commands are waiting than its queue holds, for example
+                // while it logs in. Every caller limits how long it waits.
+                Err(e) if e.kind() == ErrorKind::WouldBlock => tokio::time::sleep(RETRY).await,
+                Err(e) => return Err(e).context("connecting to master"),
+            }
         };
         verify_peer(&stream, geteuid().as_raw())?;
         Ok(Some(stream))
@@ -421,6 +427,26 @@ mod tests {
         assert!(runtime.connect(ID).await.is_err());
         assert!(bind().is_err());
         assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_full_accept_queue_delays_commands_instead_of_failing_them() {
+        let (_root, runtime, path) = setup();
+        let master = bind(&runtime);
+        let mut waiting = Vec::new();
+        let full = loop {
+            match UnixStream::connect(&path).await {
+                Ok(stream) => waiting.push(stream),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full.kind(), ErrorKind::WouldBlock);
+        let mut late = std::pin::pin!(runtime.connect(ID));
+        assert!(futures_util::poll!(&mut late).is_pending());
+        master.accept().await.unwrap();
+        let deadline = std::time::Duration::from_secs(5);
+        let late = tokio::time::timeout(deadline, late).await.unwrap();
+        assert!(late.unwrap().is_some());
     }
 
     #[tokio::test]
