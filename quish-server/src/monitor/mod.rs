@@ -2,6 +2,7 @@
 //! proxy so it never reaches the worker), the auth registry (PAM + pubkey), and
 //! session spawning. Re-execs the worker and serves its control + signing RPCs.
 
+mod attempts;
 mod control;
 mod identity;
 mod login;

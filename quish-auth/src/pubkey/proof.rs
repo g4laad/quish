@@ -27,7 +27,7 @@ enum ProofSignature {
 }
 
 pub struct Proof {
-    pub(super) username: String,
+    pub(crate) username: String,
     pub(super) timestamp: u64,
     pub(super) key: KeyData,
     signature: ProofSignature,

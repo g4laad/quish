@@ -12,10 +12,11 @@ use nix::unistd::{Pid, Uid, User};
 use quish_auth::{Account, AccountRegistry, ChallengeResponse, ConnInfo, Verdict};
 use rustix::process;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{Id, JoinSet};
+use tokio::task::JoinSet;
 use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
 use tracing::{info, warn};
 
+use super::attempts::{Attempts, Event};
 use super::login::{self, Opening, Start};
 use super::sessions::{
     Program, observe_exit, spawn_mkdir, spawn_transfer, spawn_transfer_write, supervise_child,
@@ -106,22 +107,19 @@ async fn control_loop(
     mut st: State,
     lifetime: Duration,
 ) -> Result<()> {
-    let mut auth = JoinSet::<(u64, u64, IpAddr, Verdict<Account>)>::new();
-    let mut active = HashMap::<u64, Id>::new();
+    let mut auth = Attempts::default();
     let mut waits = JoinSet::new();
     let mut opening = JoinSet::<(Pending, bool)>::new();
     // Keep one receive alive across completions. Never cancel a partial read.
     let mut read = std::pin::pin!(ipc::ctrl_recv::<ipc::Packet<Request>>(&sock));
     loop {
         let (id, req) = tokio::select! {
-            Some(result) = auth.join_next_with_id() => {
-                let (task, (id, conn_id, peer, verdict)) = result?;
-                // Close withdraws the right to commit, including for a verdict
-                // already ready but not yet collected from the JoinSet.
-                let response = if active.remove(&conn_id) == Some(task) {
-                    st.finish_auth(conn_id, peer, verdict, lifetime)
-                } else {
-                    Response::Denied
+            event = auth.next() => {
+                let (id, response) = match event? {
+                    Event::Finished { rpc, conn_id, peer, verdict: Some(verdict) } => {
+                        (rpc, st.finish_auth(conn_id, peer, verdict, lifetime))
+                    }
+                    Event::Finished { rpc, .. } | Event::Stuck { rpc } => (rpc, Response::Denied),
                 };
                 reply(&sock, id, response).await?;
                 continue;
@@ -158,7 +156,7 @@ async fn control_loop(
                 challenge_answer,
             } => {
                 // Never queue a second login behind authentication.
-                if active.contains_key(&conn_id)
+                if auth.is_active(conn_id)
                     || st.logins.contains_key(&conn_id)
                     || st.is_closed(conn_id)
                 {
@@ -187,17 +185,17 @@ async fn control_loop(
                     reply(&sock, id, Response::Denied).await?;
                     continue;
                 }
-                if auth.len() >= ipc::AUTH_LIMIT {
+                let user = quish_auth::claimed_user(authorization.as_deref());
+                if !auth.has_capacity(user.as_deref()) {
                     tracing::debug!(failure_category = "capacity", "authentication denied");
                     reply(&sock, id, Response::Denied).await?;
                     continue;
                 }
                 let registry = registry.clone();
-                let task = auth.spawn(async move {
-                    let verdict = registry.verdict(authorization.as_deref(), &conn).await;
-                    (id, conn_id, conn.peer_addr.ip(), verdict)
+                let peer = conn.peer_addr.ip();
+                auth.start(id, conn_id, peer, user, async move {
+                    registry.verdict(authorization.as_deref(), &conn).await
                 });
-                active.insert(conn_id, task.id());
             }
             Request::Admit { grant } => {
                 let response = match st.login(grant) {
@@ -240,7 +238,7 @@ async fn control_loop(
                 reply(&sock, id, Response::Closed).await?;
             }
             Request::Close { conn_id } => {
-                active.remove(&conn_id);
+                auth.close(conn_id);
                 st.close(conn_id);
                 reply(&sock, id, Response::Closed).await?;
             }

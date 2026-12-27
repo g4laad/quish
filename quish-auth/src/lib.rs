@@ -407,6 +407,17 @@ fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
     }
 }
 
+/// The local name that credentials claim, before anything is verified. `None`
+/// for malformed credentials and for bearer tokens, whose name is a signed claim.
+pub fn claimed_user(authorization: Option<&str>) -> Option<String> {
+    match parse_authorization(authorization)? {
+        Credentials::Password { username, .. } => Some(username),
+        Credentials::SignedToken(token) => Some(token.username),
+        Credentials::Proof(proof) => Some(proof.username.clone()),
+        Credentials::Jwt(_) => None,
+    }
+}
+
 /// Build an `Authorization: Basic ...` value (client side).
 pub fn basic_header(username: &str, password: &str) -> String {
     const PREFIX: &str = "Basic ";
