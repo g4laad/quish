@@ -60,6 +60,8 @@ async fn challenge(incoming: quinn::Incoming, question: &str) -> anyhow::Result<
         .await?;
     while let Some(request) = requests.accept().await? {
         let (_, mut stream) = request.resolve_request().await?;
+        // Dropping an unread request would reset the client's side of it.
+        while stream.recv_data().await?.is_some() {}
         let challenge = quish_proto::Challenge {
             token: "token".into(),
             prompts: vec![quish_proto::Prompt {
