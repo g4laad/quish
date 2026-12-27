@@ -57,10 +57,12 @@ impl Driver {
         }
         let endpoint = connect::endpoint(host.clone())?;
         let started = std::time::Instant::now();
-        let transport = endpoint
+        let connecting = endpoint
             .connect(addr, &target.host)
-            .context("starting connection")?
+            .context("starting connection")?;
+        let transport = tokio::time::timeout(connect::HANDSHAKE_TIMEOUT, connecting)
             .await
+            .unwrap_or(Err(quinn::ConnectionError::TimedOut))
             .inspect_err(|_| {
                 tracing::debug!(failure_category = "transport", "QUIC handshake failed")
             })

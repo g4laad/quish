@@ -46,7 +46,8 @@ positive number of seconds. Verified OIDC token expiry can shorten this window;
 keep-alives cannot extend it. Existing channels finish normally, then the
 connection closes. A recursive copy or forward that needs another channel
 after expiry can fail (HTTP 410 while draining). Nothing is replayed: start
-a fresh invocation to log in again.
+a fresh invocation to log in again. A connection survives a network outage of
+up to two minutes.
 
 For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
 piped input ends when both peers support `exec-stdin-eof`. If a signal cannot

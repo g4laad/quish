@@ -3,7 +3,7 @@
 //! An explicit certificate pin takes precedence over Web PKI. Only a host
 //! without a pin can use Web PKI or interactive trust on first use.
 
-use std::{fs, io::Write, sync::Arc};
+use std::{fs, io::Write, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use rustls::{
@@ -14,6 +14,13 @@ use rustls::{
 };
 
 use crate::known_hosts::Host;
+
+/// How long a session outlives a lost network. The shorter side wins, so this
+/// matches the server.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an unreachable server may take to answer. Quinn itself would only
+/// give up after `IDLE_TIMEOUT`.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn client_tls(
     host: Arc<Host>,
@@ -35,10 +42,11 @@ pub(crate) fn endpoint(host: Arc<Host>) -> Result<quinn::Endpoint> {
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .context("quinn rustls client config")?;
 
-    // Keep-alive under the server's idle timeout so an idle interactive shell
-    // (no keystrokes) isn't reaped as a dead connection.
+    // Keep-alive under the idle timeout so an idle interactive shell (no
+    // keystrokes) isn't reaped as a dead connection.
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic));
     client_config.transport_config(Arc::new(transport));
 
