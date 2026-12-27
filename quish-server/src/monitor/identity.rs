@@ -273,13 +273,17 @@ fn check_owner_only_writes(path: &Path, home: &Path, uid: u32) -> Result<()> {
 /// Treat a missing, malformed or unsafe enrollment as an authentication failure.
 fn per_user_totp_secret(user: &str) -> Option<Secret> {
     let u = User::from_name(user).ok()??;
+    read_totp_secret(&u.dir.join(".config/quish/totp"), u.uid.as_raw())
+}
+
+fn read_totp_secret(path: &Path, uid: u32) -> Option<Secret> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(u.dir.join(".config/quish/totp"))
+        .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || ![0, u.uid.as_raw()].contains(&meta.uid()) {
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || ![0, uid].contains(&meta.uid()) {
         return None;
     }
     let mut text = String::new();
@@ -395,6 +399,33 @@ mod tests {
         fs::remove_file(&config).unwrap();
         std::os::unix::fs::symlink(&target, &config).unwrap();
         assert!(check().is_err());
+    }
+
+    #[test]
+    fn totp_enrollment_must_be_a_small_private_file_of_the_user() {
+        let dir = private_dir();
+        let path = dir.path().join("totp");
+        let uid = nix::unistd::geteuid().as_raw();
+        let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let read = || read_totp_secret(&path, uid).is_some();
+        assert!(!read(), "missing file");
+        const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        fs::write(&path, SECRET).unwrap();
+        for (bits, accepted) in [(0o600, true), (0o400, true), (0o640, false), (0o602, false)] {
+            mode(bits);
+            assert_eq!(read(), accepted, "{bits:o}");
+        }
+        mode(0o600);
+        if uid != 0 {
+            assert!(read_totp_secret(&path, uid + 1).is_none());
+        }
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_totp_secret(&link, uid).is_none());
+        fs::write(&path, format!("{SECRET}{}", " ".repeat(1024))).unwrap();
+        assert!(!read(), "oversized file");
+        fs::write(&path, "not base32!").unwrap();
+        assert!(!read());
     }
 
     #[test]
