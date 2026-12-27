@@ -19,7 +19,7 @@ use crate::worker::MonitorClient;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 pub(crate) use forward::ForwardManager;
-use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder};
+use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder, Signal};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -164,7 +164,7 @@ pub(crate) async fn serve(
 /// Dropping the last signal sender cancels the independent supervisor. Keeping
 /// it here (not in the input pump) makes a clean request FIN just stdin EOF.
 pub(crate) struct Session {
-    pub signals: mpsc::Sender<quish_proto::Signal>,
+    pub signals: mpsc::Sender<Signal>,
     pub collect: Option<oneshot::Sender<()>>,
     pub exit: tokio::task::JoinHandle<Result<i32>>,
 }
@@ -351,7 +351,7 @@ async fn with_frames<T, O>(reader: FrameReader, run: impl FnOnce(Frames) -> T) -
 where
     T: Future<Output = Result<O>>,
 {
-    supervise_frames(|tx| read_frames(reader, tx, None), run).await
+    supervise_frames(|tx| read_frames(reader, tx, None, None), run).await
 }
 
 // A full queue prevents the reader from observing RESET_STREAM. h3-quinn
@@ -359,6 +359,7 @@ where
 // an empty Data frame while input stays blocked. Never time out a healthy peer.
 async fn with_stall_signal<T, O>(
     reader: FrameReader,
+    signals: Option<mpsc::Sender<Signal>>,
     run: impl FnOnce(Frames, Arc<Notify>) -> T,
 ) -> Result<O>
 where
@@ -367,18 +368,22 @@ where
     let blocked = Arc::new(Notify::new());
     let reader_signal = blocked.clone();
     supervise_frames(
-        |tx| read_frames(reader, tx, Some(reader_signal)),
+        |tx| read_frames(reader, tx, Some(reader_signal), signals),
         |frames| run(frames, blocked),
     )
     .await
 }
 
+/// With `signals`, interrupts skip the input queue: a command that ignores its
+/// stdin must still receive them. While that queue is full they stay unread, and
+/// the empty Data frames tell the client so.
 async fn with_terminal<T: Future<Output = Result<i32>>>(
     reader: FrameReader,
     output: &Mutex<&mut SendHalf>,
+    signals: Option<mpsc::Sender<Signal>>,
     run: impl FnOnce(Frames) -> T,
 ) -> Result<i32> {
-    with_stall_signal(reader, |frames, blocked| async move {
+    with_stall_signal(reader, signals, |frames, blocked| async move {
         let probe = async {
             loop {
                 blocked.notified().await;
@@ -437,9 +442,14 @@ async fn read_frames(
     mut reader: FrameReader,
     tx: mpsc::Sender<Option<ChannelMessage>>,
     blocked: Option<Arc<Notify>>,
+    signals: Option<mpsc::Sender<Signal>>,
 ) -> Result<()> {
     while let Some(body) = reader.next_frame().await? {
         let msg = quish_proto::decode::<ChannelMessage>(&body)?;
+        if let (ChannelMessage::Signal(signal), Some(signals)) = (&msg, &signals) {
+            let _ = signals.send(*signal).await;
+            continue;
+        }
         let send = tx.send(Some(msg));
         tokio::pin!(send);
         let sent = if let Some(signal) = &blocked

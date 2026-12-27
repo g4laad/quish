@@ -758,6 +758,52 @@ async fn interrupt_behind_blocked_stdin_ends_the_command() {
     .await;
 }
 
+/// Input that fits the server's queue must not delay a signal. The command
+/// survives the first one, and the client must not mistake that for a stall.
+#[tokio::test]
+#[ignore]
+async fn interrupts_overtake_queued_stdin() {
+    let server = DevServer::start("testuser");
+    let input = tempfile::NamedTempFile::new().unwrap();
+    input.as_file().set_len(300 << 10).unwrap();
+    let stdin = || std::fs::File::open(input.path()).unwrap().into();
+    let command = "n=0; trap 'n=$((n+1)); [ $n = 2 ] && exit 42' INT
+        echo $$; while :; do sleep 0.1; done";
+    for_each_connection(&server, command, stdin, async |mut child| {
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let pid = remote_pid(&mut stdout).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        interrupt(&child);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(child.try_wait().unwrap().is_none(), "disconnected");
+        interrupt(&child);
+        assert_eq!(child.wait().await.unwrap().code(), Some(42));
+        lifecycle::reaped(pid).await;
+    })
+    .await;
+}
+
+/// Input larger than the server's queue but small enough to be sent in full: the
+/// client's send succeeds, yet the server cannot read as far as the signal.
+#[tokio::test]
+#[ignore]
+async fn interrupt_behind_a_full_server_queue_ends_the_command() {
+    let server = DevServer::start("testuser");
+    let input = tempfile::NamedTempFile::new().unwrap();
+    input.as_file().set_len(1200 << 10).unwrap();
+    let stdin = || std::fs::File::open(input.path()).unwrap().into();
+    let command = "echo $$; exec sleep 600";
+    for_each_connection(&server, command, stdin, async |mut child| {
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let pid = remote_pid(&mut stdout).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        interrupt(&child);
+        assert_eq!(child.wait().await.unwrap().code(), Some(130));
+        lifecycle::reaped(pid).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn interrupt_reaches_the_command_while_local_output_is_blocked() {

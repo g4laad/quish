@@ -28,7 +28,7 @@ pub(super) async fn run(
             resize(input.get_ref(), cols, rows)?;
             let output = descriptor(input.get_ref().try_clone()?.into())?;
             let stream = tokio::sync::Mutex::new(send);
-            with_terminal(reader, &stream, |frames| async {
+            with_terminal(reader, &stream, None, |frames| async {
                 session
                     .complete(
                         Input::Master(input).pump(frames),
@@ -137,7 +137,7 @@ async fn local(
     });
 
     let stream = tokio::sync::Mutex::new(send);
-    with_terminal(reader, &stream, |frames| async {
+    with_terminal(reader, &stream, None, |frames| async {
         let input = Input::Portable {
             master: pair.master,
             writer: in_tx,

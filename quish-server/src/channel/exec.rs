@@ -11,7 +11,6 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
-use tokio::sync::mpsc;
 
 pub(super) async fn run(
     resources: Resources<'_>,
@@ -27,13 +26,9 @@ pub(super) async fn run(
         }
     };
     let stream = tokio::sync::Mutex::new(send);
-    with_terminal(reader, &stream, |frames| async {
-        let input = pump_input(
-            frames,
-            descriptor(stdin)?,
-            session.signals.clone(),
-            stdin_eof,
-        );
+    let signals = Some(session.signals.clone());
+    with_terminal(reader, &stream, signals, |frames| async {
+        let input = pump_input(frames, descriptor(stdin)?, stdin_eof);
         let output = drain_output(
             Output::Terminal(&stream),
             descriptor(stdout)?,
@@ -65,12 +60,7 @@ fn local(command: String) -> Result<(Session, [OwnedFd; 3])> {
     Ok((session, pipes))
 }
 
-async fn pump_input(
-    mut frames: Frames,
-    fd: RegisteredFd,
-    signals: mpsc::Sender<quish_proto::Signal>,
-    stdin_eof: bool,
-) -> Result<()> {
+async fn pump_input(mut frames: Frames, fd: RegisteredFd, stdin_eof: bool) -> Result<()> {
     let mut fd = Some(fd);
     let mut writable = true;
     while let Some(msg) = frames.recv().await? {
@@ -91,9 +81,6 @@ async fn pump_input(
                     }
                     writable = false;
                 }
-            }
-            ChannelMessage::Signal(s) => {
-                let _ = signals.send(s).await;
             }
             _ => {}
         }

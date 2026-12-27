@@ -14,7 +14,7 @@ use quish_proto::{ChannelMessage, ChannelOpen, Signal};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 use tokio::io::{stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use quish_client::{ChannelReader, ChannelWriter, Connection};
@@ -60,6 +60,9 @@ impl Drop for RawMode {
 
 /// How long an interrupt may wait behind blocked stdin data before we hang up.
 const SIGNAL_GRACE: Duration = Duration::from_secs(1);
+/// How long to hold back stdin after a sent interrupt. Covers `SIGNAL_GRACE` and
+/// at least one of the server's half-second stall reports after it.
+const SIGNAL_WATCH: Duration = Duration::from_secs(2);
 
 /// Send the opening frame, then pump the channel through `ExitStatus` and
 /// clean FIN. Only shell channels enable raw mode and SIGWINCH resize.
@@ -75,8 +78,10 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
     let mut readers = tokio::task::JoinSet::new();
     let (tx, frames) = mpsc::channel(64);
     readers.spawn(read_output(recv, tx));
+    let stalled = Notify::new();
     let input = Input {
         writer,
+        stalled: &stalled,
         stdin: Some(spawn_stdin(std::io::stdin())),
         winch: interactive
             .then(|| signal(SignalKind::window_change()).context("SIGWINCH handler"))
@@ -88,16 +93,21 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         biased;
         // Status + response FIN ends the session. Cancel any open stdin rather
         // than requiring the exited peer to accept another FIN.
-        code = write_output(frames) => code,
+        code = write_output(frames, &stalled) => code,
         code = input.pump() => code,
     }
 }
 
-async fn write_output(mut frames: mpsc::Receiver<Result<ChannelMessage>>) -> Result<i32> {
+async fn write_output(
+    mut frames: mpsc::Receiver<Result<ChannelMessage>>,
+    stalled: &Notify,
+) -> Result<i32> {
     let mut out = stdout();
     let mut err = stderr();
     loop {
         match recv_output(&mut frames).await? {
+            // The server's input queue is full and the command is not reading.
+            ChannelMessage::Data(d) if d.is_empty() => stalled.notify_waiters(),
             ChannelMessage::Data(d) => crate::write_chunk(&mut out, &d)
                 .await
                 .context("writing stdout")?,
@@ -158,21 +168,25 @@ async fn read_stdin(stdin: &mut Option<Stdin>) -> Result<Option<Vec<u8>>> {
     }
 }
 
-struct Input {
+struct Input<'a> {
     writer: ChannelWriter,
+    stalled: &'a Notify,
     stdin: Option<Stdin>,
     winch: Option<tokio::signal::unix::Signal>,
     interrupts: Option<Interrupts>,
     stdin_eof: bool,
 }
 
-impl Input {
+impl Input<'_> {
     /// Forward input until the output side finishes the session. Resolves only
     /// on a local error, or with the exit code of an interrupt that the remote
     /// can no longer receive.
     async fn pump(mut self) -> Result<i32> {
         // An interrupt and when to give up on delivering it.
         let mut queued: Option<(Signal, Instant)> = None;
+        // The last interrupt sent. Without new stdin behind it, the server can
+        // only stay stalled if it has not read that far.
+        let mut watched: Option<(Signal, Instant)> = None;
         loop {
             let sending = queued.take();
             let message = if let Some((signal, _)) = sending {
@@ -188,7 +202,14 @@ impl Input {
                         let (cols, rows) = winsize();
                         ChannelMessage::Resize { cols, rows }
                     }
-                    chunk = read_stdin(&mut self.stdin) => match chunk? {
+                    () = stuck(watched, self.stalled) => {
+                        return Ok(hang_up(watched.map_or(Signal::Int, |(signal, _)| signal)));
+                    }
+                    () = expired(watched.map(|(signal, sent)| (signal, sent + SIGNAL_WATCH))) => {
+                        watched = None;
+                        continue;
+                    }
+                    chunk = read_stdin(&mut self.stdin), if watched.is_none() => match chunk? {
                         Some(bytes) => ChannelMessage::Data(bytes),
                         None => {
                             self.stdin = None;
@@ -229,6 +250,9 @@ impl Input {
                 queued = sending.or(queued);
                 break;
             }
+            if let Some((signal, _)) = sending {
+                watched.get_or_insert((signal, Instant::now()));
+            }
         }
         self.writer.cancel();
         self.stdin = None;
@@ -248,6 +272,11 @@ async fn expired(due: Option<(Signal, Instant)>) {
         Some((_, at)) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+async fn stuck(watched: Option<(Signal, Instant)>, stalled: &Notify) {
+    expired(watched.map(|(signal, sent)| (signal, sent + SIGNAL_GRACE))).await;
+    stalled.notified().await;
 }
 
 /// Dropping the channel resets it, and the server then ends the command.

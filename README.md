@@ -51,8 +51,8 @@ a fresh invocation to log in again.
 For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
 piped input ends when both peers support `exec-stdin-eof`. If a signal cannot
 be sent, the client disconnects instead, which ends the remote command, and
-exits with 130 or 131. This happens when unread input blocks the stream for one
-second, or after stdin EOF with an older peer.
+exits with 130 or 131. This happens when input that the command does not read
+holds the signal up for about one second, or after stdin EOF with an older peer.
 Remote output stays on stdout and stderr. A nonzero remote exit also prints
 its status on stderr and returns that code. Client errors return 1.
 

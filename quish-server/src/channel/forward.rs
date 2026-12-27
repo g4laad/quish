@@ -244,7 +244,7 @@ impl ForwardManager {
 async fn pump_forward(send: &mut SendHalf, reader: FrameReader, mut tcp: TcpStream) -> Result<()> {
     let (mut tcp_read, mut tcp_write) = tcp.split();
     let stream = &mut *send;
-    let result = with_stall_signal(reader, |mut frames, blocked| async move {
+    let result = with_stall_signal(reader, None, |mut frames, blocked| async move {
         let input_closed = Notify::new();
         let to_tcp = async {
             let explicit_eof = loop {
