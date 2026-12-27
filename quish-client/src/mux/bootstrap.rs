@@ -89,9 +89,14 @@ pub(super) async fn start(
                 let accepted = crate::prompt::accept_host(&host, &fp).await;
                 Zeroizing::new(vec![u8::from(accepted)])
             }
-            Prompt::Secret => Credentials::Foreground(identity).read(&target.user)?.1,
+            Prompt::Secret => {
+                Credentials::Foreground(identity)
+                    .read(&target.user)
+                    .await?
+                    .1
+            }
             Prompt::Challenge(prompt) => {
-                Zeroizing::new(crate::connection::read_prompt(&prompt)?.into_bytes())
+                Zeroizing::new(crate::connection::read_prompt(&prompt).await?.into_bytes())
             }
             Prompt::Ready => return Ok(socket),
             Prompt::Failed(error) => bail!(error),

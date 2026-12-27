@@ -118,7 +118,7 @@ fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> Option<i32
 }
 
 #[test]
-fn ctrl_c_at_the_host_prompt_ends_every_mode_with_130() {
+fn ctrl_c_at_a_prompt_ends_every_mode_with_130() {
     let (_runtime, addr) = server();
     let home = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -133,4 +133,15 @@ fn ctrl_c_at_the_host_prompt_ends_every_mode_with_130() {
         assert_eq!(code, Some(130), "{args:?}");
         assert!(!home.path().join(".config/quish/known_hosts").exists());
     }
+    // Approving the host leads to the password. The terminal must echo again.
+    let approve = ("(yes/no/fingerprint)? ", &b"yes\n"[..]);
+    let interrupt = ("password: ", &b"half\x03"[..]);
+    let code = converse(home.path(), &[&target, "true"], &[approve, interrupt]);
+    assert_eq!(code, Some(130));
+    for mode in ["no", "auto"] {
+        let args = ["--control-master", mode, &target, "true"];
+        assert_eq!(converse(home.path(), &args, &[interrupt]), Some(130));
+    }
+    let args = ["cp", "-P", &port, "/dev/null", "u@127.0.0.1:x"];
+    assert_eq!(converse(home.path(), &args, &[interrupt]), Some(130));
 }

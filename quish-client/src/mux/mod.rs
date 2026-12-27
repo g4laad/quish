@@ -192,7 +192,7 @@ pub(crate) enum Kind {
 }
 
 impl Credentials<'_> {
-    pub(crate) fn read(&self, user: &str) -> Result<(Kind, Zeroizing<Vec<u8>>)> {
+    pub(crate) async fn read(&self, user: &str) -> Result<(Kind, Zeroizing<Vec<u8>>)> {
         match self {
             Self::Bootstrap(method) => {
                 let secret = bootstrap::secret()?;
@@ -216,8 +216,16 @@ impl Credentials<'_> {
                     Zeroizing::new(std::fs::read(path).context("reading identity")?),
                 )),
                 Source::Password => {
-                    let password = std::env::var("QUISH_PASSWORD")
-                        .or_else(|_| rpassword::prompt_password(format!("{user}'s password: ")))?;
+                    let password = match std::env::var("QUISH_PASSWORD") {
+                        Ok(password) => password,
+                        Err(_) => {
+                            let question = format!("{user}'s password: ");
+                            let mut answer = crate::prompt::ask(&question, false)
+                                .await
+                                .context("reading the password")?;
+                            std::mem::take(&mut *answer)
+                        }
+                    };
                     Ok((Kind::Password, Zeroizing::new(password.into_bytes())))
                 }
             },

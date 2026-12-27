@@ -8,6 +8,10 @@ use std::{
     io::{self, Write},
 };
 
+use anyhow::{Context, ensure};
+use rustix::termios::{
+    LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -39,6 +43,8 @@ pub(crate) async fn interruptible<T>(
 struct Terminal {
     tty: File,
     waiting: bool,
+    /// Settings to restore after hiding an answer.
+    original: Option<Termios>,
 }
 
 impl Terminal {
@@ -46,7 +52,23 @@ impl Terminal {
         Ok(Self {
             tty: File::options().read(true).write(true).open("/dev/tty")?,
             waiting: false,
+            original: None,
         })
+    }
+
+    /// Stop echo. The terminal still edits the line and turns Ctrl-C into a
+    /// signal, but must not suspend or kill us before we restore it.
+    fn hide(&mut self) -> io::Result<()> {
+        let original = tcgetattr(&self.tty)?;
+        let mut hidden = original.clone();
+        hidden.local_modes.remove(LocalModes::ECHO);
+        hidden.local_modes.insert(LocalModes::ECHONL);
+        // Zero disables a control character on Linux.
+        hidden.special_codes[SpecialCodeIndex::VQUIT] = 0;
+        hidden.special_codes[SpecialCodeIndex::VSUSP] = 0;
+        self.original = Some(original);
+        tcsetattr(&self.tty, OptionalActions::Now, &hidden)?;
+        Ok(())
     }
 
     /// One line with its newline, or less at EOF.
@@ -70,6 +92,9 @@ impl Drop for Terminal {
         if self.waiting {
             let _ = writeln!(self.tty);
         }
+        if let Some(original) = &self.original {
+            let _ = tcsetattr(&self.tty, OptionalActions::Now, original);
+        }
     }
 }
 
@@ -84,6 +109,25 @@ fn read_line(tty: &mut impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
         line.extend_from_slice(data);
     }
     Ok(line)
+}
+
+/// Ask for a password or code, showing what is typed only if `echo` is set.
+pub(crate) async fn ask(question: &str, echo: bool) -> anyhow::Result<Zeroizing<String>> {
+    let mut terminal = Terminal::open().context("no terminal to ask on")?;
+    if !echo {
+        terminal.hide().context("hiding typed input")?;
+    }
+    write!(terminal.tty, "{question}")?;
+    let mut line = terminal.answer().await?;
+    ensure!(!line.is_empty(), "no answer");
+    while matches!(line.last(), Some(b'\r' | b'\n')) {
+        line.pop();
+    }
+    // On invalid UTF-8 the error must not carry the secret.
+    std::str::from_utf8(&line).context("the answer is not UTF-8")?;
+    Ok(Zeroizing::new(String::from_utf8(std::mem::take(
+        &mut line,
+    ))?))
 }
 
 /// Ask on the controlling terminal whether to trust an unknown host key

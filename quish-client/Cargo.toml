@@ -35,7 +35,6 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 quish-auth = { version = "0.2.0", path = "../quish-auth", default-features = false }
 quish-proto = { version = "0.2.0", path = "../quish-proto" }
 quish-tls = { version = "0.1.0", path = "../quish-tls" }
-rpassword = "7.5.5"
 rustix = { version = "1.1.6", features = ["termios", "stdio", "fs", "process", "net", "rand", "event"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = "1.16.0"

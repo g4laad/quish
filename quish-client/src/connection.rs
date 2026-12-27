@@ -67,7 +67,7 @@ impl Driver {
         info!(%addr, "connected");
 
         let request = build_connect_request(uri)?;
-        let authorization = build_authorization(&target.user, credentials, &transport)?;
+        let authorization = build_authorization(&target.user, credentials, &transport).await?;
         let driver = Self::authenticate(
             Transport {
                 _endpoint: endpoint,
@@ -278,13 +278,14 @@ async fn login(
                 let challenge = single_header(resp.headers(), quish_proto::HEADER_CHALLENGE)
                     .and_then(quish_proto::decode_challenge)
                     .ok_or_else(authentication_failed)?;
-                answer = Some(build_challenge_answer(challenge, |prompt| {
+                let read = async |prompt: &quish_proto::Prompt| {
                     if shared_user.is_some() {
                         mux::challenge(prompt)
                     } else {
-                        read_prompt(prompt)
+                        read_prompt(prompt).await
                     }
-                })?);
+                };
+                answer = Some(build_challenge_answer(challenge, read).await?);
             }
             StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
             StatusCode::UPGRADE_REQUIRED => bail!(
@@ -400,12 +401,12 @@ fn socket_target(host: &str, port: u16) -> String {
     }
 }
 
-fn build_authorization(
+async fn build_authorization(
     user: &str,
     credentials: mux::Credentials<'_>,
     transport: &quinn::Connection,
 ) -> Result<HeaderValue> {
-    let (kind, secret) = credentials.read(user)?;
+    let (kind, secret) = credentials.read(user).await?;
     match kind {
         Kind::Oidc => sensitive(quish_auth::bearer_header(std::str::from_utf8(&secret)?)),
         Kind::Key => {
@@ -498,43 +499,35 @@ fn negotiate(requested: Capabilities, headers: &http::HeaderMap) -> Result<Capab
 /// Bound follow-up prompts even if a hostile server keeps asking for codes.
 const MAX_CHALLENGE_ROUNDS: usize = 3;
 
-fn build_challenge_answer(
+async fn build_challenge_answer(
     challenge: quish_proto::Challenge,
-    mut read: impl FnMut(&quish_proto::Prompt) -> Result<String>,
+    mut read: impl AsyncFnMut(&quish_proto::Prompt) -> Result<String>,
 ) -> Result<HeaderValue> {
     let mut answer = quish_proto::ChallengeAnswer {
         token: challenge.token,
         responses: Vec::with_capacity(challenge.prompts.len()),
     };
-    let encoded = challenge
-        .prompts
-        .iter()
-        .try_for_each(|prompt| read(prompt).map(|response| answer.responses.push(response)))
-        .map(|()| quish_proto::encode_challenge_answer(&answer));
+    let asked: Result<()> = async {
+        for prompt in &challenge.prompts {
+            answer.responses.push(read(prompt).await?);
+        }
+        Ok(())
+    }
+    .await;
+    let encoded = asked.map(|()| quish_proto::encode_challenge_answer(&answer));
     answer.token.zeroize();
     answer.responses.zeroize();
     sensitive(encoded?)
 }
 
-pub(crate) fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
+pub(crate) async fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
     if let Ok(v) = std::env::var("QUISH_TOTP") {
         return Ok(v);
     }
-    if prompt.echo {
-        use std::io::Write;
-        eprint!("{}", prompt.message);
-        std::io::stderr()
-            .flush()
-            .context("flushing challenge prompt")?;
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("reading challenge response")?;
-        line.truncate(line.trim_end_matches(['\r', '\n']).len());
-        Ok(line)
-    } else {
-        rpassword::prompt_password(&prompt.message).context("reading challenge response")
-    }
+    let mut answer = prompt::ask(&prompt.message, prompt.echo)
+        .await
+        .context("reading challenge response")?;
+    Ok(std::mem::take(&mut answer))
 }
 
 #[cfg(test)]

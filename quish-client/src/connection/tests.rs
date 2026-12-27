@@ -66,8 +66,8 @@ fn capabilities_require_agreement_on_each_channel() {
     assert_eq!(negotiate(exec, &headers).unwrap(), exec);
 }
 
-#[test]
-fn challenge_answer_echoes_token_and_orders_responses() {
+#[tokio::test]
+async fn challenge_answer_echoes_token_and_orders_responses() {
     let challenge = quish_proto::Challenge {
         token: "srv-token-xyz".into(),
         prompts: vec![
@@ -81,13 +81,14 @@ fn challenge_answer_echoes_token_and_orders_responses() {
             },
         ],
     };
-    let answer = build_challenge_answer(challenge, |p| {
+    let answer = build_challenge_answer(challenge, async |p| {
         Ok(if p.echo {
             "pin-2".into()
         } else {
             "code-1".into()
         })
     })
+    .await
     .unwrap();
     assert!(answer.is_sensitive());
     let decoded = quish_proto::decode_challenge_answer(answer.to_str().unwrap()).unwrap();
@@ -98,8 +99,8 @@ fn challenge_answer_echoes_token_and_orders_responses() {
     );
 }
 
-#[test]
-fn challenge_answer_propagates_a_read_error() {
+#[tokio::test]
+async fn challenge_answer_propagates_a_read_error() {
     let challenge = quish_proto::Challenge {
         token: "t".into(),
         prompts: vec![quish_proto::Prompt {
@@ -107,7 +108,9 @@ fn challenge_answer_propagates_a_read_error() {
             echo: false,
         }],
     };
-    let err = build_challenge_answer(challenge, |_p| bail!("no tty")).unwrap_err();
+    let err = build_challenge_answer(challenge, async |_p| bail!("no tty"))
+        .await
+        .unwrap_err();
     assert_eq!(err.to_string(), "no tty");
 }
 
