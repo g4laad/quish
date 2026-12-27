@@ -7,22 +7,20 @@ mod config;
 mod connect;
 mod connection;
 mod cp;
+mod forward;
 mod known_hosts;
 mod mux;
 mod prompt;
 mod terminal;
 
-use std::net::{IpAddr, Ipv4Addr};
-
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use quish_auth::totp::{self, Algorithm as TotpAlgorithm};
-use quish_client::Connection;
 use quish_proto::{ChannelMessage, ChannelOpen};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tracing::{info, warn};
+use tokio::io::AsyncWriteExt;
+use tracing::warn;
+
+use forward::Forwards;
 
 /// quish client (HTTP/3 remote shell).
 #[derive(Parser, Debug)]
@@ -242,133 +240,6 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
         local_forward,
         remote_forward,
     })
-}
-
-/// A parsed `-L` local-forward spec: bind a local `bind:lport` and tunnel every
-/// accepted connection to `rhost:rport` on the server side.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ForwardSpec {
-    bind: IpAddr,
-    lport: u16,
-    rhost: String,
-    rport: u16,
-}
-
-/// Parse `-L [bind:]lport:rhost:rport` (modeled on [`parse_target`]). Bracket
-/// IPv6 literals (`[::1]`) so their colons don't split; a bare `bind` defaults to
-/// `127.0.0.1`. The local bind MUST be loopback (loopback-only PoC policy).
-fn parse_forward(s: &str) -> Result<ForwardSpec> {
-    let tokens = split_forward_tokens(s)?;
-    let (bind_tok, lport_tok, rhost_tok, rport_tok) = match tokens.as_slice() {
-        [l, rh, rp] => (None, l.as_str(), rh.as_str(), rp.as_str()),
-        [b, l, rh, rp] => (Some(b.as_str()), l.as_str(), rh.as_str(), rp.as_str()),
-        _ => bail!("forward spec `{s}` must be [bind:]lport:rhost:rport"),
-    };
-    let lport: u16 = lport_tok
-        .parse()
-        .with_context(|| format!("invalid local port in forward spec `{s}`"))?;
-    let rport: u16 = rport_tok
-        .parse()
-        .with_context(|| format!("invalid remote port in forward spec `{s}`"))?;
-    if rhost_tok.is_empty() {
-        bail!("missing remote host in forward spec `{s}`");
-    }
-    let bind: IpAddr = match bind_tok {
-        Some(b) => b
-            .parse()
-            .with_context(|| format!("invalid bind address in forward spec `{s}`"))?,
-        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
-    if !bind.is_loopback() {
-        bail!("refusing non-loopback bind address {bind} in forward spec `{s}` (loopback-only)");
-    }
-    Ok(ForwardSpec {
-        bind,
-        lport,
-        rhost: rhost_tok.to_string(),
-        rport,
-    })
-}
-
-/// A parsed `-R` remote-forward spec: ask the server to bind `bind:rport` and
-/// tunnel every inbound connection back to `lhost:lport` on the client side.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RemoteForwardSpec {
-    bind: IpAddr,
-    rport: u16,
-    lhost: String,
-    lport: u16,
-}
-
-/// Parse `-R [bind:]rport:lhost:lport` (mirrors [`parse_forward`]). Bracket IPv6
-/// literals (`[::1]`) so their colons don't split; a bare `bind` defaults to
-/// `127.0.0.1`. The server-side bind MUST be loopback (loopback-only policy; the
-/// server enforces this and the `<1024` refusal independently).
-fn parse_remote_forward(s: &str) -> Result<RemoteForwardSpec> {
-    let tokens = split_forward_tokens(s)?;
-    let (bind_tok, rport_tok, lhost_tok, lport_tok) = match tokens.as_slice() {
-        [r, lh, lp] => (None, r.as_str(), lh.as_str(), lp.as_str()),
-        [b, r, lh, lp] => (Some(b.as_str()), r.as_str(), lh.as_str(), lp.as_str()),
-        _ => bail!("remote forward spec `{s}` must be [bind:]rport:lhost:lport"),
-    };
-    let rport: u16 = rport_tok
-        .parse()
-        .with_context(|| format!("invalid remote port in remote forward spec `{s}`"))?;
-    let lport: u16 = lport_tok
-        .parse()
-        .with_context(|| format!("invalid local port in remote forward spec `{s}`"))?;
-    if lhost_tok.is_empty() {
-        bail!("missing local host in remote forward spec `{s}`");
-    }
-    let bind: IpAddr = match bind_tok {
-        Some(b) => b
-            .parse()
-            .with_context(|| format!("invalid bind address in remote forward spec `{s}`"))?,
-        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
-    if !bind.is_loopback() {
-        bail!(
-            "refusing non-loopback bind address {bind} in remote forward spec `{s}` (loopback-only)"
-        );
-    }
-    Ok(RemoteForwardSpec {
-        bind,
-        rport,
-        lhost: lhost_tok.to_string(),
-        lport,
-    })
-}
-
-/// Split a forward spec on `:`, keeping a bracketed IPv6 literal (`[::1]`) as one
-/// token (brackets stripped). A bare IPv6 literal (unbracketed) yields too many
-/// tokens and is rejected upstream — bracket it.
-fn split_forward_tokens(s: &str) -> Result<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut rest = s;
-    loop {
-        if let Some(inner) = rest.strip_prefix('[') {
-            let (addr, after) = inner
-                .split_once(']')
-                .context("missing closing ']' in forward spec")?;
-            tokens.push(addr.to_string());
-            match after.strip_prefix(':') {
-                Some(r) => rest = r,
-                None if after.is_empty() => return Ok(tokens),
-                None => bail!("unexpected text after ']' in forward spec `{s}`"),
-            }
-        } else {
-            match rest.split_once(':') {
-                Some((tok, r)) => {
-                    tokens.push(tok.to_string());
-                    rest = r;
-                }
-                None => {
-                    tokens.push(rest.to_string());
-                    return Ok(tokens);
-                }
-            }
-        }
-    }
 }
 
 fn whoami() -> Result<String> {
@@ -643,24 +514,17 @@ async fn run(
     local_forwards: Vec<String>,
     remote_forwards: Vec<String>,
 ) -> Result<i32> {
-    // Parse `-L` specs up front so a malformed spec fails before any network I/O.
-    let forwards = local_forwards
-        .iter()
-        .map(|s| parse_forward(s))
-        .collect::<Result<Vec<_>>>()?;
-    let remote_forwards = remote_forwards
-        .iter()
-        .map(|s| parse_remote_forward(s))
-        .collect::<Result<Vec<_>>>()?;
+    // A malformed spec must fail before any network I/O.
+    let forwards = Forwards::parse(&local_forwards, &remote_forwards)?;
 
     anyhow::ensure!(
-        !no_command || !forwards.is_empty() || !remote_forwards.is_empty(),
+        !no_command || !forwards.is_empty(),
         "-N needs a forward: pass -L or -R, or configure one for this host"
     );
 
     mux::run(&target, identity.as_deref(), options, async |conn| {
         if no_command {
-            return run_forwarding(conn, forwards, remote_forwards).await;
+            return forward::run(conn, forwards).await;
         }
         let open = if command.is_empty() {
             let (cols, rows) = terminal::winsize();
@@ -675,282 +539,12 @@ async fn run(
             }
         };
         let session = terminal::run_channel(conn, open);
-        if forwards.is_empty() && remote_forwards.is_empty() {
+        if forwards.is_empty() {
             return session.await;
         }
-        forward_during(conn, forwards, remote_forwards, session).await
+        forward::during(conn, forwards, session).await
     })
     .await
-}
-
-/// Forward while `session` runs, like OpenSSH: a forward that cannot start is
-/// only a warning, and when the session ends the listeners close but connections
-/// already forwarded may finish.
-async fn forward_during(
-    conn: &impl Connection,
-    forwards: Vec<ForwardSpec>,
-    remote_forwards: Vec<RemoteForwardSpec>,
-    session: impl Future<Output = Result<i32>>,
-) -> Result<i32> {
-    // Request every listener first, since the command may use it right away.
-    let listeners = prompt::interruptible(async {
-        let listeners = stream::FuturesUnordered::new();
-        for spec in forwards {
-            match bind_local(&spec).await {
-                Ok(listener) => listeners.push(accept_loop(conn, listener, spec).left_future()),
-                Err(error) => warn!("{error:#}"),
-            }
-        }
-        for spec in remote_forwards {
-            match open_remote_forward(conn, &spec).await {
-                Ok(control) => {
-                    listeners.push(serve_remote_forward(conn, control, spec).right_future());
-                }
-                Err(error) => {
-                    let error = terminal::printable(&format!("{error:#}"));
-                    warn!("remote forward of port {}: {error}", spec.rport);
-                }
-            }
-        }
-        Ok(listeners)
-    })
-    .await?;
-    let forwarding = listeners.for_each(|result| {
-        if let Err(error) = result {
-            let error = terminal::printable(&format!("{error:#}"));
-            warn!("forward stopped: {error}");
-        }
-        std::future::ready(())
-    });
-    tokio::pin!(forwarding, session);
-    let code = tokio::select! {
-        code = &mut session => code?,
-        // Every listener failed, or the login expired. The session continues.
-        () = &mut forwarding => return session.await,
-    };
-    conn.admission().expire();
-    let drained = async {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut forwarding)
-            .await
-            .is_err()
-        {
-            eprintln!("quish: waiting for forwarded connections to finish (Ctrl-C to quit)");
-            forwarding.await;
-        }
-    };
-    tokio::select! {
-        () = drained => {}
-        () = conn.closed() => {}
-        // Handlers installed for a shell stay in place after it ends.
-        _ = terminal::killed() => {}
-    }
-    Ok(code)
-}
-
-async fn bind_local(spec: &ForwardSpec) -> Result<TcpListener> {
-    let listener = TcpListener::bind((spec.bind, spec.lport))
-        .await
-        .with_context(|| format!("binding local forward {}:{}", spec.bind, spec.lport))?;
-    info!(
-        bind = %spec.bind, lport = spec.lport, rhost = %spec.rhost, rport = spec.rport,
-        "local forward listening"
-    );
-    Ok(listener)
-}
-
-/// Forward without a session (`-N`), failing if any forward cannot start.
-/// All listeners and bridges borrow the connection. Returning, including on a
-/// later bind failure or cancellation, drops them before the driver is joined.
-async fn run_forwarding(
-    conn: &impl Connection,
-    forwards: Vec<ForwardSpec>,
-    remote_forwards: Vec<RemoteForwardSpec>,
-) -> Result<i32> {
-    let listeners = stream::FuturesUnordered::new();
-    for spec in forwards {
-        let listener = bind_local(&spec).await?;
-        listeners.push(accept_loop(conn, listener, spec).left_future());
-    }
-    for spec in remote_forwards {
-        listeners.push(remote_forward_listen(conn, spec).right_future());
-    }
-    tokio::select! {
-        result = listeners.try_collect::<()>() => {
-            result?;
-            // Listeners end cleanly only when admission stops and their bridges drain.
-            bail!("login expired");
-        }
-        _ = conn.closed() => bail!(conn.admission().error("connection closed while forwarding")),
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("waiting for SIGINT")?;
-            Ok(130)
-        }
-    }
-}
-
-async fn remote_forward_listen(conn: &impl Connection, spec: RemoteForwardSpec) -> Result<()> {
-    match open_remote_forward(conn, &spec).await {
-        // Other listeners may already have active data bridges to drain.
-        Err(_) if conn.admission().is_expired() => Ok(()),
-        control => serve_remote_forward(conn, control?, spec).await,
-    }
-}
-
-type RemoteControl = (quish_client::ChannelWriter, quish_client::ChannelReader);
-
-async fn open_remote_forward(
-    conn: &impl Connection,
-    spec: &RemoteForwardSpec,
-) -> Result<RemoteControl> {
-    let open = ChannelOpen::RemoteForwardListen {
-        bind: spec.bind.to_string(),
-        port: spec.rport,
-    };
-    let (control, recv, _) = conn.open_channel(&open).await?;
-    info!(
-        bind = %spec.bind, rport = spec.rport, lhost = %spec.lhost, lport = spec.lport,
-        "remote forward requested"
-    );
-    Ok((control, recv))
-}
-
-/// Keep the control stream open and its single reader alive across data
-/// channel completions. A failed bridge does not take down the listener.
-async fn serve_remote_forward(
-    conn: &impl Connection,
-    control: RemoteControl,
-    spec: RemoteForwardSpec,
-) -> Result<()> {
-    let lhost = spec.lhost.as_str();
-    let incoming = stream::try_unfold(control, |(control, mut reader)| async move {
-        let body = match reader.next_frame().await {
-            // Admission can be refused by trailer after a successful CONNECT.
-            Err(err) if err.is::<quish_client::LoginExpired>() => return Ok(None),
-            result => result?.context("remote-forward control channel closed")?,
-        };
-        let quish_proto::AcceptedSignal { conn_ref } =
-            quish_proto::decode::<quish_proto::AcceptedSignal>(&body)
-                .context("decoding remote-forward accept signal")?;
-        Ok(Some((conn_ref, (control, reader))))
-    });
-    serve_forwards(conn.admission(), incoming, |conn_ref| async move {
-        if let Err(e) = remote_forward_data(conn, lhost, spec.lport, conn_ref).await {
-            let error = terminal::printable(&e.to_string());
-            warn!(%error, "remote-forward connection ended");
-        }
-    })
-    .await
-}
-
-/// A failed local dial leaves the server's parked socket to time out.
-async fn remote_forward_data(
-    conn: &impl Connection,
-    lhost: &str,
-    lport: u16,
-    conn_ref: u64,
-) -> Result<()> {
-    let tcp = tokio::select! {
-        biased;
-        _ = conn.admission().expired() => return Ok(()),
-        result = TcpStream::connect((lhost, lport)) => result
-            .with_context(|| format!("remote-forward: local dial to {lhost}:{lport} failed"))?,
-    };
-    bridge(conn, tcp, &ChannelOpen::RemoteForwardData { conn_ref }).await
-}
-
-/// Accept connections on one local listener; tunnel each over its own channel.
-async fn accept_loop(
-    conn: &impl Connection,
-    listener: TcpListener,
-    spec: ForwardSpec,
-) -> Result<()> {
-    let open = ChannelOpen::Forward {
-        host: spec.rhost,
-        port: spec.rport,
-    };
-    let incoming = stream::try_unfold(listener, |listener| async move {
-        let (tcp, peer) = listener.accept().await.context("accepting local forward")?;
-        info!(%peer, "forward connection accepted");
-        Ok(Some((tcp, listener)))
-    });
-    serve_forwards(conn.admission(), incoming, |tcp| async {
-        if let Err(e) = bridge(conn, tcp, &open).await {
-            let error = terminal::printable(&e.to_string());
-            warn!(%error, "forward connection ended");
-        }
-    })
-    .await
-}
-
-/// Expiry must remain observable even when all bridge slots are occupied.
-/// Drop the listener (including any pending accept) before draining bridges.
-async fn serve_forwards<T, F: Future<Output = ()>>(
-    admission: &quish_client::Admission,
-    incoming: impl stream::Stream<Item = Result<T>>,
-    start: impl Fn(T) -> F,
-) -> Result<()> {
-    let mut bridges = stream::FuturesUnordered::new();
-    {
-        tokio::pin!(incoming);
-        let expired = admission.expired();
-        tokio::pin!(expired);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut expired => break,
-                _ = bridges.next(), if !bridges.is_empty() => {}
-                next = incoming.next(), if bridges.len() < 16 => match next {
-                    Some(item) => bridges.push(start(item?)),
-                    None => break,
-                },
-            }
-        }
-    }
-    while bridges.next().await.is_some() {}
-    Ok(())
-}
-
-/// Each EOF half-closes only its destination. The dedicated receive loop stays
-/// pinned until both directions finish or an error aborts the whole bridge.
-async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) -> Result<()> {
-    let (mut writer, mut reader, _) = conn.open_channel(open).await?;
-    let (mut tcp_read, mut tcp_write) = tcp.split();
-    let down = async move {
-        let mut eof = false;
-        while let Some(msg) = reader.next().await? {
-            match msg {
-                // A zero-byte probe keeps cancellation observable after TCP EOF.
-                ChannelMessage::Data(data) if data.is_empty() => {}
-                ChannelMessage::Data(data) if !eof => write_chunk(&mut tcp_write, &data)
-                    .await
-                    .context("writing forwarded data")?,
-                ChannelMessage::ForwardEof if !eof => {
-                    tcp_write.shutdown().await?;
-                    eof = true;
-                }
-                _ => bail!("unexpected message on forward channel"),
-            }
-        }
-        if !eof {
-            tcp_write.shutdown().await?;
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    // Keep the request open after TCP EOF: dropping the bridge must still
-    // reset a server pump blocked on a silent destination.
-    let up = async {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match tcp_read.read(&mut buf).await {
-                Ok(0) => return writer.send(&ChannelMessage::ForwardEof).await,
-                Ok(n) => writer.send_data(&buf[..n]).await?,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e).context("reading forwarded data"),
-            }
-        }
-    };
-    tokio::try_join!(down, up)?;
-    writer.finish().await
 }
 
 /// Read one chunk for a Data frame. Only a successful zero-length read is EOF.
@@ -1104,92 +698,6 @@ mod tests {
         let t = resolved_target("::1");
         assert_eq!(t.host, "::1");
         assert_eq!(t.port, 4433);
-    }
-
-    #[test]
-    fn parse_forward_lport_rhost_rport() {
-        let f = parse_forward("8080:127.0.0.1:5432").unwrap();
-        assert_eq!(
-            f,
-            ForwardSpec {
-                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                lport: 8080,
-                rhost: "127.0.0.1".into(),
-                rport: 5432,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_forward_bind_lport_rhost_rport() {
-        let f = parse_forward("127.0.0.1:8080:127.0.0.1:5432").unwrap();
-        assert_eq!(
-            f,
-            ForwardSpec {
-                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                lport: 8080,
-                rhost: "127.0.0.1".into(),
-                rport: 5432,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_forward_rejects_non_loopback_bind() {
-        assert!(parse_forward("0.0.0.0:8080:127.0.0.1:5432").is_err());
-        assert!(parse_forward("192.168.1.10:8080:127.0.0.1:5432").is_err());
-    }
-
-    #[test]
-    fn parse_forward_rejects_malformed() {
-        assert!(parse_forward("nonsense").is_err()); // too few fields
-        assert!(parse_forward("8080:127.0.0.1").is_err()); // missing rport
-        assert!(parse_forward("notaport:127.0.0.1:5432").is_err()); // bad lport
-        assert!(parse_forward("8080:127.0.0.1:notaport").is_err()); // bad rport
-        assert!(parse_forward("a:8080:127.0.0.1:5432").is_err()); // bad bind
-    }
-
-    #[test]
-    fn parse_remote_forward_rport_lhost_lport() {
-        let f = parse_remote_forward("8080:127.0.0.1:5432").unwrap();
-        assert_eq!(
-            f,
-            RemoteForwardSpec {
-                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                rport: 8080,
-                lhost: "127.0.0.1".into(),
-                lport: 5432,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_remote_forward_bind_rport_lhost_lport() {
-        let f = parse_remote_forward("127.0.0.1:8080:127.0.0.1:5432").unwrap();
-        assert_eq!(
-            f,
-            RemoteForwardSpec {
-                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                rport: 8080,
-                lhost: "127.0.0.1".into(),
-                lport: 5432,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_remote_forward_rejects_non_loopback_bind() {
-        assert!(parse_remote_forward("0.0.0.0:8080:127.0.0.1:5432").is_err());
-        assert!(parse_remote_forward("192.168.1.10:8080:127.0.0.1:5432").is_err());
-    }
-
-    #[test]
-    fn parse_remote_forward_rejects_malformed() {
-        assert!(parse_remote_forward("nonsense").is_err()); // too few fields
-        assert!(parse_remote_forward("8080:127.0.0.1").is_err()); // missing lport
-        assert!(parse_remote_forward("notaport:127.0.0.1:5432").is_err()); // bad rport
-        assert!(parse_remote_forward("8080:127.0.0.1:notaport").is_err()); // bad lport
-        assert!(parse_remote_forward("a:8080:127.0.0.1:5432").is_err()); // bad bind
     }
 
     /// A `HostBlock` with only `host` set; callers fill the fields they exercise.

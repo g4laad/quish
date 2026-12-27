@@ -3,7 +3,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use tokio::time::timeout;
 
 use super::*;
-use crate::known_hosts::Action;
+use crate::{forward, known_hosts::Action};
 
 fn request() -> Request<()> {
     build_connect_request("https://localhost/quish".into()).unwrap()
@@ -967,21 +967,33 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
     .unwrap();
 }
 
+fn remote_forwards<const N: usize>(
+    ports: [u16; N],
+    target: &tokio::net::TcpListener,
+) -> forward::Forwards {
+    let target = target.local_addr().unwrap();
+    let remote = ports.map(|listen| forward::Spec {
+        bind: "127.0.0.1".parse().unwrap(),
+        listen,
+        host: target.ip().to_string(),
+        port: target.port(),
+    });
+    forward::Forwards {
+        remote: remote.into(),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn failed_remote_listener_cancels_pending_data_connect_before_join() {
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
     timeout(DEADLINE, async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let spec = crate::RemoteForwardSpec {
-            bind: "127.0.0.1".parse().unwrap(),
-            rport: 8000,
-            lhost: "127.0.0.1".into(),
-            lport: target.local_addr().unwrap().port(),
-        };
+        let forwards = remote_forwards([8000], &target);
         let (transport, host, mut peer) = pair().await;
         let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            crate::run_forwarding(conn, vec![], vec![spec]).await
+            forward::run(conn, forwards).await
         });
         let server = async {
             peer.login(None).await;
@@ -1017,13 +1029,13 @@ async fn saturated_forward_releases_listener_before_bridges_drain() {
     timeout(DEADLINE, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let spec = crate::parse_forward(&format!("{}:localhost:80", addr.port())).unwrap();
+        let spec = forward::Spec::local(&format!("{}:localhost:80", addr.port())).unwrap();
         let (transport, host, mut peer) = pair().await;
         let (full, saturated) = tokio::sync::oneshot::channel();
         let (released, drain) = tokio::sync::oneshot::channel();
         let (finished, drained) = tokio::sync::oneshot::channel();
         let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            let serving = crate::accept_loop(conn, listener, spec);
+            let serving = forward::accept_loop(conn, listener, spec);
             tokio::pin!(serving);
             tokio::select! {
                 result = &mut serving => panic!("early exit: {result:?}"),
@@ -1073,15 +1085,10 @@ async fn expired_forward_admission_drains_an_already_open_bridge() {
 
     timeout(DEADLINE, async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let spec = crate::RemoteForwardSpec {
-            bind: "127.0.0.1".parse().unwrap(),
-            rport: 8000,
-            lhost: "127.0.0.1".into(),
-            lport: target.local_addr().unwrap().port(),
-        };
+        let forwards = remote_forwards([8000], &target);
         let (transport, host, mut peer) = pair().await;
         let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            crate::run_forwarding(conn, vec![], vec![spec]).await
+            forward::run(conn, forwards).await
         });
         let server = async {
             peer.login(None).await;
@@ -1139,15 +1146,10 @@ async fn expired_listener_trailer_drains_a_sibling_bridge() {
 
     timeout(DEADLINE, async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let specs = [8000, 8001].map(|rport| crate::RemoteForwardSpec {
-            bind: "127.0.0.1".parse().unwrap(),
-            rport,
-            lhost: "127.0.0.1".into(),
-            lport: target.local_addr().unwrap().port(),
-        });
+        let forwards = remote_forwards([8000, 8001], &target);
         let (transport, host, mut peer) = pair().await;
         let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            crate::run_forwarding(conn, vec![], specs.into()).await
+            forward::run(conn, forwards).await
         });
         let server = async {
             peer.login(None).await;
