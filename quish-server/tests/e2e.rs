@@ -708,7 +708,9 @@ async fn remote_pid(stdout: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> u32 
 #[tokio::test]
 #[ignore]
 async fn exec_streams_input_that_expands_into_larger_output() {
-    const SIZE: usize = 16 << 20;
+    // Twice what the input path can buffer. `od` may write line by line, which
+    // is slow to relay, so do not make this larger than it needs to be.
+    const SIZE: usize = 4 << 20;
     let server = DevServer::start("testuser");
     let input = tempfile::NamedTempFile::new().unwrap();
     input.as_file().set_len(SIZE as u64).unwrap();
