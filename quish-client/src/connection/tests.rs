@@ -929,10 +929,14 @@ async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() 
                         stream.send_data(frame.unwrap().into()).await.unwrap();
                     }
                     stream.finish().await.unwrap();
-                    peer.expect_clean_close().await;
+                    // The burst of data can overflow the socket buffer, which
+                    // may also lose the client's close. Do not wait for it.
+                    std::future::pending::<()>().await;
                 };
-                let (result, ()) = tokio::join!(client, server);
-                assert_eq!(result.unwrap(), 0);
+                tokio::select! {
+                    result = client => assert_eq!(result.unwrap(), 0),
+                    () = server => {}
+                }
             }
         }
     })
