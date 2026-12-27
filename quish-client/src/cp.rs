@@ -7,13 +7,14 @@
 //! opens its own Extended CONNECT channel on the one authed connection.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use tokio::sync::mpsc;
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use anyhow::{Context, Result, bail};
 use quish_proto::{ChannelMessage, ChannelOpen};
@@ -22,7 +23,7 @@ use crate::{
     mux,
     signals::{Ended, interruptible},
 };
-use quish_client::Connection;
+use quish_client::{ChannelWriter, Connection};
 
 mod progress;
 use progress::Progress;
@@ -472,6 +473,68 @@ fn write_download(file: &mut impl Write, mut rx: mpsc::Receiver<Download>) -> Re
     Ok(false)
 }
 
+/// Open a regular file without following a link or waiting for a FIFO.
+fn open_source(local: &Path) -> Result<(File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = File::options()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(local)
+        .with_context(|| format!("opening local source {local:?}"))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("reading local metadata for {local:?}"))?;
+    anyhow::ensure!(meta.is_file(), "{local:?} is not a regular file");
+    Ok((file, meta))
+}
+
+/// An encoded `Data` frame and the number of file bytes in it.
+type Chunk = (bytes::Bytes, usize);
+
+/// Read until EOF, or until the upload stops. Returns the number of bytes read.
+fn read_source(mut file: File, local: &Path, tx: &mpsc::Sender<Chunk>) -> Result<u64> {
+    let mut buf = [0; 32 * 1024];
+    let mut bytes = 0;
+    while let Some(data) = crate::read_chunk(&mut file, &mut buf)
+        .with_context(|| format!("reading local file {local:?}"))?
+    {
+        let frame = quish_proto::DataFrame::Data(data).encode()?;
+        if tx.blocking_send((frame, data.len())).is_err() {
+            break;
+        }
+        bytes += data.len() as u64;
+    }
+    Ok(bytes)
+}
+
+/// Send the whole file. Local failures are the outer error and end the upload at
+/// once. Only a transport failure can be the other half of a pending refusal.
+async fn send_source(
+    writer: &mut ChannelWriter,
+    mut rx: mpsc::Receiver<Chunk>,
+    source: JoinHandle<Result<u64>>,
+    remote: &str,
+    progress: &mut Progress,
+) -> Result<Result<()>> {
+    while let Some((frame, len)) = rx.recv().await {
+        if let Err(error) = writer
+            .send_frame(frame)
+            .await
+            .with_context(|| format!("sending upload data for {remote:?}"))
+        {
+            return Ok(Err(error));
+        }
+        progress.advance(len);
+    }
+    let bytes = source.await??;
+    Ok(writer
+        .send(&ChannelMessage::UploadEnd { bytes })
+        .await
+        .with_context(|| format!("sending upload-end for {remote:?}")))
+}
+
 /// Upload the regular file `local` to `remote`, sending its mode (`& 0o777`) in
 /// the `WriteFile` open and streaming its bytes as 32 KiB `Data` frames.
 async fn upload_one(
@@ -480,65 +543,23 @@ async fn upload_one(
     remote: &str,
     progress: &mut Progress,
 ) -> Result<i32> {
-    let (mut file, mode, size, local) = spawn_blocking(move || -> Result<_> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        let file = std::fs::File::options()
-            .read(true)
-            .custom_flags(flags.bits() as i32)
-            .open(&local)
-            .with_context(|| format!("opening local source {local:?}"))?;
-        let meta = file
-            .metadata()
-            .with_context(|| format!("reading local metadata for {local:?}"))?;
-        anyhow::ensure!(meta.is_file(), "{local:?} is not a regular file");
-        Ok((file, meta.permissions().mode() & 0o777, meta.len(), local))
+    let (file, meta, local) = spawn_blocking(move || -> Result<_> {
+        let (file, meta) = open_source(&local)?;
+        Ok((file, meta, local))
     })
     .await??;
     let open = ChannelOpen::WriteFile {
         path: remote.to_string(),
-        mode,
+        mode: meta.permissions().mode() & 0o777,
     };
     let (mut writer, mut reader, _) = conn
         .open_channel(&open)
         .await
         .with_context(|| format!("opening remote upload {remote:?}"))?;
 
-    let (tx, mut rx) = mpsc::channel(2);
-    progress.start("upload", remote, Some(size));
-    let source = spawn_blocking(move || -> Result<u64> {
-        let mut buf = [0; 32 * 1024];
-        let mut bytes = 0;
-        while let Some(data) = crate::read_chunk(&mut file, &mut buf)
-            .with_context(|| format!("reading local file {local:?}"))?
-        {
-            let frame = quish_proto::DataFrame::Data(data).encode()?;
-            if tx.blocking_send((frame, data.len())).is_err() {
-                break;
-            }
-            bytes += data.len() as u64;
-        }
-        Ok(bytes)
-    });
-    let send = async {
-        while let Some((frame, len)) = rx.recv().await {
-            if let Err(error) = writer
-                .send_frame(frame)
-                .await
-                .with_context(|| format!("sending upload data for {remote:?}"))
-            {
-                return Ok::<_, anyhow::Error>(Err(error));
-            }
-            progress.advance(len);
-        }
-        // Local source failures abort immediately. Only a transport write
-        // failure can be the other half of a pending server refusal.
-        let bytes = source.await??;
-        Ok(writer
-            .send(&ChannelMessage::UploadEnd { bytes })
-            .await
-            .with_context(|| format!("sending upload-end for {remote:?}")))
-    };
+    let (tx, rx) = mpsc::channel(2);
+    progress.start("upload", remote, Some(meta.len()));
+    let source = spawn_blocking(move || read_source(file, &local, &tx));
     let refused = || {
         format!(
             "the server ended the upload of {remote:?} without a result; check the \
@@ -560,9 +581,8 @@ async fn upload_one(
             Err(error) if error.is::<crate::NoStatus>() => Err(error.context(refused())),
             Err(error) => Err(error),
         },
-        result = send => result?,
+        result = send_source(&mut writer, rx, source, remote, progress) => result?,
     };
-    drop(rx);
     // Once FIN is attempted the server may publish even if its reply is lost.
     let unknown =
         || format!("upload outcome unknown for {remote:?}; check the destination before retrying");
