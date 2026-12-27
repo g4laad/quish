@@ -1375,6 +1375,45 @@ fn remote_forward_roundtrips_when_enabled() {
 /// requested port, so nothing ever listens on it.
 #[test]
 #[ignore]
+fn remote_forward_survives_running_out_of_descriptors() {
+    let echo_port = spawn_echo_server();
+    let rport = free_local_port();
+    let server = DevServer::start_with_args("testuser", &["--allow-remote-forward"]);
+    let spec = format!("{rport}:127.0.0.1:{echo_port}");
+    let target = format!("testuser@{}", server.addr);
+    let mut client = run_client_child(&server, &["-N", "-R", &spec, &target], Some("anything"));
+    let roundtrip = || {
+        let mut conn = connect_retry(rport, Duration::from_secs(10));
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.write_all(b"x").unwrap();
+        conn.read_exact(&mut [0])
+    };
+    roundtrip().unwrap();
+
+    let pid = server.child.id();
+    let limit = |soft: usize| {
+        let status = Command::new("prlimit")
+            .args([format!("--pid={pid}"), format!("--nofile={soft}:")])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    // Leave no free descriptor below the soft limit.
+    let first_free = (0..)
+        .find(|fd| !Path::new(&format!("/proc/{pid}/fd/{fd}")).exists())
+        .unwrap();
+    limit(first_free);
+    let waiting = connect_retry(rport, Duration::from_secs(1));
+    thread::sleep(Duration::from_millis(300));
+    limit(1024);
+    drop(waiting);
+    roundtrip().expect("listener did not recover");
+    client.kill().unwrap();
+    client.wait().unwrap();
+}
+
+#[test]
+#[ignore]
 fn remote_forward_refused_when_disabled() {
     let echo_port = spawn_echo_server();
     let rport = free_local_port();

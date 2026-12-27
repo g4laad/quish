@@ -17,6 +17,9 @@ use tracing::{info, warn};
 /// is dropped (bounds a client that never opens the matching data channel).
 const PARK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Pause after a failed accept, which would otherwise repeat at once.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// Ceiling on inbound connections parked at once across all listeners (bounds
 /// memory against an accept flood on an idle client).
 const MAX_PARKED: usize = 128;
@@ -184,17 +187,29 @@ impl ForwardManager {
         let pending = self.listener(conn_id);
         let stream = &mut send;
         let result = with_frames(reader, |mut frames| async move {
+            let mut delay = Duration::ZERO;
             loop {
+                let accept = async {
+                    tokio::time::sleep(delay).await;
+                    listener.accept().await
+                };
                 let (tcp, peer) = tokio::select! {
-                    accept = listener.accept() => match accept {
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        result => result.context("accepting remote-forward connection")?,
+                    accepted = accept => match accepted {
+                        Ok(accepted) => accepted,
+                        // Accepting can fail for a while, for example without a
+                        // free descriptor. The listener itself stays valid.
+                        Err(error) => {
+                            warn!(%error, "could not accept a remote-forward connection");
+                            delay = ACCEPT_RETRY;
+                            continue;
+                        }
                     },
                     msg = frames.recv() => {
                         anyhow::ensure!(msg?.is_none(), "unexpected remote-forward control input");
                         return stream.finish().await.context("finishing remote-forward listener");
                     }
                 };
+                delay = Duration::ZERO;
                 let Some(conn_ref) = pending.park(tcp, Instant::now() + PARK_TIMEOUT) else {
                     warn!(%peer, "remote-forward accept dropped: park table full");
                     continue;
