@@ -52,8 +52,7 @@ impl Driver {
             .next()
             .with_context(|| format!("no address for {host_key}"))?;
         let uri = format!("https://{host_key}{}", target.path);
-        let endpoint = quinn::Endpoint::client("[::]:0".parse().unwrap())
-            .context("binding client endpoint")?;
+        let endpoint = connect::endpoint(addr)?;
         let host = Host::for_target(&host_key)?;
         let approve = async |host: &str, fp: &str| {
             if shared {

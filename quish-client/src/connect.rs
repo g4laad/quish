@@ -4,7 +4,11 @@
 //! without a pin can use Web PKI or interactive trust on first use. An unknown
 //! certificate fails the handshake: a question inside it would stall Quinn.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use rustls::{
@@ -33,6 +37,16 @@ pub(crate) fn client_tls(
             .context("building web PKI verifier")?;
 
     Ok(quish_tls::client(Arc::new(Verifier { webpki, host }))?)
+}
+
+/// A socket of the server's address family. An IPv6 socket could reach both, but
+/// not on a machine without IPv6.
+pub(crate) fn endpoint(server: SocketAddr) -> Result<quinn::Endpoint> {
+    let local: IpAddr = match server {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    quinn::Endpoint::client((local, 0).into()).context("binding client endpoint")
 }
 
 pub(crate) fn config(host: Arc<Host>) -> Result<quinn::ClientConfig> {
@@ -175,6 +189,12 @@ mod tests {
             webpki,
             host: Arc::new(Host::new(path.to_owned(), "localhost:4433").unwrap()),
         }
+    }
+
+    #[tokio::test]
+    async fn an_ipv4_server_needs_no_ipv6_socket() {
+        let endpoint = endpoint("192.0.2.1:4433".parse().unwrap()).unwrap();
+        assert!(endpoint.local_addr().unwrap().is_ipv4());
     }
 
     #[test]
