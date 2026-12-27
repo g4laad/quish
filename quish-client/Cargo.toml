@@ -29,6 +29,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["allo
 h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.12"
 http = "1.6.0"
+nix = { version = "0.32.0", default-features = false, features = ["user"] }
 postcard = { version = "1.2.0", features = ["use-std"], default-features = false }
 qrcode = { version = "0.15.0", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "bloom", "log"] }

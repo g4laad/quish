@@ -566,7 +566,11 @@ mod tests {
             .unwrap();
         let id = |s: &str| {
             Method::Password
-                .id(&crate::resolve_target(crate::parse_target(s).unwrap(), &cfg).target)
+                .id(
+                    &crate::resolve_target(crate::parse_target(s).unwrap(), &cfg)
+                        .unwrap()
+                        .target,
+                )
                 .unwrap()
         };
         assert_eq!(id("work"), id("alice@[::1]:4422/x@y"));

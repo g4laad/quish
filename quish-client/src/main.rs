@@ -209,15 +209,15 @@ pub(crate) struct Resolved {
 /// lookup on the bare host token, then field-by-field precedence
 /// (CLI → block → `[defaults]`/built-in). A miss means the token is a literal
 /// host and only `[defaults]` applies.
-pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resolved {
+pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Result<Resolved> {
     let block = cfg.hosts.get(&raw.host);
     let host = block
         .map(|b| b.host.clone())
         .unwrap_or_else(|| raw.host.clone());
-    let user = raw
-        .user
-        .or_else(|| block.and_then(|b| b.user.clone()))
-        .unwrap_or_else(whoami);
+    let user = match raw.user.or_else(|| block.and_then(|b| b.user.clone())) {
+        Some(user) => user,
+        None => whoami().context("no user to log in as; use user@host")?,
+    };
     let port = raw
         .port
         .or_else(|| block.and_then(|b| b.port))
@@ -231,7 +231,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Reso
         .or_else(|| cfg.defaults.identity.clone());
     let local_forward = block.map(|b| b.local_forward.clone()).unwrap_or_default();
     let remote_forward = block.map(|b| b.remote_forward.clone()).unwrap_or_default();
-    Resolved {
+    Ok(Resolved {
         target: Target {
             user,
             host,
@@ -241,7 +241,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Reso
         identity,
         local_forward,
         remote_forward,
-    }
+    })
 }
 
 /// A parsed `-L` local-forward spec: bind a local `bind:lport` and tunnel every
@@ -371,8 +371,20 @@ fn split_forward_tokens(s: &str) -> Result<Vec<String>> {
     }
 }
 
-pub(crate) fn whoami() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "root".into())
+fn whoami() -> Result<String> {
+    local_user(std::env::var("USER").ok(), nix::unistd::geteuid())
+}
+
+/// `$USER`, or the account that runs this process. Never guess a name: it
+/// decides whose password or key goes to the server.
+fn local_user(name: Option<String>, uid: nix::unistd::Uid) -> Result<String> {
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        return Ok(name);
+    }
+    let account = nix::unistd::User::from_uid(uid)
+        .with_context(|| format!("USER is not set and looking up UID {uid} failed"))?
+        .with_context(|| format!("USER is not set and UID {uid} has no account name"))?;
+    Ok(account.name)
 }
 
 fn run_keygen(
@@ -399,10 +411,14 @@ fn run_keygen(
                 .join(filename)
         }
     };
-    let comment = comment.unwrap_or_else(|| {
-        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "quish".into());
-        format!("{}@{}", whoami(), host)
-    });
+    let comment = match comment {
+        Some(comment) => comment,
+        None => {
+            let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "quish".into());
+            let user = whoami().context("no default key comment; use --comment")?;
+            format!("{user}@{host}")
+        }
+    };
 
     let (pem, pub_line) = generate_keypair(&comment, algorithm)?;
 
@@ -586,7 +602,7 @@ fn cli() -> Result<()> {
     let cfg = config::load()?;
     let raw = parse_target(&target_str)?;
     let options = args.connect.mux.resolve(&raw.host, &cfg);
-    let resolved = resolve_target(raw, &cfg);
+    let resolved = resolve_target(raw, &cfg)?;
 
     // CLI `-L`/`-R` append to the block's lists (both apply; ssh semantics).
     let mut local_forward = resolved.local_forward;
@@ -1016,7 +1032,22 @@ mod tests {
     /// the observable `Target` must be identical to the pre-config-file behavior
     /// (the regression gate for the `RawTarget` refactor).
     fn resolved_target(s: &str) -> Target {
-        resolve_target(parse_target(s).unwrap(), &config::ClientConfig::default()).target
+        resolve_target(parse_target(s).unwrap(), &config::ClientConfig::default())
+            .unwrap()
+            .target
+    }
+
+    #[test]
+    fn missing_user_variable_never_selects_another_account() {
+        use nix::unistd::Uid;
+
+        let root = Uid::from_raw(0);
+        assert_eq!(local_user(Some("alice".into()), root).unwrap(), "alice");
+        for unset in [None, Some(String::new())] {
+            assert_eq!(local_user(unset.clone(), root).unwrap(), "root");
+            // Beyond any range that Linux assigns to accounts.
+            assert!(local_user(unset, Uid::from_raw(u32::MAX - 2)).is_err());
+        }
     }
 
     #[test]
@@ -1176,7 +1207,7 @@ mod tests {
         b.user = Some("alice".into());
         b.port = Some(2222);
         cfg.hosts.insert("prod".into(), b);
-        let r = resolve_target(parse_target("prod").unwrap(), &cfg);
+        let r = resolve_target(parse_target("prod").unwrap(), &cfg).unwrap();
         assert_eq!(r.target.host, "prod.example.com");
         assert_eq!(r.target.user, "alice");
         assert_eq!(r.target.port, 2222);
@@ -1189,7 +1220,7 @@ mod tests {
         b.user = Some("alice".into());
         b.port = Some(2222);
         cfg.hosts.insert("prod".into(), b);
-        let r = resolve_target(parse_target("bob@prod:9000").unwrap(), &cfg);
+        let r = resolve_target(parse_target("bob@prod:9000").unwrap(), &cfg).unwrap();
         assert_eq!(r.target.user, "bob");
         assert_eq!(r.target.port, 9000);
         // Host still comes from the block (the CLI token only names the alias).
@@ -1200,7 +1231,7 @@ mod tests {
     fn alias_miss_applies_defaults_identity_only() {
         let mut cfg = config::ClientConfig::default();
         cfg.defaults.identity = Some("~/id_default".into());
-        let r = resolve_target(parse_target("literal.example.com").unwrap(), &cfg);
+        let r = resolve_target(parse_target("literal.example.com").unwrap(), &cfg).unwrap();
         assert_eq!(r.target.host, "literal.example.com");
         assert_eq!(r.target.port, 4433);
         assert_eq!(r.identity.as_deref(), Some("~/id_default"));
@@ -1214,13 +1245,13 @@ mod tests {
         b.identity = Some("~/id_block".into());
         cfg.hosts.insert("prod".into(), b);
         // Block identity beats [defaults].
-        let r = resolve_target(parse_target("prod").unwrap(), &cfg);
+        let r = resolve_target(parse_target("prod").unwrap(), &cfg).unwrap();
         assert_eq!(r.identity.as_deref(), Some("~/id_block"));
         // With no block identity, [defaults] is used.
         let mut cfg2 = config::ClientConfig::default();
         cfg2.defaults.identity = Some("~/id_default".into());
         cfg2.hosts.insert("prod".into(), empty_block("h"));
-        let r2 = resolve_target(parse_target("prod").unwrap(), &cfg2);
+        let r2 = resolve_target(parse_target("prod").unwrap(), &cfg2).unwrap();
         assert_eq!(r2.identity.as_deref(), Some("~/id_default"));
         // The `-i` flag wins over both (mirrors main()'s chain).
         let flag: Option<std::path::PathBuf> = Some("/flag/id".into());
@@ -1241,7 +1272,7 @@ mod tests {
         let mut b = empty_block("h");
         b.local_forward = vec!["5432:127.0.0.1:5432".into()];
         cfg.hosts.insert("prod".into(), b);
-        let r = resolve_target(parse_target("prod").unwrap(), &cfg);
+        let r = resolve_target(parse_target("prod").unwrap(), &cfg).unwrap();
         // main() appends CLI -L after the block's list.
         let mut local = r.local_forward.clone();
         local.extend(vec!["8080:127.0.0.1:80".to_string()]);

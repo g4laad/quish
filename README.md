@@ -392,7 +392,8 @@ remote_forward = []                        # optional; same syntax as -R
 
 Precedence: CLI flags beat the host block, which beats `[defaults]`, which
 beats the built-in default; forwards append (the block's `-L`/`-R` lists plus
-any given on the CLI both apply).
+any given on the CLI both apply). The default user is `$USER`, or the local
+account that runs `quish` if that is not set.
 
 ### Sharing a login (Linux)
 

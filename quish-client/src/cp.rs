@@ -211,7 +211,7 @@ fn resolve_cp_target(
         port: args.port,
         path: args.connect_path.clone(),
     };
-    let resolved = crate::resolve_target(raw, cfg);
+    let resolved = crate::resolve_target(raw, cfg)?;
     let identity = match args.identity.clone() {
         Some(p) => Some(p),
         None => resolved

@@ -1487,6 +1487,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "nix 0.32.0",
  "postcard",
  "qrcode",
  "quinn",

@@ -41,7 +41,7 @@ impl Selector {
         let raw = crate::parse_target(target)?;
         let cfg = crate::config::load()?;
         let options = Options::default().resolve(&raw.host, &cfg);
-        let resolved = crate::resolve_target(raw, &cfg);
+        let resolved = crate::resolve_target(raw, &cfg)?;
         let identity = match &self.identity {
             Some(path) => Some(path.clone()),
             None => resolved
