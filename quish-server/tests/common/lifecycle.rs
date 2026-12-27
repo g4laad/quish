@@ -885,6 +885,44 @@ async fn request_reset_reaps_stubborn_command_and_releases_pipes() {
 
 #[tokio::test]
 #[ignore]
+async fn nohup_job_outlives_its_command_or_shell() {
+    bounded(async {
+        let server = lifecycle_server();
+        for shell in [false, true] {
+            let mut client = server.lifecycle_client().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // The job also keeps the command's output open. The command ends
+            // right away, often before `nohup` can ignore any signal.
+            let command = format!(
+                "nohup /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; read -r <&3; echo alive >&3' &"
+            );
+            let mut stream = if shell {
+                let mut stream = client.open(ChannelOpen::Shell {
+                    term: "xterm".into(),
+                    cols: 80,
+                    rows: 24,
+                }).await;
+                let input = format!("cd /tmp; {command}\nexit\n").into_bytes();
+                stream.send_data(encode(&ChannelMessage::Data(input)).unwrap().into()).await.unwrap();
+                stream
+            } else {
+                client.open(ChannelOpen::Exec { command }).await
+            };
+            while stream.recv_data().await.unwrap().is_some() {}
+            client.close();
+            let (mut job, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            job.write_all(b"go\n").await.unwrap();
+            let mut reply = String::new();
+            BufReader::new(job).read_line(&mut reply).await.unwrap();
+            assert_eq!(reply, "alive\n", "shell: {shell}");
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn disconnect_kills_pty_background_job() {
     bounded(async {
         let server = lifecycle_server();

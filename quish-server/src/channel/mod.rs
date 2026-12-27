@@ -219,24 +219,26 @@ impl Session {
         }
     }
 
-    /// Like [`Self::complete`], but don't wait for the terminal to close after
-    /// the shell exits: a detached process can hold it open for good.
-    async fn complete_shell(
+    /// Like [`Self::complete`], but don't wait for the output to close after the
+    /// shell or command exits: a job left running can hold it open for good.
+    async fn complete_program(
         mut self,
         input: impl Future<Output = Result<()>>,
         output: Output<'_, '_>,
-        terminal: RegisteredFd,
+        stdout: RegisteredFd,
+        stderr: Option<RegisteredFd>,
     ) -> Result<i32> {
         if let Some(ready) = self.collect.take() {
             let _ = ready.send(());
         }
         let (exited, exit) = oneshot::channel();
         let collect = async {
-            let ((), code) = tokio::try_join!(drain_terminal(output, terminal, exit), async {
-                let code = self.exit.await??;
-                let _ = exited.send(());
-                Ok(code)
-            })?;
+            let ((), code) =
+                tokio::try_join!(drain_program(output, stdout, stderr, exit), async {
+                    let code = self.exit.await??;
+                    let _ = exited.send(());
+                    Ok(code)
+                })?;
             Ok(code)
         };
         tokio::pin!(collect);
@@ -296,35 +298,67 @@ impl Output<'_, '_> {
     }
 }
 
-/// Relay terminal output until it closes. After `exit`, send only what the
-/// kernel still holds, even if a detached process keeps writing.
-async fn drain_terminal(
+/// Relay a program's output until it closes. After `exit`, send only what the
+/// kernel still holds, even if a job left running keeps writing.
+async fn drain_program(
     mut send: Output<'_, '_>,
-    terminal: RegisteredFd,
+    stdout: RegisteredFd,
+    stderr: Option<RegisteredFd>,
     mut exit: oneshot::Receiver<()>,
 ) -> Result<()> {
-    /// More than a Linux terminal can buffer (64 KiB plus one 4 KiB line).
-    const REMAINDER: usize = 128 * 1024;
-    let mut buf = vec![0; 8192];
-    loop {
+    let mut stdout = Some(stdout);
+    let mut stderr = stderr;
+    // Keep the buffers out of the nested session/select futures; moving
+    // those futures can exhaust a runtime worker's stack in debug builds.
+    let mut out = vec![0; 8192];
+    let mut err = vec![0; if stderr.is_some() { 8192 } else { 0 }];
+    while stdout.is_some() || stderr.is_some() {
         tokio::select! {
-            n = read_output(Some(&terminal), &mut buf) => match n {
-                Ok(0) => return Ok(()),
-                Err(e) if shell::pty_closed(&e) => return Ok(()),
+            n = read_output(stdout.as_ref(), &mut out) => match n {
+                Ok(0) => stdout = None,
+                Err(e) if shell::pty_closed(&e) => stdout = None,
                 Err(e) => return Err(e.into()),
-                Ok(n) => send.write(DataFrame::Data(&buf[..n]).encode()?).await?,
+                Ok(n) => send.write(DataFrame::Data(&out[..n]).encode()?).await?,
+            },
+            n = read_output(stderr.as_ref(), &mut err) => match n? {
+                0 => stderr = None,
+                n => send.write(DataFrame::DataErr(&err[..n]).encode()?).await?,
             },
             _ = &mut exit => break,
         }
     }
+    if let Some(stdout) = stdout {
+        drain_remainder(&mut send, &stdout, &mut out, |data| {
+            DataFrame::Data(data).encode()
+        })
+        .await?;
+    }
+    if let Some(stderr) = stderr {
+        drain_remainder(&mut send, &stderr, &mut err, |data| {
+            DataFrame::DataErr(data).encode()
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn drain_remainder(
+    send: &mut Output<'_, '_>,
+    fd: &RegisteredFd,
+    buf: &mut [u8],
+    encode: impl Fn(&[u8]) -> Result<Bytes, quish_proto::CodecError>,
+) -> Result<()> {
+    /// The most that an unprivileged user can make a pipe hold. A terminal holds
+    /// less than 128 KiB.
+    const REMAINDER: usize = 1024 * 1024;
     let mut left = REMAINDER;
     while left > 0 {
-        // An empty read makes the kernel deliver pending writes first, so
-        // WouldBlock means that nothing written before the exit remains.
-        match terminal.get_ref().read(&mut buf) {
+        // An empty terminal read makes the kernel deliver pending writes first,
+        // so WouldBlock means that nothing written before the exit remains.
+        match fd.get_ref().read(buf) {
             Ok(0) => break,
             Ok(n) => {
-                send.write(DataFrame::Data(&buf[..n]).encode()?).await?;
+                send.write(encode(&buf[..n])?).await?;
                 left = left.saturating_sub(n);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -335,34 +369,15 @@ async fn drain_terminal(
     Ok(())
 }
 
-async fn drain_output(
-    mut send: Output<'_, '_>,
-    stdout: RegisteredFd,
-    mut stderr: Option<RegisteredFd>,
-) -> Result<()> {
-    let mut stdout = Some(stdout);
-    // Keep the buffers out of the nested session/select futures; moving
-    // those futures can exhaust a runtime worker's stack in debug builds.
-    let mut out = vec![0; 8192];
-    let mut err = if stderr.is_some() {
-        vec![0; 8192]
-    } else {
-        Vec::new()
-    };
-    while stdout.is_some() || stderr.is_some() {
-        tokio::select! {
-            n = read_output(stdout.as_ref(), &mut out) => match n {
-                Ok(0) => stdout = None,
-                Err(e) => return Err(e.into()),
-                Ok(n) => send.write(DataFrame::Data(&out[..n]).encode()?).await?,
-            },
-            n = read_output(stderr.as_ref(), &mut err) => match n? {
-                0 => stderr = None,
-                n => send.write(DataFrame::DataErr(&err[..n]).encode()?).await?,
-            },
+/// Relay a file helper's output until it closes.
+async fn drain_file(mut send: Output<'_, '_>, file: RegisteredFd) -> Result<()> {
+    let mut buf = vec![0; 8192];
+    loop {
+        match read_output(Some(&file), &mut buf).await? {
+            0 => return Ok(()),
+            n => send.write(DataFrame::Data(&buf[..n]).encode()?).await?,
         }
     }
-    Ok(())
 }
 
 /// Encode + send one frame (any serializable frame type — [`ChannelMessage`] on

@@ -48,13 +48,11 @@ fn signal_group(pid: process::Pid, signal: Signal) {
 /// Shell job control puts jobs in separate process groups. Signal those via
 /// pidfds, checking session membership *after* opening each handle so a reused
 /// numeric pid can never redirect a privileged signal to an unrelated process.
-/// Report whether any jobs (including the leader's own group) need a grace period.
-fn signal_jobs(leader: process::Pid, signal: Signal) -> io::Result<bool> {
+fn signal_jobs(leader: process::Pid, signal: Signal) -> io::Result<()> {
     // /proc can include kernel threads with group/session 0. nix represents
     // that value; rustix::process::Pid requires a nonzero result.
     let leader_id = Pid::from_raw(leader.as_raw_nonzero().get());
     let session_leader = nix::unistd::getsid(Some(leader_id)) == Ok(leader_id);
-    let mut found = false;
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry
@@ -70,8 +68,7 @@ fn signal_jobs(leader: process::Pid, signal: Signal) -> io::Result<bool> {
         }
         let id = Pid::from_raw(pid.as_raw_nonzero().get());
         if nix::unistd::getpgid(Some(id)) == Ok(leader_id) {
-            found = true; // Already covered by signal_group.
-            continue;
+            continue; // Already covered by signal_group.
         }
         if !session_leader || nix::unistd::getsid(Some(id)) != Ok(leader_id) {
             continue;
@@ -81,20 +78,20 @@ fn signal_jobs(leader: process::Pid, signal: Signal) -> io::Result<bool> {
             Err(Errno::SRCH) => continue,
             Err(e) => return Err(e.into()),
         };
-        if nix::unistd::getsid(Some(id)) == Ok(leader_id) {
-            found = true;
-            if let Err(e) = process::pidfd_send_signal(fd, signal)
-                && e != Errno::SRCH
-            {
-                return Err(e.into());
-            }
+        if nix::unistd::getsid(Some(id)) == Ok(leader_id)
+            && let Err(e) = process::pidfd_send_signal(fd, signal)
+            && e != Errno::SRCH
+        {
+            return Err(e.into());
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// Sole waiter and signal owner for a spawned session. The caller must not
-/// wait on its Child handle. Dropping the last sender requests cancellation.
+/// wait on its Child handle. Dropping the last sender requests cancellation,
+/// which ends the whole session. After a normal exit, leave other processes
+/// alone, as OpenSSH does: even SIGHUP could reach a `nohup` job too early.
 pub(crate) async fn supervise_child(
     pid: Pid,
     mut signals: mpsc::Receiver<quish_proto::Signal>,
@@ -104,6 +101,7 @@ pub(crate) async fn supervise_child(
     tokio::pin!(exit);
     let cancelled = loop {
         tokio::select! {
+            biased;
             result = &mut exit => {
                 result?;
                 break false;
@@ -122,20 +120,13 @@ pub(crate) async fn supervise_child(
     signals.close();
 
     tokio::task::spawn_blocking(move || {
-        // A normally exited transfer helper never headed a group. A shell or
-        // exec leader, on the other hand, may leave jobs holding output open.
-        if cancelled || process::getpgid(Some(pid)) == Ok(pid) {
-            signal_group(pid, Signal::HUP);
-            let jobs = signal_jobs(pid, Signal::HUP).unwrap_or_else(|e| {
-                warn!(error = %e, "could not enumerate session jobs");
-                true
-            });
-            if cancelled || jobs {
-                std::thread::sleep(Duration::from_millis(100));
-                signal_group(pid, Signal::KILL);
-                if let Err(e) = signal_jobs(pid, Signal::KILL) {
-                    warn!(error = %e, "could not terminate session jobs");
+        if cancelled {
+            for (signal, grace) in [(Signal::HUP, 100), (Signal::KILL, 0)] {
+                signal_group(pid, signal);
+                if let Err(error) = signal_jobs(pid, signal) {
+                    warn!(%error, "could not signal all session jobs");
                 }
+                std::thread::sleep(Duration::from_millis(grace));
             }
         }
         let (_, status) = retry_on_intr(|| process::waitpid(Some(pid), WaitOptions::empty()))?
@@ -318,25 +309,40 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     #[tokio::test]
-    async fn normal_exit_stops_background_job_holding_output_open() {
-        let (mut output, writer) = UnixStream::pair().unwrap();
-        let child = Command::new("/bin/sh")
-            .args(["-c", "trap '' HUP; sleep 10 & exit 37"])
-            .process_group(0)
-            .stdout(OwnedFd::from(writer))
-            .spawn()
-            .unwrap();
-        let (_signals, rx) = mpsc::channel(1);
-        let pid = Pid::from_raw(child.id() as i32);
-        drop(child); // supervise_child owns waitpid.
-        let code = tokio::time::timeout(Duration::from_secs(3), supervise_child(pid, rx))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(code, 37);
-        output
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        assert_eq!(output.read(&mut [0]).unwrap(), 0, "job still holds stdout");
+    async fn only_cancellation_ends_background_jobs() {
+        for cancel in [false, true] {
+            let (mut output, writer) = UnixStream::pair().unwrap();
+            let end = if cancel { "wait" } else { "exit 37" };
+            let child = Command::new("/bin/sh")
+                .args(["-c", &format!("sleep 60 & echo; {end}")])
+                .process_group(0)
+                .stdout(OwnedFd::from(writer))
+                .spawn()
+                .unwrap();
+            output.read_exact(&mut [0]).unwrap();
+            let (signals, rx) = mpsc::channel(1);
+            let pid = Pid::from_raw(child.id() as i32);
+            drop(child); // supervise_child owns waitpid.
+            let mut signals = Some(signals);
+            if cancel {
+                signals.take();
+            }
+            let code = tokio::time::timeout(Duration::from_secs(3), supervise_child(pid, rx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(code == 37, !cancel);
+            // The job holds the other end for as long as it runs.
+            output
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let read = output.read(&mut [0]);
+            if cancel {
+                assert_eq!(read.unwrap(), 0, "job survived cancellation");
+            } else {
+                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+            }
+        }
     }
 }

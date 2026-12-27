@@ -1,7 +1,6 @@
 //! Exec channels keep accepting signals after negotiated stdin EOF.
 use super::{
-    FrameReader, Frames, Output, Resources, SendHalf, descriptor, drain_output, with_terminal,
-    write_bytes,
+    FrameReader, Frames, Output, Resources, SendHalf, descriptor, with_terminal, write_bytes,
 };
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
@@ -25,12 +24,10 @@ pub(super) async fn run(
     let signals = Some(session.signals.clone());
     with_terminal(reader, &stream, signals, |frames| async {
         let input = pump_input(frames, descriptor(stdin)?, stdin_eof);
-        let output = drain_output(
-            Output::Terminal(&stream),
-            descriptor(stdout)?,
-            Some(descriptor(stderr)?),
-        );
-        session.complete(input, output).await
+        let (stdout, stderr) = (descriptor(stdout)?, descriptor(stderr)?);
+        session
+            .complete_program(input, Output::Terminal(&stream), stdout, Some(stderr))
+            .await
     })
     .await
 }

@@ -1,7 +1,7 @@
 //! File transfers. The helpers do all file access as the user; this side only
 //! pumps their descriptors and never resolves client paths.
 use super::{
-    FrameReader, Frames, Output, Resources, SendHalf, descriptor, drain_output, with_frames,
+    FrameReader, Frames, Output, Resources, SendHalf, descriptor, drain_file, with_frames,
     write_bytes,
 };
 use crate::ipc::Request;
@@ -25,7 +25,7 @@ pub(super) async fn download(
         session
             .complete(
                 no_input(frames),
-                drain_output(Output::File(send), descriptor(out)?, None),
+                drain_file(Output::File(send), descriptor(out)?),
             )
             .await
     })

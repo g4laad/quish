@@ -58,10 +58,15 @@ Remote output stays on stdout and stderr. A nonzero remote exit also prints
 its status on stderr and returns that code. Client errors return 1, and
 Ctrl-C while connecting or at a prompt returns 130.
 
-When a shell or command ends, or its connection is lost, the server also ends
-the jobs it left running, **including those started with `nohup`**. This differs
-from OpenSSH. To keep a job running, start it in its own session with
-`setsid job >job.log 2>&1 </dev/null &`, or use `tmux` or a systemd user service.
+Jobs left running in the background survive when their shell or command exits
+normally, as with OpenSSH. Unlike `ssh`, `quish` does not wait for jobs that still
+hold a command's output, and a job that writes there afterwards fails, so redirect
+it: `quish user@host 'nohup job >job.log 2>&1 &'`.
+
+If the connection is lost or closed first, the server **ends every job of that
+session, including those started with `nohup`**. Restarting the packaged service
+also ends jobs left behind earlier. To protect a job from a lost connection, start
+it with `setsid`, or use `tmux`; a systemd user service survives both.
 
 ### Privilege separation
 

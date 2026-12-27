@@ -28,7 +28,12 @@ pub(super) async fn run(
     let stream = tokio::sync::Mutex::new(send);
     with_terminal(reader, &stream, None, |frames| async {
         session
-            .complete_shell(pump_input(frames, input), Output::Terminal(&stream), output)
+            .complete_program(
+                pump_input(frames, input),
+                Output::Terminal(&stream),
+                output,
+                None,
+            )
             .await
     })
     .await
