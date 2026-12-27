@@ -66,7 +66,16 @@ impl Driver {
         info!(%addr, "connected");
 
         let request = build_connect_request(uri)?;
-        let authorization = build_authorization(&target.user, credentials, &transport).await?;
+        let connected = Instant::now();
+        // Typing a password takes any time, and the server does not wait for it.
+        let (kind, secret) = credentials.read(&target.user).await?;
+        let (transport, host) =
+            if connected.elapsed() < connect::LOGIN_WINDOW && transport.close_reason().is_none() {
+                (transport, host)
+            } else {
+                reconnect(&endpoint, addr, &target.host, transport, &host).await?
+            };
+        let authorization = build_authorization(&target.user, kind, &secret, &transport)?;
         let driver = Self::authenticate(
             Transport {
                 _endpoint: endpoint,
@@ -187,6 +196,24 @@ async fn establish(
     Ok((transport, host))
 }
 
+/// Replace a connection that may be too old for a login. Nothing was sent on it
+/// yet, so this cannot repeat a login.
+async fn reconnect(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    name: &str,
+    old: quinn::Connection,
+    host: &Host,
+) -> Result<(quinn::Connection, Arc<Host>)> {
+    let code = h3::error::Code::H3_NO_ERROR.value();
+    old.close(quinn::VarInt::from_u64(code)?, b"");
+    let host = Arc::new(host.reconnect()?);
+    let transport = handshake(endpoint, addr, name, &host)
+        .await
+        .context("reconnecting after the prompt")?;
+    Ok((transport, host))
+}
+
 async fn handshake(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
@@ -285,6 +312,13 @@ async fn login(
                     }
                 };
                 answer = Some(build_challenge_answer(challenge, read).await?);
+                // Another connection would need a new challenge and a new code.
+                ensure!(
+                    received.elapsed() < CHALLENGE_TTL,
+                    "the answer came too late: a server's question expires after {} seconds; \
+                     log in again",
+                    CHALLENGE_TTL.as_secs()
+                );
             }
             StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
             StatusCode::UPGRADE_REQUIRED => bail!(
@@ -400,26 +434,23 @@ fn socket_target(host: &str, port: u16) -> String {
     }
 }
 
-async fn build_authorization(
+fn build_authorization(
     user: &str,
-    credentials: mux::Credentials<'_>,
+    kind: Kind,
+    secret: &[u8],
     transport: &quinn::Connection,
 ) -> Result<HeaderValue> {
-    let (kind, secret) = credentials.read(user).await?;
     match kind {
-        Kind::Oidc => sensitive(quish_auth::bearer_header(std::str::from_utf8(&secret)?)),
+        Kind::Oidc => sensitive(quish_auth::bearer_header(std::str::from_utf8(secret)?)),
         Kind::Key => {
             let mut binding = Zeroizing::new([0u8; quish_proto::CHANNEL_BINDING_LEN]);
             transport
                 .export_keying_material(&mut binding[..], quish_proto::CHANNEL_BINDING_LABEL, &[])
                 .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
-            let token = Zeroizing::new(quish_auth::pubkey::build_token(&secret, user, &binding)?);
+            let token = Zeroizing::new(quish_auth::pubkey::build_token(secret, user, &binding)?);
             sensitive(quish_auth::bearer_header(&token))
         }
-        Kind::Password => sensitive(quish_auth::basic_header(
-            user,
-            std::str::from_utf8(&secret)?,
-        )),
+        Kind::Password => sensitive(quish_auth::basic_header(user, std::str::from_utf8(secret)?)),
     }
 }
 
@@ -495,6 +526,8 @@ fn negotiate(requested: Capabilities, headers: &http::HeaderMap) -> Result<Capab
     })
 }
 
+/// How long the server accepts an answer to its challenge.
+const CHALLENGE_TTL: Duration = Duration::from_secs(60);
 /// Bound follow-up prompts even if a hostile server keeps asking for codes.
 const MAX_CHALLENGE_ROUNDS: usize = 3;
 

@@ -1,16 +1,18 @@
 //! What the real client shows on a terminal before a session starts.
 
+mod common;
+
 use std::{
     fs::File,
     io::{Read, Write},
-    net::SocketAddr,
     os::unix::ffi::OsStrExt,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
     time::{Duration, Instant},
 };
+
+use common::{Server, challenge, private_home, requests, serve};
 
 use rustix::{
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
@@ -20,66 +22,12 @@ use rustix::{
 const DEADLINE: Duration = Duration::from_secs(20);
 
 /// A server that answers every login with one question.
-fn server(question: &'static str) -> (tokio::runtime::Runtime, SocketAddr) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let context = runtime.enter();
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-    let identity = rustls::sign::CertifiedKey::from_der(
-        vec![cert.cert.der().clone()],
-        key.into(),
-        &quish_tls::PROVIDER,
-    )
-    .unwrap();
-    let tls =
-        quinn::crypto::rustls::QuicServerConfig::try_from(quish_tls::server(identity).unwrap())
-            .unwrap();
-    let endpoint = quinn::Endpoint::server(
-        quinn::ServerConfig::with_crypto(Arc::new(tls)),
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
-    let addr = endpoint.local_addr().unwrap();
-    runtime.spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            tokio::spawn(async move {
-                // The client gives up at any point of this exchange.
-                let _ = challenge(incoming, question).await;
-            });
-        }
-    });
-    drop(context);
-    (runtime, addr)
-}
-
-async fn challenge(incoming: quinn::Incoming, question: &str) -> anyhow::Result<()> {
-    let connection = h3_quinn::Connection::new(incoming.await?);
-    let mut requests = h3::server::builder()
-        .enable_extended_connect(true)
-        .build::<_, bytes::Bytes>(connection)
-        .await?;
-    while let Some(request) = requests.accept().await? {
-        let (_, mut stream) = request.resolve_request().await?;
-        // Dropping an unread request would reset the client's side of it.
-        while stream.recv_data().await?.is_some() {}
-        let challenge = quish_proto::Challenge {
-            token: "token".into(),
-            prompts: vec![quish_proto::Prompt {
-                message: question.into(),
-                echo: false,
-            }],
-        };
-        let response = http::Response::builder()
-            .status(http::StatusCode::UNAUTHORIZED)
-            .header(
-                quish_proto::HEADER_CHALLENGE,
-                quish_proto::encode_challenge(&challenge),
-            )
-            .body(())?;
-        stream.send_response(response).await?;
-        stream.finish().await?;
-    }
-    Ok(())
+fn server(question: &'static str) -> Server {
+    serve(move |_, incoming| async move {
+        let mut requests = requests(incoming.await?).await?;
+        while challenge(&mut requests, question).await.is_ok() {}
+        Ok(())
+    })
 }
 
 /// Type each answer once its question appears. Return the exit code and what was
@@ -130,6 +78,8 @@ fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> (Option<i3
             };
             seen.push_str(&String::from_utf8_lossy(&text));
         }
+        // Nobody answers at once. The server's next step arrives meanwhile.
+        std::thread::sleep(Duration::from_millis(100));
         controller.write_all(answer).unwrap();
     }
     let status = loop {
@@ -147,20 +97,14 @@ fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> (Option<i3
     (status.code(), seen)
 }
 
-fn private_home() -> tempfile::TempDir {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    home
-}
-
 const APPROVE: (&str, &[u8]) = ("(yes/no/fingerprint)? ", b"yes\n");
 
 #[test]
 fn ctrl_c_at_a_prompt_ends_every_mode_with_130() {
-    let (_runtime, addr) = server("code: ");
+    let server = server("code: ");
     let home = private_home();
-    let target = format!("u@{addr}");
-    let port = addr.port().to_string();
+    let target = format!("u@{}", server.addr);
+    let port = server.addr.port().to_string();
     for args in [
         &[target.as_str(), "true"][..],
         &["--control-master", "auto", &target, "true"],
@@ -182,11 +126,37 @@ fn ctrl_c_at_a_prompt_ends_every_mode_with_130() {
     assert_eq!(converse(home.path(), &args, &[interrupt]).0, Some(130));
 }
 
+/// The server gives up on every connection that waits for a password. The client
+/// must log in on another one, without asking twice.
+#[test]
+fn password_typed_after_the_server_closed_the_connection_still_logs_in() {
+    let server = serve(|number, incoming| async move {
+        let connection = incoming.await?;
+        if number % 2 == 0 {
+            connection.close(0x100u32.into(), b"");
+            return Ok(());
+        }
+        let mut requests = requests(connection).await?;
+        challenge(&mut requests, "code: ").await?;
+        challenge(&mut requests, "asked again: ").await
+    });
+    let home = private_home();
+    server.pin(home.path());
+    let target = format!("u@{}", server.addr);
+    let slow = ("password: ", &b"x\n"[..]);
+    for mode in ["no", "auto"] {
+        let args = ["--control-master", mode, &target, "true"];
+        let (code, screen) = converse(home.path(), &args, &[slow, ("code: ", b"\x03")]);
+        assert_eq!(code, Some(130), "{screen:?}");
+        assert_eq!(screen.matches("password: ").count(), 1, "{screen:?}");
+    }
+}
+
 #[test]
 fn server_question_cannot_control_the_terminal() {
-    let (_runtime, addr) = server("\x1b]0;owned\x07\u{9b}2J code: ");
+    let server = server("\x1b]0;owned\x07\u{9b}2J code: ");
     let home = private_home();
-    let target = format!("u@{addr}");
+    let target = format!("u@{}", server.addr);
     let answers = [APPROVE, ("password: ", b"x\n"), ("code: ", b"\x03")];
     for mode in ["no", "auto"] {
         let args = ["--control-master", mode, &target, "true"];

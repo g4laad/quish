@@ -453,8 +453,8 @@ fn update(
 pub(crate) struct Host {
     path: PathBuf,
     key: String,
-    /// The only certificate to accept, once the user has approved it.
-    enrolled: Option<String>,
+    /// The only certificate to accept, once it was approved or connected to.
+    expected: Option<String>,
     unknown: OnceLock<String>,
     approval: OnceLock<Approval>,
 }
@@ -482,10 +482,27 @@ impl Host {
         Ok(Self {
             path,
             key: host_key(key)?,
-            enrolled: None,
+            expected: None,
             unknown: OnceLock::new(),
             approval: OnceLock::new(),
         })
+    }
+
+    /// Verify another connection to the same host, for exactly this certificate.
+    fn expecting(&self, fingerprint: &str) -> Self {
+        Self {
+            path: self.path.clone(),
+            key: self.key.clone(),
+            expected: Some(fingerprint.to_owned()),
+            unknown: OnceLock::new(),
+            approval: OnceLock::new(),
+        }
+    }
+
+    /// Trust for reconnecting. It must hold again, and for the same certificate.
+    pub(crate) fn reconnect(&self) -> Result<Self> {
+        let approval = self.approval.get().context("missing host verification")?;
+        Ok(self.expecting(&approval.fingerprint))
     }
 
     /// The host and the certificate fingerprint that need the user's approval,
@@ -507,13 +524,7 @@ impl Host {
             },
         )?;
         eprintln!("quish: pinned new host key for {} (SHA-256 {fp})", self.key);
-        Ok(Self {
-            path: self.path.clone(),
-            key: self.key.clone(),
-            enrolled: Some(fp.clone()),
-            unknown: OnceLock::new(),
-            approval: OnceLock::new(),
-        })
+        Ok(self.expecting(fp))
     }
 
     fn pins(&self) -> Result<Option<Pins>> {
@@ -528,10 +539,10 @@ impl Host {
     ) -> Result<()> {
         let fp = quish_proto::cert_fingerprint(der);
         ensure!(
-            self.enrolled
+            self.expected
                 .as_ref()
-                .is_none_or(|approved| *approved == fp),
-            "{} presented a different certificate than the one just approved — \
+                .is_none_or(|expected| *expected == fp),
+            "{} presented a different certificate than a moment ago — \
              possible MITM; refusing to connect",
             self.key
         );

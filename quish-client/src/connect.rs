@@ -27,6 +27,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// give up after `IDLE_TIMEOUT`.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The server closes a connection without a login request after 30 seconds.
+/// Leave time for the request itself to arrive.
+pub(crate) const LOGIN_WINDOW: Duration = Duration::from_secs(20);
+
 pub(crate) fn client_tls(
     host: Arc<Host>,
     roots: rustls::RootCertStore,

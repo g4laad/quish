@@ -158,7 +158,9 @@ work — the worker binds while still root, then drops privileges.
 
 ## Client auth
 
-- **Password** (default): prompted, or `QUISH_PASSWORD` for scripts.
+- **Password** (default): prompted, or `QUISH_PASSWORD` for scripts. If typing it
+  takes longer than the server waits, `quish` reconnects first and sends it only
+  to the same certificate.
 - **Public key**: upgrade the server first. `quish keygen` creates an OpenSSH
   `ssh-mldsa44-ed25519` identity at `~/.config/quish/id_mldsa44_ed25519` and its
   `.pub` (0600/0644, neither overwritten). `-t p384` and `-t ed25519` still

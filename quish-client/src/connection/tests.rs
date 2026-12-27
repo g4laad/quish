@@ -329,23 +329,82 @@ async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
     )
 }
 
-#[tokio::test]
-async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certificate() {
+/// A server with a certificate that no root vouches for, and its fingerprint.
+fn self_signed() -> (quinn::ServerConfig, String) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = cert.cert.der().clone();
+    let fingerprint = quish_proto::cert_fingerprint(&der);
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let identity =
+        rustls::sign::CertifiedKey::from_der(vec![der], key.into(), &quish_tls::PROVIDER).unwrap();
+    let tls = QuicServerConfig::try_from(quish_tls::server(identity).unwrap()).unwrap();
+    (quinn::ServerConfig::with_crypto(Arc::new(tls)), fingerprint)
+}
+
+fn private_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
 
-    let config = || {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let fingerprint = quish_proto::cert_fingerprint(&der);
-        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let identity =
-            rustls::sign::CertifiedKey::from_der(vec![der], key.into(), &quish_tls::PROVIDER)
-                .unwrap();
-        let tls = QuicServerConfig::try_from(quish_tls::server(identity).unwrap()).unwrap();
-        (quinn::ServerConfig::with_crypto(Arc::new(tls)), fingerprint)
-    };
-    let (first, approved) = config();
-    let (second, _) = config();
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+/// The server's certificate may only change if the client never saw the old one,
+/// even if the user trusts both.
+#[tokio::test]
+async fn reconnecting_accepts_only_the_same_certificate_and_only_while_trusted() {
+    let (first, old) = self_signed();
+    let (second, new) = self_signed();
+    let server = quinn::Endpoint::server(first.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = connect::endpoint(addr).unwrap();
+    let acceptor = server.clone();
+    let _acceptor = tokio::spawn(async move {
+        while let Some(incoming) = acceptor.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let name = "localhost:4433";
+    for (swapped, removed) in [(false, false), (true, false), (false, true)] {
+        let home = private_dir();
+        let path = home.path().join("known_hosts");
+        let pin = |action: Action| action.apply(&path).unwrap();
+        pin(Action::Add {
+            host: name.into(),
+            sha256: old.clone(),
+            minimum: Default::default(),
+        });
+        server.set_server_config(Some(first.clone()));
+        let host = Arc::new(Host::new(path.clone(), name).unwrap());
+        let transport = handshake(&client, addr, "localhost", &host).await.unwrap();
+        if swapped {
+            pin(Action::Rotate {
+                host: name.into(),
+                old_sha256: old.clone(),
+                new_sha256: new.clone(),
+                window_secs: 300,
+                minimum: None,
+            });
+            server.set_server_config(Some(second.clone()));
+        }
+        if removed {
+            pin(Action::Remove { host: name.into() });
+        }
+        let result = timeout(
+            DEADLINE,
+            reconnect(&client, addr, "localhost", transport, &host),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_ok(), !swapped && !removed, "{:?}", result.err());
+    }
+}
+
+#[tokio::test]
+async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certificate() {
+    let (first, approved) = self_signed();
+    let (second, _) = self_signed();
     let server = quinn::Endpoint::server(first.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = server.local_addr().unwrap();
     let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -359,10 +418,7 @@ async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certifica
 
     // What happens while the user decides, and whether the login may go on.
     for (accepted, swapped) in [(false, false), (true, true), (true, false)] {
-        let home = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let home = private_dir();
         let path = home.path().join("known_hosts");
         let host = Host::new(path.clone(), "localhost:4433").unwrap();
         server.set_server_config(Some(first.clone()));
