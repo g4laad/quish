@@ -1222,6 +1222,22 @@ mod tests {
         assert_eq!(target.path, "/flag");
     }
 
+    #[test]
+    fn secret_path_without_a_leading_slash_is_refused() {
+        let mut cfg = crate::config::ClientConfig::default();
+        cfg.hosts
+            .insert("box".into(), block_with_path("host.example.com", "custom"));
+        let resolve = |flag: Option<&str>| {
+            let args = cp_args(None, flag.map(Into::into));
+            resolve_cp_target(None, "box".into(), &args, &cfg)
+        };
+        for flag in [None, Some("flag"), Some("")] {
+            let error = resolve(flag).err().unwrap().to_string();
+            assert!(error.contains("must start with '/'"), "{error}");
+        }
+        assert_eq!(resolve(Some("/flag")).unwrap().0.path, "/flag");
+    }
+
     // No flag and no block: the built-in default.
     #[test]
     fn cp_defaults_to_quish_path() {

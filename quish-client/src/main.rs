@@ -227,6 +227,10 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
         .path
         .or_else(|| block.and_then(|b| b.path.clone()))
         .unwrap_or_else(|| quish_proto::DEFAULT_PATH.to_string());
+    anyhow::ensure!(
+        path.starts_with('/'),
+        "secret path `{path}` must start with '/'"
+    );
     let identity = block
         .and_then(|b| b.identity.clone())
         .or_else(|| cfg.defaults.identity.clone());
