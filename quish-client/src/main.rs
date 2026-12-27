@@ -14,6 +14,8 @@ mod prompt;
 mod signals;
 mod terminal;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use quish_auth::totp::{self, Algorithm as TotpAlgorithm};
@@ -426,15 +428,14 @@ fn main() {
     }
 }
 
-fn block_on(work: impl Future<Output = Result<i32>>) -> Result<i32> {
+/// Run `work`, then give blocking calls that outlived it up to `grace`. A write
+/// to a full pipe or a name lookup may never return.
+fn block_on(work: impl Future<Output = Result<i32>>, grace: Duration) -> Result<i32> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(work);
-    if matches!(&result, Err(error) if error.is::<signals::Ended>()) {
-        // Nothing has started that needs cleanup. Do not wait for a name lookup.
-        runtime.shutdown_background();
-    }
+    runtime.shutdown_timeout(grace);
     result
 }
 
@@ -456,7 +457,8 @@ fn cli() -> Result<()> {
         Some(Command::Control { action }) => return action.run(),
         Some(Command::KnownHosts { action }) => return action.run(),
         Some(Command::Cp(a)) => {
-            std::process::exit(block_on(cp::run_cp(a))?);
+            // An abandoned download removes its staging file in this time.
+            std::process::exit(block_on(cp::run_cp(a), Duration::from_secs(5))?);
         }
         Some(Command::Keygen {
             key_type,
@@ -495,15 +497,19 @@ fn cli() -> Result<()> {
             .transpose()?,
     };
 
-    let code = block_on(run(
-        resolved.target,
-        identity,
-        options,
-        args.connect.command,
-        args.connect.no_command,
-        local_forward,
-        remote_forward,
-    ))?;
+    // Output that belongs to the result was written before `run` returned.
+    let code = block_on(
+        run(
+            resolved.target,
+            identity,
+            options,
+            args.connect.command,
+            args.connect.no_command,
+            local_forward,
+            remote_forward,
+        ),
+        Duration::ZERO,
+    )?;
     if code != 0 {
         terminal::notice(format_args!("remote session exited with status {code}"));
     }

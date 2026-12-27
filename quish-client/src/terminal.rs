@@ -127,10 +127,22 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
     }
 }
 
-/// Tell the user something, if anyone is still there to read it.
+/// Tell the user something, if anyone is still there to read it. A full pipe
+/// must not keep us from exiting, and stderr often shares one with stdout.
 pub fn notice(text: std::fmt::Arguments<'_>) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "quish: {text}");
+
+    // Enough for a reader that is only slow.
+    let wait = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let stderr = std::io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    if poll(&mut fds, Some(&wait)).is_ok_and(|ready| ready > 0) {
+        let _ = writeln!(stderr.lock(), "quish: {text}");
+    }
 }
 
 /// Write what has already arrived in one go, up to about this much. Each write to

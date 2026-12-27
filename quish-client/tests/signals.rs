@@ -127,6 +127,35 @@ fn ended_command_closes_the_connection() {
     }
 }
 
+/// Nobody reads the output any more, as in `quish host cmd 2>&1 | less` with the
+/// pager suspended.
+#[test]
+fn full_output_pipe_does_not_keep_the_client_running() {
+    let server = serve(|_, incoming| async move {
+        let mut requests = requests(incoming.await?).await?;
+        accept_login(&mut requests).await?;
+        let mut stream = channel(&mut requests).await?;
+        let data = quish_proto::encode(&ChannelMessage::Data(vec![0; 32 * 1024]))?;
+        loop {
+            stream.send_data(data.clone().into()).await?;
+        }
+    });
+    let home = private_home();
+    server.pin(home.path());
+    let target = format!("u@{}", server.addr);
+    let (mut output, pipe) = std::io::pipe().unwrap();
+    let child = quish(home.path(), &[&target, "yes"])
+        .stdout(pipe.try_clone().unwrap())
+        .stderr(pipe)
+        .spawn()
+        .unwrap();
+    output.read_exact(&mut [0]).unwrap();
+    // Let the client fill the pipe and block.
+    std::thread::sleep(Duration::from_millis(300));
+    send(&child, Signal::TERM);
+    assert_eq!(wait(child), Some(143));
+}
+
 #[test]
 fn nohup_still_protects_a_copy() {
     let (server, _closed) = stalling_server();
