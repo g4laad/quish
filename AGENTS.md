@@ -15,10 +15,11 @@ Rust 2024 Cargo workspace. Build with `cargo build --release`; for PAM use
 - `quish-auth`: registry, `UserPolicy`, PAM, public keys, OIDC and TOTP.
   Add auth methods via `AuthBackend` and registry dispatch.
 - `quish-server` (`quishd`): `monitor/`, `worker.rs`, `ipc.rs`, `signproxy.rs`,
-  `privdrop.rs`, `transport/`, `channel/`, `ratelimit.rs` and `config.rs`.
+  `privdrop.rs`, `nofile.rs`, `transport/`, `channel/`, `ratelimit.rs` and
+  `config.rs`.
   CLI flags override server TOML. `dist/` holds deployment and PAM files.
 - `quish-client` (`quish`): `connect.rs`, `connection/`, `known_hosts/`,
-  `terminal.rs`, `cp/`, `mux/` and `config.rs`.
+  `terminal.rs`, `prompt.rs`, `forward.rs`, `cp/`, `mux/` and `config.rs`.
 
 For wire changes, see [How it works](README.md#how-it-works): v3 separates login
 from credential-free channel CONNECTs. Use H3 DATA, not raw QUIC streams.
@@ -34,7 +35,9 @@ For rootless development only (any password, no privilege separation), run
 - Limit edits and actions to the requested task. Ask before destructive actions,
   expanding scope or changing sandbox permissions. Merge only with `git merge --ff-only`.
 - Add dependencies via `cargo add`, never by editing manifest versions by hand.
-- Keep `unsafe_code = "deny"` across the workspace, without exceptions. Use
+- Keep `unsafe_code = "deny"` across the workspace. The only exception is
+  `RegisteredFd` in `registered_fd.rs`: Tokio offers no safe way to register a
+  descriptor. Never add another. Use
   `pam-client` for PAM, safe re-exec instead of `fork`, and safe `OwnedFd`
   receipt for `SCM_RIGHTS` in `ipc.rs`.
 - Preserve [privilege separation](README.md#privilege-separation). Only the monitor
