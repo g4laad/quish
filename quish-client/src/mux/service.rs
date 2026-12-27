@@ -134,6 +134,7 @@ pub(super) async fn run(
     let mut leases = FuturesUnordered::new();
     let mut pending = FuturesUnordered::new();
     let mut drain_reason = None;
+    let mut retired = false;
     let mut idle = None;
     let (mut socket, request) = handshake(first).await?;
     ensure!(
@@ -142,6 +143,7 @@ pub(super) async fn run(
     );
     host.revalidate()?;
     ensure!(!conn.admission().is_expired(), "login expired");
+    listener.ready()?;
     let mut next = 0;
     master.attach(&mut socket, next).await?;
     let (tx, rx) = mpsc::channel(PER_LEASE);
@@ -160,8 +162,11 @@ pub(super) async fn run(
                 drain_reason = Some("login expired");
                 // Active leases may last for days. Let a new login take over the
                 // name meanwhile. After `stop`, the user wants no new master.
-                if !active.is_empty() && let Err(error) = listener.retire(&id) {
-                    tracing::debug!(master = %id, %error, "cannot retire");
+                if !active.is_empty() {
+                    match listener.retire(&id) {
+                        Ok(()) => retired = true,
+                        Err(error) => tracing::debug!(master = %id, %error, "cannot retire"),
+                    }
                 }
                 continue;
             }
@@ -194,19 +199,19 @@ pub(super) async fn run(
                 drain_reason = Some("stop");
                 Reply::Ok
             }
+            // Hang up instead of refusing: the caller then elects a successor.
             Request::Attach(k)
                 if k == key
-                    && drain_reason.is_none()
-                    && !conn.admission().is_expired()
-                    && active.len() < 64 =>
+                    && (retired || (drain_reason.is_none() && conn.admission().is_expired())) =>
             {
+                continue;
+            }
+            Request::Attach(k) if k == key && drain_reason.is_none() && active.len() < 64 => {
                 if host.revalidate().is_err() {
                     Reply::Untrusted
                 } else if idle.is_some_and(|deadline| Instant::now() >= deadline) {
                     // A ready handshake can win select! against an elapsed timer.
                     break "idle timeout";
-                } else if conn.admission().is_expired() {
-                    Reply::Refused
                 } else {
                     next += 1;
                     if master.attach(&mut socket, next).await.is_ok() {

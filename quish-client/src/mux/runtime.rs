@@ -62,6 +62,17 @@ fn same_inode(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
+/// Mark the start of an election in its lock file. The mark stays until the
+/// master is ready, so whoever gets the lock next can tell a login that failed
+/// from one that ended.
+pub(super) fn begin_election(lock: &File) -> Result<()> {
+    lock.set_len(1).context("marking the master election")
+}
+
+pub(super) fn election_failed(lock: &File) -> Result<bool> {
+    Ok(lock.metadata()?.len() != 0)
+}
+
 fn verify_peer(stream: &UnixStream, uid: u32) -> Result<()> {
     ensure!(stream.peer_cred()?.uid() == uid, "wrong master peer UID");
     Ok(())
@@ -126,7 +137,12 @@ impl Runtime {
             Err(Errno::NOENT) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        validate(&fs::fstat(&inode)?, FileType::Socket, geteuid().as_raw())?;
+        let stat = fs::fstat(&inode)?;
+        if stat.st_nlink == 0 {
+            // Its master ended between the two calls.
+            return Ok(None);
+        }
+        validate(&stat, FileType::Socket, geteuid().as_raw())?;
         Ok(Some(inode))
     }
 
@@ -246,6 +262,14 @@ impl Bound {
         let (stream, _) = self.listener.accept().await?;
         verify_peer(&stream, geteuid().as_raw())?;
         Ok(stream)
+    }
+
+    /// The election succeeded: later waiters may start the next one.
+    pub(crate) fn ready(&self) -> Result<()> {
+        if let Some(lock) = &self.lock {
+            lock.set_len(0).context("completing the master election")?;
+        }
+        Ok(())
     }
 
     /// Leave the public name to a successor, but stay reachable for local
@@ -470,6 +494,26 @@ mod tests {
         assert!(verify_peer(&client, wrong_uid).is_err());
         assert!(verify_peer(&server, wrong_uid).is_err());
         assert!(validate(&fs::stat(path).unwrap(), FileType::Socket, wrong_uid).is_err());
+    }
+
+    #[test]
+    fn a_name_that_disappears_during_lookup_is_absent() {
+        let (_root, runtime, path) = setup();
+        let ending = runtime.clone();
+        let masters = std::thread::spawn(move || {
+            for _ in 0..500 {
+                drop(StdListener::bind(&path).unwrap());
+                chmod(&path, 0o600);
+                fs::unlinkat(&*ending.dir, ID, AtFlags::empty()).unwrap();
+            }
+        });
+        while !masters.is_finished() {
+            if let Err(error) = runtime.socket(ID) {
+                // Only the mode may be seen half set up by this test's `bind`.
+                assert!(error.to_string().contains("mode 0600"), "{error:#}");
+            }
+        }
+        masters.join().unwrap();
     }
 
     #[test]

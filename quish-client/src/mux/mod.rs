@@ -19,7 +19,7 @@ pub(crate) use control::Control;
 use quish_client::{Admission, Channel, Connection};
 use runtime::Runtime;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Duration};
+use std::{fs::File, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 const STARTUP: Duration = Duration::from_secs(120);
 const HANDSHAKE: Duration = Duration::from_secs(5);
+const RETRY: Duration = Duration::from_millis(20);
 const DRAIN: u8 = 2;
 type TicketRequest = oneshot::Sender<Option<wire::Token>>;
 
@@ -279,18 +280,40 @@ pub(crate) async fn run(
     let runtime = Runtime::open()?;
     let persist = options.control_persist.map_or(Duration::ZERO, |p| p.0);
     let attach = timeout(STARTUP, async {
-        let mut lease = acquire(&runtime, &id, mode, target, &method, identity, persist).await?;
-        wire::send(&mut lease, &Request::Attach(id.clone())).await?;
-        // Another process may have started this master, and sees why it failed.
-        match wire::recv(&mut lease)
-            .await
-            .context("the shared login ended before accepting this command; run it again")?
-        {
-            Reply::Attached(generation, lease_id, lifetime) => {
-                Ok((lease, generation, lease_id, lifetime))
+        let mut waited = false;
+        loop {
+            let (mut lease, started) = match elect(&runtime, &id, mode, waited).await? {
+                Election::Running(lease) => (lease, false),
+                Election::Won(lock) => {
+                    runtime::begin_election(&lock)?;
+                    let lease = bootstrap::start(lock, target, &method, identity, persist).await?;
+                    (lease, true)
+                }
+            };
+            let reply = async {
+                wire::send(&mut lease, &Request::Attach(id.clone())).await?;
+                wire::recv(&mut lease).await
+            };
+            match reply.await {
+                Ok(Reply::Attached(generation, lease_id, lifetime)) => {
+                    return Ok((lease, generation, lease_id, lifetime));
+                }
+                Ok(Reply::Untrusted) => {
+                    bail!("shared host trust changed; refusing attachment")
+                }
+                Ok(_) => bail!("master refused attachment"),
+                // Someone else's master ended, and no work had been sent. The
+                // next election knows whether it had ever been ready.
+                Err(error) if !started && hung_up(&error) => {
+                    waited = true;
+                    tokio::time::sleep(RETRY).await;
+                }
+                Err(error) => {
+                    return Err(error).context(
+                        "the shared login ended before accepting this command; run it again",
+                    );
+                }
             }
-            Reply::Untrusted => bail!("shared host trust changed; refusing attachment"),
-            _ => bail!("master refused attachment"),
         }
     });
     let (mut lease, generation, lease_id, lifetime) =
@@ -403,36 +426,38 @@ async fn monitor_lease(
     }
 }
 
-async fn acquire(
-    runtime: &Runtime,
-    id: &str,
-    mode: Mode,
-    target: &Target,
-    method: &Method,
-    identity: Option<&Path>,
-    persist: Duration,
-) -> Result<UnixStream> {
-    if let Some(stream) = runtime.connect(id).await? {
-        return Ok(stream);
-    }
-    ensure!(mode == Mode::Auto, "no ready master");
-    if let Some(lock) = runtime.try_lock(id)? {
-        if let Some(stream) = runtime.connect(id).await? {
-            return Ok(stream);
-        }
-        return bootstrap::start(lock, target, method, identity, persist).await;
-    }
-    // Never elect a second starter after observing an election in progress.
+enum Election {
+    /// A master that is ready, or still logging in for another process.
+    Running(UnixStream),
+    /// Nobody else has a master. The lock holder may start one.
+    Won(File),
+}
+
+/// `waited` says that we already depended on someone else's master. If that one
+/// never became ready, report it instead of asking the user to log in again.
+async fn elect(runtime: &Runtime, id: &str, mode: Mode, mut waited: bool) -> Result<Election> {
     loop {
-        tokio::time::sleep(Duration::from_millis(20)).await;
         if let Some(stream) = runtime.connect(id).await? {
-            return Ok(stream);
+            return Ok(Election::Running(stream));
         }
-        ensure!(
-            runtime.try_lock(id)?.is_none(),
-            "another quish could not start the shared login; run this again to see why"
-        );
+        ensure!(mode == Mode::Auto, "no ready master");
+        if let Some(lock) = runtime.try_lock(id)? {
+            ensure!(
+                !waited || !runtime::election_failed(&lock)?,
+                "another quish could not start the shared login; run this again to see why"
+            );
+            return Ok(Election::Won(lock));
+        }
+        waited = true;
+        tokio::time::sleep(RETRY).await;
     }
+}
+
+fn hung_up(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))
 }
 
 #[cfg(test)]
@@ -459,6 +484,55 @@ mod tests {
             _ = monitor_lease(&mut lease, requests, &admission) => panic!("lease lost"),
             result = timeout(HANDSHAKE, exchange) => result?,
         }
+    }
+
+    #[tokio::test]
+    async fn waiters_replace_a_finished_master_but_report_a_failed_start() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir_in("/tmp")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let runtime = Runtime::open_at(dir.path())?;
+        let id = "a".repeat(64);
+        for ready in [true, false] {
+            let lock = runtime.try_lock(&id)?.unwrap();
+            runtime::begin_election(&lock)?;
+            let held = lock.try_clone()?;
+            let master = runtime.bind(&id, lock)?;
+            if ready {
+                master.ready()?;
+            }
+            // One command is connected but not accepted, as during a shutdown.
+            let Election::Running(mut lease) = elect(&runtime, &id, Mode::Auto, false).await?
+            else {
+                panic!("elected next to a live master");
+            };
+            wire::send(&mut lease, &Request::Attach(id.clone())).await?;
+            drop(master);
+            let error = wire::recv::<Reply>(&mut lease).await.err().unwrap();
+            assert!(hung_up(&error), "{error:#}");
+            assert!(elect(&runtime, &id, Mode::Require, true).await.is_err());
+
+            // Another one finds the lock still held but the name gone.
+            let waiter = elect(&runtime, &id, Mode::Auto, false);
+            tokio::pin!(waiter);
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            drop(held);
+            let check = |result: Result<Election>| match result {
+                Ok(Election::Won(_)) => assert!(ready),
+                Ok(Election::Running(_)) => panic!("connected to a dead master"),
+                Err(error) => {
+                    assert!(!ready);
+                    assert!(error.to_string().contains("could not start"), "{error:#}");
+                }
+            };
+            check(timeout(HANDSHAKE, waiter).await?);
+            check(elect(&runtime, &id, Mode::Auto, true).await);
+        }
+        // A fresh invocation may try again after the failure.
+        let retry = elect(&runtime, &id, Mode::Auto, false).await?;
+        assert!(matches!(retry, Election::Won(_)));
+        Ok(())
     }
 
     #[test]
