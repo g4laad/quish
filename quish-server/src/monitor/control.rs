@@ -504,13 +504,13 @@ mod tests {
         }
     }
 
-    fn test_uid(name: &str) -> Result<u32> {
-        match name {
-            "alice" | "verified" => Ok(1000),
-            "bob" | "late" => Ok(1001),
-            "retry" => Ok(1002),
-            _ => anyhow::bail!("unknown test account"),
-        }
+    fn test_uid(name: &str) -> Result<Option<u32>> {
+        Ok(match name {
+            "alice" | "verified" => Some(1000),
+            "bob" | "late" => Some(1001),
+            "retry" => Some(1002),
+            _ => None,
+        })
     }
 
     fn test_registry(backends: Vec<Box<dyn AuthBackend>>) -> Arc<AccountRegistry> {

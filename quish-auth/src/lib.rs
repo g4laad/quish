@@ -13,6 +13,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use anyhow::Context as _;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -203,11 +204,14 @@ pub struct Account {
     pub uid: u32,
 }
 
+/// Resolves a login name to its UID, or to `None` if there is no such account.
+pub type AccountLookup = fn(&str) -> anyhow::Result<Option<u32>>;
+
 /// A monitor must never commit a name-only verdict or resolve the name again
 /// between checking UID-based policy and committing the login.
 pub struct AccountRegistry {
     registry: Registry,
-    lookup: fn(&str) -> anyhow::Result<u32>,
+    lookup: AccountLookup,
     composite_uids: HashSet<u32>,
     account_check: Option<fn(&str, IpAddr) -> bool>,
 }
@@ -233,14 +237,19 @@ impl AccountRegistry {
                 let peer = conn.peer_addr.ip();
                 let denied = self.registry.policy.deny_users.clone();
                 let account = tokio::task::spawn_blocking(move || {
-                    let uid = lookup(&name).ok()?;
+                    let uid = lookup(&name).ok()??;
                     // Another name for a denied account is still that account.
-                    // Denied names need not exist, now or at startup.
-                    if denied
-                        .iter()
-                        .any(|user| lookup(user).is_ok_and(|id| id == uid))
-                    {
-                        return None;
+                    // Denied names need not exist, now or at startup, but a
+                    // failed lookup cannot rule out that this is one of them.
+                    for user in &denied {
+                        match lookup(user) {
+                            Ok(id) if id != Some(uid) => {}
+                            Ok(_) => return None,
+                            Err(error) => {
+                                tracing::warn!(%user, %error, "cannot check deny_users; refusing a login");
+                                return None;
+                            }
+                        }
                     }
                     check
                         .is_none_or(|check| check(&name, peer))
@@ -281,15 +290,12 @@ impl Registry {
 
     /// Bind each successful login to a UID and protect every alias of a
     /// composite-required account. Fail startup if a configured name is missing.
-    pub fn with_account_ids(
-        self,
-        lookup: fn(&str) -> anyhow::Result<u32>,
-    ) -> anyhow::Result<AccountRegistry> {
+    pub fn with_account_ids(self, lookup: AccountLookup) -> anyhow::Result<AccountRegistry> {
         let composite_uids = self
             .policy
             .require_composite_users
             .iter()
-            .map(|user| lookup(user))
+            .map(|user| lookup(user)?.with_context(|| format!("no such user: {user}")))
             .collect::<anyhow::Result<_>>()?;
         Ok(AccountRegistry {
             registry: self,
@@ -638,10 +644,10 @@ mod tests {
 
     #[tokio::test]
     async fn composite_minimum_covers_uid_aliases_and_fails_closed_on_lookup_errors() {
-        fn lookup(name: &str) -> anyhow::Result<u32> {
+        fn lookup(name: &str) -> anyhow::Result<Option<u32>> {
             match name {
-                "alice" | "alias" => Ok(1000),
-                "bob" => Ok(1001),
+                "alice" | "alias" => Ok(Some(1000)),
+                "bob" => Ok(Some(1001)),
                 _ => anyhow::bail!("unresolved account"),
             }
         }
@@ -673,11 +679,12 @@ mod tests {
 
     #[tokio::test]
     async fn denied_account_is_denied_under_every_name() {
-        fn lookup(name: &str) -> anyhow::Result<u32> {
+        fn lookup(name: &str) -> anyhow::Result<Option<u32>> {
             match name {
-                "root" | "toor" => Ok(0),
-                "alice" => Ok(1000),
-                _ => anyhow::bail!("unresolved account"),
+                "root" | "toor" => Ok(Some(0)),
+                "alice" => Ok(Some(1000)),
+                "ghost" => Ok(None),
+                _ => anyhow::bail!("directory unavailable"),
             }
         }
         // A denied name without an account must not block anyone else.
@@ -697,6 +704,23 @@ mod tests {
             let verdict = registry.verdict(Some(&header), &conn()).await;
             assert_eq!(matches!(verdict, Verdict::Allow { .. }), allowed, "{name}");
         }
+        // This name may be another one for `alice`.
+        let policy = UserPolicy {
+            deny_users: vec!["unresolvable".into()],
+            ..Default::default()
+        };
+        let registry = Registry::new(
+            vec![Box::new(DevInsecureBackend::new("alice".into()))],
+            Duration::ZERO,
+            policy,
+        )
+        .with_account_ids(lookup)
+        .unwrap();
+        let header = basic_header("alice", "pw");
+        assert_eq!(
+            registry.verdict(Some(&header), &conn()).await,
+            Verdict::Deny
+        );
     }
 
     #[tokio::test]
@@ -706,7 +730,7 @@ mod tests {
             Duration::ZERO,
             UserPolicy::default(),
         )
-        .with_account_ids(|_| anyhow::bail!("account removed"))
+        .with_account_ids(|_| Ok(None))
         .unwrap();
         let header = basic_header("alice", "pw");
         assert_eq!(
@@ -744,7 +768,7 @@ mod tests {
         ];
         for (check, allowed) in checks.into_iter().zip([true, false]) {
             let registry = Registry::new(vec![Box::new(Any)], Duration::ZERO, Default::default())
-                .with_account_ids(|_| Ok(1000))
+                .with_account_ids(|_| Ok(Some(1000)))
                 .unwrap()
                 .with_account_check(check);
             for (header, allowed) in [(&key, allowed), (&jwt, allowed), (&password, true)] {

@@ -161,7 +161,9 @@ pub(super) fn build_registry(
         backends.push(Box::new(quish_auth::oidc::OidcBackend::new(oidc)));
     }
     let registry = Registry::new(backends, crate::FAIL_DELAY, policy)
-        .with_account_ids(|name| Ok(crate::privdrop::lookup_user(name)?.uid.as_raw()))
+        .with_account_ids(
+            |name| Ok(crate::privdrop::find_user(name)?.map(|user| user.uid.as_raw())),
+        )
         .context("resolving require_composite_users")?;
     #[cfg(feature = "pam")]
     let registry = registry.with_account_check(|user, peer| {

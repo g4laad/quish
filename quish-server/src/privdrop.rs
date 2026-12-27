@@ -18,9 +18,17 @@ use crate::ipc;
 
 /// Look up a user's uid/gid/home/shell from the passwd database.
 pub fn lookup_user(name: &str) -> Result<User> {
-    User::from_name(name)
-        .with_context(|| format!("looking up user {name}"))?
-        .with_context(|| format!("no such user: {name}"))
+    find_user(name)?.with_context(|| format!("no such user: {name}"))
+}
+
+/// `None` if the account does not exist. An error means that it is unknown.
+pub(crate) fn find_user(name: &str) -> Result<Option<User>> {
+    use nix::errno::Errno;
+    match User::from_name(name) {
+        // Some name services report a missing account like this.
+        Err(Errno::ENOENT | Errno::ESRCH) => Ok(None),
+        result => result.with_context(|| format!("looking up user {name}")),
+    }
 }
 
 /// Resolve current account details without ever changing the login's UID.
