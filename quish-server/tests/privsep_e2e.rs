@@ -2045,6 +2045,98 @@ fn account_without_a_usable_shell_cannot_copy_files_privsep() {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// The test user's authorized key, removed when dropped.
+struct TestKey {
+    dir: tempfile::TempDir,
+    authorized: PathBuf,
+}
+
+impl TestKey {
+    fn authorize() -> Self {
+        let dir = private_dir();
+        let key = dir.path().join("id");
+        let generated = Command::new(quish_client())
+            .args(["keygen", "-o", key.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+        let directory = PathBuf::from(format!("/home/{}/.config/quish", test_user()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let authorized = directory.join("authorized_keys");
+        std::fs::copy(dir.path().join("id.pub"), &authorized).unwrap();
+        Self { dir, authorized }
+    }
+
+    fn login(&self, server: &PrivsepServer) -> Output {
+        let key = self.dir.path().join("id");
+        let target = format!("{}@{}", test_user(), server.addr);
+        run_client(
+            server,
+            &["-i", key.to_str().unwrap(), &target, "true"],
+            None,
+        )
+    }
+}
+
+impl Drop for TestKey {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.authorized);
+    }
+}
+
+fn assert_login_refused(out: &Output) {
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("authentication failed"),
+        "{out:?}"
+    );
+}
+
+#[test]
+#[ignore]
+fn account_with_a_missing_shell_cannot_log_in_privsep() {
+    let server = PrivsepServer::start();
+    let key = TestKey::authorize();
+    let shell = LoginShell::set("/nonexistent/shell");
+    assert_login_refused(&key.login(&server));
+    #[cfg(feature = "pam")]
+    {
+        let target = format!("{}@{}", test_user(), server.addr);
+        let password = test_password();
+        assert_login_refused(&run_client(&server, &[&target, "true"], Some(&password)));
+    }
+    drop(shell);
+    let out = key.login(&server);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// With PAM, the PAM account stack decides instead.
+#[cfg(not(feature = "pam"))]
+#[test]
+#[ignore]
+fn locked_account_cannot_log_in_without_pam_privsep() {
+    fn usermod(flag: &str) -> bool {
+        Command::new("usermod")
+            .args([flag, &test_user()])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    struct Unlock;
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            usermod("-U");
+        }
+    }
+    let server = PrivsepServer::start();
+    let key = TestKey::authorize();
+    assert!(usermod("-L"));
+    let unlock = Unlock;
+    assert_login_refused(&key.login(&server));
+    drop(unlock);
+    let out = key.login(&server);
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// A failed session stage is how modules enforce limits such as `maxlogins`.
 /// File transfers open no session and stay available.
 #[test]

@@ -2,6 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use nix::unistd::User;
 use quish_auth::pubkey::PubkeyBackend;
 use quish_auth::totp::{Secret, TotpBackend, Verifier};
-use quish_auth::{AccountRegistry, AuthBackend, Registry};
+use quish_auth::{AccountRegistry, AuthBackend, FirstFactor, Registry};
 use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer};
@@ -165,13 +166,63 @@ pub(super) fn build_registry(
             |name| Ok(crate::privdrop::find_user(name)?.map(|user| user.uid.as_raw())),
         )
         .context("resolving require_composite_users")?;
-    #[cfg(feature = "pam")]
-    let registry = registry.with_account_check(|user, peer| {
-        quish_auth::pam::check_account(user, peer)
-            .inspect_err(|error| tracing::warn!(%user, %error, "PAM account check refused a login"))
+    let registry = registry.with_account_check(|user, peer, factor| {
+        check_account(user, peer, factor)
+            .inspect_err(|error| tracing::warn!(%user, %error, "refused a login"))
             .is_ok()
     });
     Ok(Arc::new(registry))
+}
+
+/// Refuse the same accounts as OpenSSH: without an executable shell, refused by
+/// PAM or, without PAM, locked.
+fn check_account(name: &str, peer: IpAddr, factor: FirstFactor) -> Result<()> {
+    let user = crate::privdrop::lookup_user(name)?;
+    let shell = if user.shell.as_os_str().is_empty() {
+        Path::new("/bin/sh")
+    } else {
+        &user.shell
+    };
+    let meta = shell
+        .metadata()
+        .with_context(|| format!("login shell {}", shell.display()))?;
+    ensure!(
+        meta.is_file() && meta.mode() & 0o111 != 0,
+        "login shell {} is not executable",
+        shell.display()
+    );
+    #[cfg(feature = "pam")]
+    // The PAM password backend already includes the account stage.
+    if factor != FirstFactor::Password {
+        quish_auth::pam::check_account(name, peer).context("PAM account check")?;
+    }
+    #[cfg(not(feature = "pam"))]
+    {
+        let _ = (peer, factor);
+        let shadow = match std::fs::read("/etc/shadow") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            result => result.context("reading /etc/shadow")?,
+        };
+        ensure!(
+            !is_locked(name, user.passwd.to_bytes(), &shadow),
+            "the account is locked"
+        );
+    }
+    Ok(())
+}
+
+/// Whether the `passwd` field or the account's line in `shadow` has the `!` that
+/// `passwd -l` and `usermod -L` add. Accounts from a network directory may have
+/// no such line.
+#[cfg(not(feature = "pam"))]
+fn is_locked(name: &str, passwd: &[u8], shadow: &[u8]) -> bool {
+    let hash = shadow.split(|&b| b == b'\n').find_map(|line| {
+        line.strip_prefix(name.as_bytes())?
+            .strip_prefix(b":")?
+            .split(|&b| b == b':')
+            .next()
+    });
+    passwd.starts_with(b"!") || hash.is_some_and(|hash| hash.starts_with(b"!"))
 }
 
 /// Resolve a user's `~/.config/quish/authorized_keys` (root reads any home).
@@ -259,6 +310,26 @@ mod tests {
             ..Default::default()
         };
         assert!(build_registry(false, false, policy, None).is_err());
+    }
+
+    #[cfg(not(feature = "pam"))]
+    #[test]
+    fn locked_accounts_are_recognized() {
+        let shadow = b"bob:!$y$hash:1::\nalice:$y$hash:1::\nkeys:*:1::\nnew:!:1::\nali:!:1::\n";
+        for (name, passwd, locked) in [
+            ("alice", "x", false),
+            ("bob", "x", true),
+            ("new", "x", true),
+            // No password, but not locked.
+            ("keys", "x", false),
+            ("ali", "x", true),
+            ("remote", "x", false),
+            ("remote", "!", true),
+            ("alice", "!", true),
+        ] {
+            let actual = is_locked(name, passwd.as_bytes(), shadow);
+            assert_eq!(actual, locked, "{name} {passwd}");
+        }
     }
 
     #[test]

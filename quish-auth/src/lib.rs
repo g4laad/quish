@@ -207,19 +207,22 @@ pub struct Account {
 /// Resolves a login name to its UID, or to `None` if there is no such account.
 pub type AccountLookup = fn(&str) -> anyhow::Result<Option<u32>>;
 
+/// Whether host policy lets an account log in from an address. The factor tells
+/// which checks the credential already passed.
+pub type AccountCheck = fn(&str, IpAddr, FirstFactor) -> bool;
+
 /// A monitor must never commit a name-only verdict or resolve the name again
 /// between checking UID-based policy and committing the login.
 pub struct AccountRegistry {
     registry: Registry,
     lookup: AccountLookup,
     composite_uids: HashSet<u32>,
-    account_check: Option<fn(&str, IpAddr) -> bool>,
+    account_check: Option<AccountCheck>,
 }
 
 impl AccountRegistry {
-    /// Ask the host's account policy about logins that did not use a password.
-    /// The PAM password backend already includes its own account stage.
-    pub fn with_account_check(mut self, check: fn(&str, IpAddr) -> bool) -> Self {
+    /// Ask the host's account policy about every verified login.
+    pub fn with_account_check(mut self, check: AccountCheck) -> Self {
         self.account_check = Some(check);
         self
     }
@@ -231,9 +234,7 @@ impl AccountRegistry {
                 // NSS and PAM may block. Unresolved users cannot own a login, even if
                 // the proof is composite or there are no protected accounts.
                 let lookup = self.lookup;
-                let check = self
-                    .account_check
-                    .filter(|_| factor != FirstFactor::Password);
+                let check = self.account_check;
                 let peer = conn.peer_addr.ip();
                 let denied = self.registry.policy.deny_users.clone();
                 let account = tokio::task::spawn_blocking(move || {
@@ -252,7 +253,7 @@ impl AccountRegistry {
                         }
                     }
                     check
-                        .is_none_or(|check| check(&name, peer))
+                        .is_none_or(|check| check(&name, peer, factor))
                         .then_some(Account { name, uid })
                 })
                 .await
@@ -740,7 +741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_policy_covers_every_login_without_a_password() {
+    async fn account_policy_covers_every_login() {
         struct Any;
         #[async_trait::async_trait]
         impl AuthBackend for Any {
@@ -762,16 +763,21 @@ mod tests {
         let jwt = bearer_header("a.b.c");
         let password = basic_header("alice", "pw");
         // Refuse by origin, so the check must receive the real peer.
-        let checks: [fn(&str, IpAddr) -> bool; 2] = [
-            |user, peer| user == "alice" && peer.is_loopback(),
-            |_, peer| !peer.is_loopback(),
+        let checks: [(AccountCheck, bool, bool); 3] = [
+            (
+                |user, peer, _| user == "alice" && peer.is_loopback(),
+                true,
+                true,
+            ),
+            (|_, peer, _| !peer.is_loopback(), false, false),
+            (|_, _, factor| factor == FirstFactor::Password, false, true),
         ];
-        for (check, allowed) in checks.into_iter().zip([true, false]) {
+        for (check, others, by_password) in checks {
             let registry = Registry::new(vec![Box::new(Any)], Duration::ZERO, Default::default())
                 .with_account_ids(|_| Ok(Some(1000)))
                 .unwrap()
                 .with_account_check(check);
-            for (header, allowed) in [(&key, allowed), (&jwt, allowed), (&password, true)] {
+            for (header, allowed) in [(&key, others), (&jwt, others), (&password, by_password)] {
                 let verdict = registry.verdict(Some(header), &conn()).await;
                 assert_eq!(matches!(verdict, Verdict::Allow { .. }), allowed);
             }

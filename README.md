@@ -93,6 +93,12 @@ fork+exec — `nix::fork` is `unsafe`, which the workspace forbids):
   them, so this keeps one user's limits and audit identity away from the monitor
   and from other sessions.
 
+Like OpenSSH, `quishd` refuses accounts whose login shell is missing or not
+executable. Builds without PAM also refuse locked accounts, whose password in
+`/etc/shadow` starts with `!`. **`useradd` creates accounts locked until they get a
+password.** For one that only uses keys, run `usermod -p '*' USER`: it stays
+without a password but is no longer locked.
+
 Builds without PAM do not check account expiry. Remove the user's
 `authorized_keys` or use `deny_users` to block a login there.
 
@@ -377,7 +383,9 @@ methods work for `root@host` (covered by the privsep e2e suite). Note that most
 distros ship the root *password* locked (`root:!` in `/etc/shadow`), which
 makes password auth fail for root — an environment policy, not a quish
 restriction. For root logins prefer pubkey auth: put the public key in
-`/root/.config/quish/authorized_keys`.
+`/root/.config/quish/authorized_keys`. In a build
+without PAM, a locked root account cannot use keys either: run
+`usermod -p '*' root` to unlock it without setting a password.
 
 ## Client configuration
 
