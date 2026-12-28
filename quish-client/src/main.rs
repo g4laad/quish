@@ -113,6 +113,9 @@ enum Command {
         #[command(subcommand)]
         action: TotpAction,
     },
+    /// Print a completion script for your shell. The packages install these
+    /// for bash, zsh and fish.
+    Completions { shell: clap_complete::Shell },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -487,6 +490,14 @@ fn cli() -> Result<()> {
         }
         Some(Command::Totp { action }) => {
             return run_totp(action);
+        }
+        Some(Command::Completions { shell }) => {
+            // Not directly to stdout: `generate` panics if a write fails.
+            let mut script = Vec::new();
+            let mut command = <Args as clap::CommandFactory>::command();
+            clap_complete::generate(shell, &mut command, "quish", &mut script);
+            std::io::Write::write_all(&mut std::io::stdout(), &script)?;
+            return Ok(());
         }
         None => {}
     }

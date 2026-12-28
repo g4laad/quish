@@ -460,6 +460,18 @@ beats the built-in default; forwards append (the block's `-L`/`-R` lists plus
 any given on the CLI both apply). The default user is `$USER`, or the local
 account that runs `quish` if that is not set.
 
+### Shell completions
+
+The `.deb` and `.rpm` packages after 0.3.1 install completions for bash, zsh and
+fish. Without a package, write the script to a place that your shell reads:
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+quish completions bash > ~/.local/share/bash-completion/completions/quish
+```
+
+They cover subcommands and options, not host aliases or remote paths.
+
 ### Sharing a login (Linux)
 
 Set `control_master = "auto"` and `control_persist = "10m"` in `[defaults]`

@@ -99,6 +99,7 @@ jobs:
       # [profile.release] strip = true.
       - name: Build .deb and .rpm
         run: |
+          dist/generate-completions.sh
           cargo deb --no-build --no-strip -p quish-server
           cargo deb --no-build --no-strip -p quish-client
           cargo generate-rpm -p quish-server
