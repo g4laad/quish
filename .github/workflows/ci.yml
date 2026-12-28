@@ -14,17 +14,18 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # PAM backend needs libpam headers + libclang (bindgen).
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
         run: cargo fmt --all --check
@@ -41,9 +42,11 @@ jobs:
   e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install AWS-LC build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake
       - name: Build workspace (both binaries)
@@ -57,7 +60,7 @@ jobs:
   privsep-e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build privsep e2e image
         run: sudo podman build -t quish-privsep-e2e -f dist/test/Containerfile .
       - name: Run privsep e2e
@@ -66,21 +69,23 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # quishd links PAM (real deploy build); needs libpam headers + libclang.
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build release binaries
         run: |
           cargo build --release -p quish-server --features pam
           cargo build --release -p quish-client
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quish-linux-x86_64
           path: |
@@ -99,7 +104,7 @@ jobs:
           cargo generate-rpm -p quish-server
           cargo generate-rpm -p quish-client
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quish-packages
           path: |
@@ -111,31 +116,47 @@ jobs:
   # to match before tagging.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, check, e2e, privsep-e2e, audit, dependencies]
+    needs: [build, check, e2e, privsep-e2e, audit, dependencies, fuzz]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Sign the build provenance.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
+      # quish-packages keeps target/{debian,generate-rpm}/ subdirs, so glob one
+      # level deeper to match files, not the directories.
+      - name: Collect files and checksums
+        run: |
+          mkdir assets
+          cp artifacts/quish-linux-x86_64/* artifacts/quish-packages/*/* assets/
+          cd assets
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-checksums: assets/SHA256SUMS
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        # quish-packages keeps target/{debian,generate-rpm}/ subdirs, so glob one
-        # level deeper to match files, not the directories.
         run: >
           gh release create "$GITHUB_REF_NAME"
           --repo "$GITHUB_REPOSITORY" --generate-notes --notes-file dist/release-notes.md
-          artifacts/quish-linux-x86_64/* artifacts/quish-packages/*/*
+          assets/*
 
   dependencies:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
       - run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev
       - run: cargo install --locked cargo-udeps cargo-outdated
       - run: cargo +nightly udeps --workspace --all-targets --all-features
@@ -144,8 +165,10 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - name: cargo-audit
         run: |
           cargo install --locked cargo-audit
@@ -158,9 +181,11 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Smoke-fuzz the parsers of untrusted input
         run: |
           cargo install --locked cargo-fuzz

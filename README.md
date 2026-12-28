@@ -147,6 +147,16 @@ Make and CMake (`build-essential cmake` on Debian/Ubuntu, `gcc gcc-c++ make cmak
 on Fedora). `--features pam` additionally needs `clang`/`libclang-dev` and
 `libpam0g-dev` (bindgen).
 
+### Verify a download
+
+Releases after 0.3.1 include `SHA256SUMS` and a signed record of the workflow run
+that produced them. In the download directory:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify quishd --repo g4laad/quish   # likewise for each package
+```
+
 ## Run
 
 **Dev mode** (single process, no root, any password for one user — for local e2e):
