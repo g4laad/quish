@@ -976,6 +976,36 @@ mod tests {
         assert!(walk.pending.is_empty());
     }
 
+    /// Following one could upload files from outside the chosen folder, or
+    /// never end.
+    #[tokio::test]
+    async fn walk_skips_every_kind_of_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private"), b"private").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for parent in [dir.path(), &sub] {
+            std::fs::write(parent.join("real"), b"real").unwrap();
+            symlink(outside.path().join("private"), parent.join("to-file")).unwrap();
+            symlink(outside.path(), parent.join("to-dir")).unwrap();
+            symlink(parent, parent.join("to-itself")).unwrap();
+            symlink("missing", parent.join("dangling")).unwrap();
+        }
+
+        let mut walk = Walk::new(dir.path().into()).await.unwrap();
+        let mut found = Vec::new();
+        while let Some(entry) = walk.pending.pop() {
+            found.push(entry.path.clone());
+            if entry.dir_mode.is_some() {
+                walk.descend(entry.path).await.unwrap();
+            }
+        }
+        assert_eq!(found, ["real", "sub", "sub/real"].map(PathBuf::from));
+    }
+
     #[tokio::test]
     async fn read_only_directories_stay_writable_while_their_contents_upload() {
         use quish_client::{Admission, Channel, local};

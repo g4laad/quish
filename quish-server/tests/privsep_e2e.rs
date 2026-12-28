@@ -1146,6 +1146,56 @@ fn download_refuses_root_only_file_privsep() {
 
 #[test]
 #[ignore]
+fn download_through_symlink_uses_the_users_permissions_privsep() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let user = test_user();
+    let pw = test_password();
+    let server = PrivsepServer::start();
+    let ip = server.addr.ip();
+    let port = server.addr.port().to_string();
+
+    // Not directly in /tmp: the kernel can refuse to follow links in sticky
+    // directories, which would hide a wrong identity.
+    let dir = fresh_temp_dir("quish-dl-link");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dst_dir = fresh_temp_dir("quish-dl-link-dst");
+    // The readable target shows that links work, so only the target's
+    // permissions can explain the refusal.
+    let results = [("readable", 0o644), ("root-only", 0o000)].map(|(name, mode)| {
+        let target = dir.join(name);
+        std::fs::write(&target, name).unwrap(); // created as root
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+        let link = dir.join(format!("{name}-link"));
+        symlink(&target, &link).unwrap();
+        let dst = dst_dir.join(name);
+        let out = run_client(
+            &server,
+            &[
+                "cp",
+                "-P",
+                &port,
+                &format!("{user}@{ip}:{}", link.to_str().unwrap()),
+                dst.to_str().unwrap(),
+            ],
+            Some(&pw),
+        );
+        (out, std::fs::read_to_string(&dst).ok())
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+
+    let [(readable, copied), (refused, leaked)] = results;
+    assert!(readable.status.success(), "{readable:?}");
+    assert_eq!(copied.as_deref(), Some("readable"));
+    assert!(
+        !refused.status.success(),
+        "a symlink gave the user a root-only file: {refused:?}"
+    );
+    assert_eq!(leaked, None, "refused download left a file: {refused:?}");
+}
+
+#[test]
+#[ignore]
 fn upload_writes_user_writable_file_privsep() {
     // Plan 018 happy path: uploading into a world-writable dir succeeds and the
     // created file is owned by the login user (the create/write ran AS the user,
