@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-quish-proto = { version = "0.2.0", path = "../quish-proto" }
+quish-proto = { version = "0.3.0", path = "../quish-proto" }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [lints]
