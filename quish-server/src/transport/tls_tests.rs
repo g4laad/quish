@@ -385,6 +385,34 @@ async fn login_raises_limits_and_disarms_the_login_deadline() {
     .expect("login did not raise the limits");
 }
 
+#[tokio::test]
+async fn web_pages_cannot_log_in_or_spend_login_attempts() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, addr, server) = serve_dev(super::LOGIN_DEADLINE);
+        let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+        let http = quish_webtransport::Connection::new(conn).await.unwrap();
+        let from_page = |path, origin: &'static str| {
+            login_request(path, "u")
+                .with_header(http::header::ORIGIN, http::HeaderValue::from_static(origin))
+        };
+        // The secret path stays secret.
+        let answer = exchange(&http, from_page("/other", "https://localhost")).await;
+        assert_eq!(refused(answer), StatusCode::NOT_FOUND);
+        // The credentials are valid, and there are more tries than login attempts.
+        // Sandboxed pages have the origin `null`.
+        let origins = ["https://localhost", "https://evil.example", "null", ""];
+        assert!(origins.len() > server.max_auth_fails as usize);
+        for origin in origins {
+            let answer = exchange(&http, from_page("/quish", origin)).await;
+            assert_eq!(refused(answer), StatusCode::FORBIDDEN, "{origin:?}");
+        }
+        let answer = exchange(&http, login_request("/quish", "u")).await;
+        assert!(matches!(answer, Answer::Accepted(..)));
+    })
+    .await
+    .expect("login stalled");
+}
+
 /// Drive both logins on one connection against the real worker and
 /// monitor pair in the control-loop tests.
 pub(crate) async fn timeout_then_retry(

@@ -58,8 +58,9 @@ which use the same streams. It leaves out what a dedicated connection does not n
   since 15 require it, so a strict peer of another implementation may refuse to
   connect. Between two quish endpoints it makes no difference.
 
-Logging in from a web page is not supported or tested. Recent browsers can send
-`Authorization` through the `headers` option of `WebTransport`, but older ones cannot.
+Web pages cannot log in: the server answers every request that has an `Origin`
+header, as all browsers send, with 403. Otherwise a malicious page could use a
+visitor's browser to try passwords.
 
 The server accepts new channels for one hour from login by default. Set
 `admission_lifetime_secs` in server TOML or `--admission-lifetime-secs` to a

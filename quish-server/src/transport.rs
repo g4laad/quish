@@ -607,6 +607,11 @@ impl Connection {
         if connect.url.path() != self.server.path {
             return refuse(request, StatusCode::NOT_FOUND).await;
         }
+        // Browsers always name the page that connects. No page may use a visitor's
+        // browser to try credentials here.
+        if connect.headers.contains_key(http::header::ORIGIN) {
+            return refuse(request, StatusCode::FORBIDDEN).await;
+        }
         let offered = connect.protocols.iter().any(|p| p == quish_proto::PROTOCOL);
         if !offered || !self.webtransport {
             return refuse(request, StatusCode::UPGRADE_REQUIRED).await;
