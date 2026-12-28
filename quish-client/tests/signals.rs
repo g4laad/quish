@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Server, accept_login, channel, private_home, serve};
+use common::{Server, accept_login, channel, private_home, refuse_login, serve};
 use quish_proto::ChannelMessage;
 use quish_webtransport::Connection;
 use rustix::process::{Pid, Signal, kill_process};
@@ -124,6 +124,41 @@ fn ended_command_closes_the_connection() {
         assert_eq!(&output, b"partial");
         send(&child, signal);
         assert_eq!(wait(child), Some(code));
+        expect_clean_close(&closed);
+    }
+}
+
+/// Otherwise the server keeps each dead connection until its idle timeout, and
+/// they count towards the limit for the client's address.
+#[test]
+fn every_exit_tells_the_server_that_the_connection_is_over() {
+    let (tx, closed) = mpsc::channel();
+    let server = serve(move |number, incoming| {
+        let tx = tx.clone();
+        async move {
+            let connection = incoming.await?;
+            let http = Connection::new(connection.clone()).await?;
+            if number % 2 == 0 {
+                let _session = accept_login(&http).await?;
+                let mut stream = channel(&http).await?;
+                let status = quish_proto::encode(&ChannelMessage::ExitStatus(0))?;
+                stream.send.send(status.into()).await?;
+                stream.send.finish()?;
+                tx.send(connection.closed().await)?;
+            } else {
+                refuse_login(&http).await?;
+                tx.send(connection.closed().await)?;
+            }
+            Ok(())
+        }
+    });
+    let home = private_home();
+    server.pin(home.path());
+    let target = format!("u@{}", server.addr);
+    // Losing the close is a race with the end of the process.
+    for number in 0..40 {
+        let child = quish(home.path(), &[&target, "true"]).spawn().unwrap();
+        assert_eq!(wait(child), Some(number % 2));
         expect_clean_close(&closed);
     }
 }

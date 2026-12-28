@@ -1045,7 +1045,7 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                 } else {
                     operations(direct).await.unwrap();
                 }
-                driver.shutdown().unwrap();
+                driver.shutdown().await.unwrap();
             };
             let server = async {
                 peer.login(None).await;

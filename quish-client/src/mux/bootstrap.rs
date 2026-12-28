@@ -251,7 +251,7 @@ pub(crate) fn master() -> Result<()> {
             }
             .await;
             drop(listener);
-            driver.shutdown()?;
+            driver.shutdown().await?;
             result
         })
 }

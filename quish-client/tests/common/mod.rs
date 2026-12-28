@@ -111,6 +111,11 @@ pub async fn accept_login(connection: &Connection) -> Result<Session> {
     Ok(login(connection).await?.accept(response).await?)
 }
 
+pub async fn refuse_login(connection: &Connection) -> Result<()> {
+    let status = http::StatusCode::UNAUTHORIZED;
+    Ok(login(connection).await?.refuse(status).await?)
+}
+
 /// The next channel, whatever it asks for.
 pub async fn channel(connection: &Connection) -> Result<Stream> {
     match next(connection).await? {

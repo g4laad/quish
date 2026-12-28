@@ -1,6 +1,7 @@
 //! The HTTP/3 connection under a session, and the session itself.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use http::StatusCode;
 use tokio::sync::{oneshot, watch};
@@ -129,6 +130,32 @@ impl Connection {
     pub fn close(&self) {
         if self.shared.quic.close_reason().is_none() {
             close(&self.shared.quic, code::H3_NO_ERROR, "");
+        }
+    }
+
+    /// Close without an error, and wait until the peer has been sent word of it.
+    /// Quinn sends in the background, which a process that exits would cut short.
+    /// The caller must limit the time, as the network may not accept the packet.
+    pub async fn finish(self) {
+        if self.shared.quic.close_reason().is_some() {
+            return;
+        }
+        // Quinn does not count the close frames it sends, but a closed connection
+        // sends nothing else.
+        let sent = || self.shared.quic.stats().udp_tx.datagrams;
+        let before = sent();
+        self.close();
+        let after = sent();
+        let next = async {
+            while sent() == after {
+                tokio::task::yield_now().await;
+            }
+        };
+        if after == before {
+            next.await;
+        } else {
+            // This was either the close already, or data just ahead of it.
+            let _ = tokio::time::timeout(Duration::from_millis(5), next).await;
         }
     }
 

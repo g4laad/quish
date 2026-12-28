@@ -40,6 +40,20 @@ pub(crate) struct Direct {
 /// Waiting for a sent close takes three probe timeouts, normally far less.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
+/// Tell the server that the connection is over, or it would only notice at its
+/// idle timeout.
+async fn finish(connection: quish_webtransport::Connection, endpoint: &quinn::Endpoint) {
+    let sent = async {
+        tokio::select! {
+            () = connection.finish() => {}
+            // Quinn never sends the close if queued data fills the congestion
+            // window. Once the connection has drained, there is no point in waiting.
+            () = endpoint.wait_idle() => {}
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_GRACE, sent).await;
+}
+
 impl Driver {
     pub(crate) async fn connect(
         target: &Target,
@@ -102,7 +116,13 @@ impl Driver {
             .await
             .context("HTTP/3 handshake")?;
         let (session, earliest, deadline) =
-            login(&connection, host, &url, authorization, shared_user).await?;
+            match login(&connection, host, &url, authorization, shared_user).await {
+                Ok(login) => login,
+                Err(error) => {
+                    finish(connection, &socket.endpoint).await;
+                    return Err(error);
+                }
+            };
         // A draining server forbids new channels, not delivery on existing ones.
         let admission = Admission::with_stop(earliest, deadline, connection.draining());
         Ok(Self {
@@ -125,7 +145,7 @@ impl Driver {
     ) -> Result<i32> {
         let result = operation(self.channels()).await;
         let endpoint = self.channels.socket.endpoint.clone();
-        let closed = self.shutdown();
+        let closed = self.shutdown().await;
         if result.is_err() {
             // The remote command only ends early if the server hears from us.
             // Quinn sends the close in the background, and we may exit first.
@@ -138,15 +158,17 @@ impl Driver {
         Ok(status)
     }
 
-    pub(crate) fn shutdown(self) -> Result<()> {
-        let connection = &self.channels.connection;
+    pub(crate) async fn shutdown(self) -> Result<()> {
+        let Direct {
+            connection, socket, ..
+        } = self.channels;
         // Anything but a clean end before ours may have cost us data.
         if let Some(reason) = connection.close_reason()
             && !reason.is_clean()
         {
             return Err(reason).context("connection driver failed");
         }
-        connection.close();
+        finish(connection, &socket.endpoint).await;
         Ok(())
     }
 }
