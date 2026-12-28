@@ -1,7 +1,6 @@
 //! The HTTP/3 connection under a session, and the session itself.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use http::StatusCode;
 use tokio::sync::{oneshot, watch};
@@ -143,19 +142,12 @@ impl Connection {
         // Quinn does not count the close frames it sends, but a closed connection
         // sends nothing else.
         let sent = || self.shared.quic.stats().udp_tx.datagrams;
-        let before = sent();
         self.close();
-        let after = sent();
-        let next = async {
-            while sent() == after {
-                tokio::task::yield_now().await;
-            }
-        };
-        if after == before {
-            next.await;
-        } else {
-            // This was either the close already, or data just ahead of it.
-            let _ = tokio::time::timeout(Duration::from_millis(5), next).await;
+        // If the close is already out, nothing follows, and the caller's limit
+        // ends the wait. That is rare, and not knowing would lose the close.
+        let closed = sent();
+        while sent() == closed {
+            tokio::task::yield_now().await;
         }
     }
 
