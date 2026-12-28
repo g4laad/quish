@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # The workflow pins actions to commits, which never move by themselves.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # Leave time for others to notice a compromised release.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
