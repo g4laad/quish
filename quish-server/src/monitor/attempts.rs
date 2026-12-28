@@ -135,7 +135,11 @@ impl Attempts {
                     if self.active.get(&attempt.conn_id) == Some(&id) {
                         self.active.remove(&attempt.conn_id);
                     }
-                    tracing::warn!("a login is stuck, probably on an account's home or PAM");
+                    tracing::warn!(
+                        conn_id = attempt.conn_id,
+                        peer = %attempt.peer,
+                        "a login is stuck, probably on an account's home or PAM"
+                    );
                     self.stuck.insert(id, attempt.user);
                     return Ok(Event::Stuck { rpc: attempt.rpc });
                 }

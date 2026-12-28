@@ -338,35 +338,37 @@ impl Registry {
         resolve: impl AsyncFnOnce(String, FirstFactor) -> Option<U>,
     ) -> Verdict<U> {
         let Some(creds) = parse_authorization(authorization) else {
-            return denied("malformed");
+            return denied("malformed", None, None);
         };
         // A follow-up cannot change the algorithm credited to round one.
         let factor = creds.factor();
         if let Some(reply) = &conn.challenge
             && reply.state.factor != factor
         {
-            return denied("challenge");
+            return denied("challenge", Some(factor), None);
         }
         let Some(backend) = self.backends.iter().find(|b| b.supports(&creds)) else {
-            return denied("unsupported");
+            return denied("unsupported", Some(factor), None);
         };
         let (user, expires_at) = match backend.authenticate(conn, &creds).await {
             Verdict::Allow { user, expires_at } => (user, expires_at),
             Verdict::Challenge { state, prompts } => return Verdict::Challenge { state, prompts },
-            Verdict::Deny => return denied("verification"),
+            Verdict::Deny => return denied("verification", Some(factor), None),
         };
         let composite = factor == FirstFactor::Composite;
         if !self.policy.permits(&user, composite) {
-            return denied("policy");
+            return denied("policy", Some(factor), Some(&user));
         }
+        let name = user.clone();
         let Some(user) = resolve(user, factor).await else {
-            return denied("policy");
+            return denied("policy", Some(factor), Some(&name));
         };
         // Account lookup may have blocked past the verified expiry.
         if expires_at.is_some_and(|expiry| expiry <= SystemTime::now()) {
-            return denied("expired");
+            return denied("expired", Some(factor), Some(&name));
         }
-        tracing::debug!(
+        tracing::info!(
+            user = name,
             auth_algorithm = factor.algorithm(),
             backend = backend.name(),
             mfa = conn.challenge.is_some(),
@@ -381,8 +383,20 @@ impl Registry {
     }
 }
 
-fn denied<U>(failure_category: &'static str) -> Verdict<U> {
-    tracing::debug!(failure_category, "authentication denied");
+/// Record a refusal for the operator only; the client's response never differs.
+/// Pass `user` only after the credential was verified: people type passwords
+/// into the name field.
+fn denied<U>(
+    failure_category: &'static str,
+    factor: Option<FirstFactor>,
+    user: Option<&str>,
+) -> Verdict<U> {
+    tracing::info!(
+        failure_category,
+        auth_algorithm = factor.map(FirstFactor::algorithm),
+        user,
+        "authentication denied"
+    );
     Verdict::Deny
 }
 

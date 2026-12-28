@@ -36,6 +36,9 @@ use quish_auth::{AuthBackend, DevInsecureBackend, Registry, pubkey::PubkeyBacken
 /// Constant-time floor every auth failure is padded to (anti-enumeration).
 pub(crate) const FAIL_DELAY: Duration = Duration::from_secs(1);
 
+/// Used without `RUST_LOG`. Both parts are needed to record logins.
+const DEFAULT_LOG: &str = "quishd=info,quish_auth=info";
+
 /// quish server (HTTP/3 remote shell).
 #[derive(Parser, Debug)]
 #[command(name = "quishd", version)]
@@ -154,7 +157,7 @@ fn main() -> anyhow::Result<()> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "quishd=info,quish_auth=warn".into()),
+                .unwrap_or_else(|_| DEFAULT_LOG.into()),
         )
         .init();
 

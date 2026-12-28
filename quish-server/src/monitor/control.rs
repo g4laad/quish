@@ -14,7 +14,7 @@ use rustix::process;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_seqpacket::{UnixSeqpacket, UnixSeqpacketListener};
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
 
 use super::attempts::{Attempts, Event};
 use super::login::{self, Opening, Start};
@@ -22,7 +22,7 @@ use super::sessions::{
     Program, observe_exit, spawn_mkdir, spawn_transfer, spawn_transfer_write, supervise_child,
 };
 use crate::ipc::{self, Grant, Request, Response};
-use crate::transport::Deadline;
+use crate::transport::{Deadline, login_span};
 
 /// The control loop owns the session until collection or disconnect; its
 /// supervisor owns all process operations. PAM closes before exit is published.
@@ -65,6 +65,28 @@ pub(super) fn supervise(
         }
     });
     exit
+}
+
+/// Record a shell or command from start to end, however it ends. Never record
+/// the command itself: it can contain secrets.
+fn record_session(
+    session_id: u64,
+    conn_id: u64,
+    user: String,
+    kind: &'static str,
+    exit: oneshot::Receiver<i32>,
+) -> oneshot::Receiver<i32> {
+    info!(session_id, conn_id, user, kind, "session started");
+    let (done, recorded) = oneshot::channel();
+    tokio::task::spawn_local(async move {
+        // Without a code, supervision failed and has logged why.
+        let exit_code = exit.await.ok();
+        info!(session_id, conn_id, user, kind, exit_code, "session ended");
+        if let Some(code) = exit_code {
+            let _ = done.send(code);
+        }
+    });
+    recorded
 }
 
 #[derive(Default)]
@@ -170,32 +192,34 @@ async fn control_loop(
                     channel_binding,
                     challenge: None,
                 };
+                let peer = conn.peer_addr.ip();
+                let span = login_span(conn_id, peer);
                 // Resume a parked challenge only if the echoed token matches the
                 // state THIS connection parked (monitor owns the map, keyed by
                 // conn_id — the worker never holds it, so it cannot be spoofed
                 // across connections).
                 if let Some(ans) = challenge_answer {
                     let Some(state) = st.challenges.take(conn_id, &ans.token) else {
-                        tracing::debug!(failure_category = "challenge", "authentication denied");
+                        info!(parent: &span, failure_category = "challenge", "authentication denied");
                         reply(&sock, id, Response::Denied).await?;
                         continue;
                     };
                     conn.challenge = Some(ChallengeResponse::new(state, ans.responses));
                 } else if st.challenges.clear(conn_id) {
+                    info!(parent: &span, failure_category = "challenge", "authentication denied");
                     reply(&sock, id, Response::Denied).await?;
                     continue;
                 }
                 let user = quish_auth::claimed_user(authorization.as_deref());
                 if !auth.has_capacity(user.as_deref()) {
-                    tracing::debug!(failure_category = "capacity", "authentication denied");
+                    info!(parent: &span, failure_category = "capacity", "authentication denied");
                     reply(&sock, id, Response::Denied).await?;
                     continue;
                 }
                 let registry = registry.clone();
-                let peer = conn.peer_addr.ip();
-                auth.start(id, conn_id, peer, user, async move {
-                    registry.verdict(authorization.as_deref(), &conn).await
-                });
+                let verdict =
+                    async move { registry.verdict(authorization.as_deref(), &conn).await };
+                auth.start(id, conn_id, peer, user, verdict.instrument(span));
             }
             Request::Admit { grant } => {
                 let response = match st.login(grant) {
@@ -329,7 +353,14 @@ impl State {
         let (signals, rx) = mpsc::channel(8);
         let pid = Pid::from_raw(child.id() as i32);
         let exit = supervise(async move { Ok(supervise_child(pid, rx, None).await?) });
-        self.publish(sock, id, grant, signals, exit, &fds).await
+        let session = Session {
+            conn_id: grant.conn_id,
+            uid: user.uid.as_raw(),
+            signals,
+            exit: Some(exit),
+        };
+        let session_id = self.next_session_id();
+        self.publish(sock, id, session_id, session, &fds).await
     }
 
     /// Begin a shell or command. PAM opens in the background.
@@ -386,11 +417,11 @@ impl State {
         if !opened {
             return reply(sock, id, Response::Failed).await;
         }
-        let uid = match self.login(grant) {
-            Ok(login) => login.user.uid,
+        let user = match self.login(grant) {
+            Ok(login) => login.user.clone(),
             Err(denial) => return reply(sock, id, denial).await,
         };
-        let streams = match program.streams(uid) {
+        let streams = match program.streams(user.uid) {
             Ok(streams) => streams,
             Err(e) => {
                 warn!(error = %e, "session streams failed");
@@ -401,30 +432,36 @@ impl State {
         if login.start.send((start, streams.child)).is_err() {
             return reply(sock, id, Response::Failed).await;
         }
-        self.publish(sock, id, grant, login.signals, login.exit, &streams.worker)
+        let session_id = self.next_session_id();
+        let kind = match program {
+            Program::Shell { .. } => "shell",
+            Program::Exec { .. } => "command",
+        };
+        let exit = record_session(session_id, grant.conn_id, user.name, kind, login.exit);
+        let session = Session {
+            conn_id: grant.conn_id,
+            uid: user.uid,
+            signals: login.signals,
+            exit: Some(exit),
+        };
+        self.publish(sock, id, session_id, session, &streams.worker)
             .await
+    }
+
+    fn next_session_id(&mut self) -> u64 {
+        self.next_session += 1;
+        self.next_session
     }
 
     async fn publish(
         &mut self,
         sock: &UnixSeqpacket,
         id: u64,
-        grant: Grant,
-        signals: mpsc::Sender<quish_proto::Signal>,
-        exit: oneshot::Receiver<i32>,
+        session_id: u64,
+        session: Session,
         fds: &[OwnedFd],
     ) -> Result<()> {
-        self.next_session += 1;
-        let session_id = self.next_session;
-        self.sessions.insert(
-            session_id,
-            Session {
-                conn_id: grant.conn_id,
-                uid: self.logins[&grant.conn_id].user.uid,
-                signals,
-                exit: Some(exit),
-            },
-        );
+        self.sessions.insert(session_id, session);
         let fds: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
         ipc::ctrl_send(sock, &(id, Response::Spawned { session_id }), &fds).await
     }
@@ -442,6 +479,8 @@ impl State {
         match verdict {
             Verdict::Allow { user, expires_at } => {
                 let Some(deadline) = Deadline::new(lifetime, expires_at) else {
+                    let span = login_span(conn_id, peer);
+                    info!(parent: &span, failure_category = "expired", user = user.name, "authentication denied");
                     return Response::Denied;
                 };
                 let Some(grant) = Grant::issue(conn_id) else {
@@ -455,7 +494,7 @@ impl State {
                     deadline,
                     open: watch::Sender::new(()),
                 });
-                info!(%conn_id, "authenticated");
+                info!(conn_id, peer = %peer.to_canonical(), user = login.user.name, "authenticated");
                 Response::Authenticated {
                     grant,
                     account_header: quish_proto::account_header(&login.user.name),
@@ -608,6 +647,161 @@ mod tests {
                 "child {pid:?} not reaped"
             );
         }
+    }
+
+    /// Collects what the daemon logs by default.
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let log = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_env_filter(crate::DEFAULT_LOG)
+                    .with_writer(move || log.clone())
+                    .finish(),
+            )
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        #[track_caller]
+        fn assert_line(&self, parts: &[&str]) {
+            let text = self.text();
+            assert!(
+                text.lines().any(|l| parts.iter().all(|p| l.contains(p))),
+                "no line with {parts:?} in:\n{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn default_log_names_the_source_and_only_verified_accounts() {
+        let log = Log::default();
+        let _guard = log.capture();
+        let registry = Registry::new(
+            vec![
+                Box::new(quish_auth::DevInsecureBackend::new("alice".into())),
+                Box::new(Delayed(Arc::default())),
+            ],
+            Duration::ZERO,
+            Default::default(),
+        )
+        .with_account_ids(test_uid)
+        .unwrap()
+        .with_account_check(|_, peer, _| peer != IpAddr::from([192, 0, 2, 9]));
+        run_sessions([], Arc::new(registry), async |client, []| {
+            let attempt = async |conn_id, peer: &str, name: &str| {
+                let request = Request::Authenticate {
+                    conn_id,
+                    authorization: Some(quish_auth::basic_header(name, "pass-w0rd")),
+                    peer: peer.into(),
+                    channel_binding: [0; 32],
+                    challenge_answer: None,
+                };
+                call(&client, request).await
+            };
+            // A password typed as the name.
+            let denied = attempt(1, "[::ffff:192.0.2.7]:5", "typed-s3cret").await;
+            assert!(matches!(denied, Response::Denied));
+            let denied = attempt(2, "192.0.2.9:5", "alice").await;
+            assert!(matches!(denied, Response::Denied));
+            let allowed = attempt(3, "192.0.2.8:5", "alice").await;
+            assert!(matches!(allowed, Response::Authenticated { .. }));
+        })
+        .await;
+
+        log.assert_line(&[
+            "login{conn_id=1 peer=192.0.2.7}",
+            "authentication denied",
+            r#"failure_category="verification""#,
+            r#"auth_algorithm="password""#,
+        ]);
+        log.assert_line(&[
+            "login{conn_id=2 peer=192.0.2.9}",
+            "authentication denied",
+            r#"failure_category="policy""#,
+            r#"user="alice""#,
+        ]);
+        log.assert_line(&[
+            "login{conn_id=3 peer=192.0.2.8}",
+            "authentication accepted",
+            r#"user="alice""#,
+            r#"auth_algorithm="password""#,
+        ]);
+        log.assert_line(&[
+            " authenticated ",
+            "conn_id=3",
+            "peer=192.0.2.8",
+            r#"user="alice""#,
+        ]);
+        let text = log.text();
+        assert!(!text.contains("typed-s3cret") && !text.contains("pass-w0rd"));
+    }
+
+    #[tokio::test]
+    async fn default_log_records_a_command_without_its_text() {
+        let log = Log::default();
+        let _guard = log.capture();
+        let mut st = State::default();
+        let verdict = Verdict::Allow {
+            user: current_account(),
+            expires_at: None,
+        };
+        let Response::Authenticated { grant, .. } = st.finish_auth(1, PEER, verdict, LIFETIME)
+        else {
+            panic!("login denied");
+        };
+        let (monitor, _worker) = UnixSeqpacket::pair().unwrap();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for code in [Some(37), None] {
+                    let (start, _streams) = oneshot::channel();
+                    let (finish, exit) = oneshot::channel();
+                    let pending = Pending {
+                        id: 1,
+                        grant,
+                        program: Program::Exec {
+                            command: "deploy --token s3cret".into(),
+                        },
+                        login: Opening {
+                            opened: oneshot::channel().1,
+                            start,
+                            signals: mpsc::channel(1).0,
+                            exit,
+                        },
+                    };
+                    st.start(&monitor, pending, true).await.unwrap();
+                    match code {
+                        Some(code) => finish.send(code).unwrap(),
+                        None => drop(finish),
+                    }
+                    let session = st.sessions.get_mut(&st.next_session).unwrap();
+                    assert_eq!(session.exit.take().unwrap().await.ok(), code);
+                }
+            })
+            .await;
+        let user = format!("user={:?}", current_account().name);
+        for id in ["session_id=1", "session_id=2"] {
+            log.assert_line(&["session started", id, "conn_id=1", &user, "command"]);
+            log.assert_line(&["session ended", id, "conn_id=1", &user]);
+        }
+        log.assert_line(&["session ended", "session_id=1", "exit_code=37"]);
+        assert!(!log.text().contains("s3cret"));
     }
 
     #[derive(Default)]

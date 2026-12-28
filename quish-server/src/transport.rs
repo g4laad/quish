@@ -3,7 +3,7 @@
 //! drives an in-process registry (dev) or the monitor RPC client (privsep).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -16,7 +16,7 @@ use quish_proto::{ResetCode, single_header};
 use quish_webtransport::{ConnectResponse, Incoming, Pending, Request, Session, Stream};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
 
 use crate::channel::{self, ForwardManager};
 use crate::ipc::Grant;
@@ -38,6 +38,11 @@ pub(crate) enum AuthOutcome {
     /// A further factor is needed: reply `401` + challenge header and keep the
     /// connection up for the client's follow-up CONNECT.
     Challenge(quish_proto::Challenge),
+}
+
+/// Ties the records of a login attempt to its connection and source.
+pub(crate) fn login_span(conn_id: u64, peer: IpAddr) -> tracing::Span {
+    tracing::info_span!("login", conn_id, peer = %peer.to_canonical())
 }
 
 /// How long a parked challenge stays resumable before it is dropped.
@@ -316,7 +321,12 @@ impl Backend {
                 } else {
                     authorization
                 };
-                match registry.authenticate(authorization, &conn).await {
+                let span = login_span(conn_id, conn.peer_addr.ip());
+                match registry
+                    .authenticate(authorization, &conn)
+                    .instrument(span)
+                    .await
+                {
                     Verdict::Allow { user, expires_at } => {
                         let Some(deadline) = Deadline::new(*admission_lifetime, expires_at) else {
                             return AuthOutcome::Deny;

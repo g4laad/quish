@@ -27,10 +27,10 @@ scheme and required key exchange after connection. Quinn does not expose the
 negotiated group in its normal handshake metadata.
 `handshake_us`, `udp_tx_bytes` and `udp_rx_bytes` are client-side observations
 at Quinn connection completion, before HTTP/3. They include retransmissions.
-Pre-pin before measuring: approving a new host takes a second connection. On the daemon,
-`RUST_LOG=quishd=debug,quish_auth=debug` exposes `auth_algorithm`, `backend`
-and `mfa` for approved logins and local `failure_category` fields. A verified
-`totp_digest` alone does not establish that account policy allowed a login.
+Pre-pin before measuring: approving a new host takes a second connection. The daemon
+[logs every login](#login-records) with its method. `RUST_LOG=quishd=debug,quish_auth=debug`
+adds details such as `totp_digest`, which alone does not establish that account policy
+allowed a login.
 
 Each connection carries one **WebTransport session** on a configurable secret path
 (default `/quish`; other paths return 404). The CONNECT request for the session is
@@ -717,6 +717,29 @@ The filter is enforcing by default (unlisted syscall → the worker is killed an
 the connection drops); `--no-seccomp` (or `no_seccomp = true`) is an escape
 hatch for a kernel/glibc regression. The host key, auth verdicts, and session
 spawning stay in the root monitor, which the filter does not touch.
+
+### Login records
+
+By default `quishd` logs who logged in, from where and what they started. With the
+packaged service, use `journalctl -u quishd`. Lines of one connection share its
+`conn_id`, which starts again at 1 when the service restarts.
+
+| Message | Fields |
+| --- | --- |
+| `authentication denied` | `conn_id`, `peer`, `failure_category`; `auth_algorithm` and `user` if known |
+| `authentication accepted` | `conn_id`, `peer`, `user`, `auth_algorithm`, `backend`, `mfa` |
+| `authenticated` | `conn_id`, `peer`, `user` |
+| `session started`, `session ended` | `session_id`, `conn_id`, `user`, `kind` (`shell` or `command`); `exit_code` at the end |
+
+`accepted` means that the credentials and account policy passed, `authenticated`
+that the connection is now logged in. A denied login names the account only if its
+credentials were correct, because people sometimes type a password as the name.
+Commands and credentials are never logged, and neither are file copies. Clients
+see none of this. To ban sources that keep failing, match `peer=` on
+`authentication denied` lines.
+
+`RUST_LOG` replaces the default `quishd=info,quish_auth=info`, so keep both parts
+when you set it.
 
 ## License
 
