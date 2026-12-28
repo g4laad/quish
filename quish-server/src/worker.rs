@@ -233,6 +233,7 @@ impl MonitorClient {
             Request::SpawnShell { .. } | Request::SpawnExec { .. } => &self.logins,
             Request::Admit { .. }
             | Request::SpawnTransfer { .. }
+            | Request::SpawnList { .. }
             | Request::SpawnTransferWrite { .. }
             | Request::SpawnMkdir { .. } => &self.spawns,
         };

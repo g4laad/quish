@@ -264,6 +264,9 @@ pub fn run_session_helper() -> Result<()> {
     if let Ok(path) = std::env::var(ipc::ENV_SESS_TRANSFER_PATH) {
         return run_transfer_helper(path);
     }
+    if let Ok(path) = std::env::var(ipc::ENV_SESS_LIST_PATH) {
+        return run_list_helper(path);
+    }
     if let Ok(path) = std::env::var(ipc::ENV_SESS_TRANSFER_WRITE_PATH) {
         return run_transfer_write_helper(path);
     }
@@ -431,12 +434,57 @@ fn run_transfer_helper(path: String) -> Result<()> {
         .open(&path)
         .with_context(|| format!("open {path}"))?;
     let meta = file.metadata().context("fstat")?;
+    if meta.is_dir() {
+        std::process::exit(quish_proto::IS_DIRECTORY);
+    }
     if !meta.file_type().is_file() {
         bail!("refusing non-regular file: {path}");
     }
 
     let mut stdout = std::io::stdout().lock();
     std::io::copy(&mut file, &mut stdout).context("copy file to stdout")?;
+    crate::channel::flush_writer(&mut stdout).context("flush stdout")?;
+    Ok(())
+}
+
+/// Listing-channel entry: drop to the target user, then write the entries of the
+/// directory `path` to stdout. The kernel enforces the *user's* permissions.
+fn run_list_helper(path: String) -> Result<()> {
+    use quish_proto::{DirEntry, EntryKind};
+    use std::io::Write;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    become_file_user()?;
+
+    let context = || format!("list {path}");
+    let root = std::fs::metadata(&path).with_context(context)?;
+    if !root.is_dir() {
+        std::process::exit(quish_proto::NOT_DIRECTORY);
+    }
+    let entries = std::fs::read_dir(&path).with_context(context)?;
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut send = |name: Vec<u8>, meta: std::fs::Metadata| -> Result<()> {
+        let kind = match meta.file_type() {
+            ty if ty.is_file() => EntryKind::File,
+            ty if ty.is_dir() => EntryKind::Directory,
+            _ => EntryKind::Other,
+        };
+        let mode = meta.permissions().mode() & 0o777;
+        stdout.write_all(&quish_proto::encode(&DirEntry { name, kind, mode })?)?;
+        Ok(())
+    };
+    send(b".".to_vec(), root)?;
+    for entry in entries {
+        let entry = entry.with_context(context)?;
+        // This does not follow links.
+        match entry.metadata() {
+            Ok(meta) => send(entry.file_name().into_vec(), meta)?,
+            // Removed meanwhile.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(context),
+        }
+    }
     crate::channel::flush_writer(&mut stdout).context("flush stdout")?;
     Ok(())
 }

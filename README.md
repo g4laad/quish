@@ -535,24 +535,28 @@ back to another login.
 
 `quish cp` copies files and folders to or from a server, scp-style. Exactly one of
 SRC/DST is remote (`[user@]host:path`); a trailing `/` on the destination means
-"into that directory", and a local folder source uploads recursively (symlinks are
-skipped, never followed). Files are read and written **as the authenticated user** —
-the `open()`/`mkdir()` runs in the setuid'd session helper, never as root or the
-worker.
+"into that directory". Folders are copied recursively in both directions; symlinks in
+them are skipped, never followed. Remote files are read and written **as the
+authenticated user** — the `open()`, `mkdir()` or listing runs in the setuid'd session
+helper, never as root or the worker.
 
 ```sh
 quish cp ./notes.txt user@host:notes.txt        # upload a file
 quish cp user@host:/etc/hostname ./hostname     # download a file
 quish cp ./project user@host:project/           # upload a folder (recursive)
+quish cp user@host:project ./backup/            # download a folder (recursive)
 ```
 
-With a destination directory, the source `..` arrives under the folder's real name,
-while `.` copies the contents of the current folder into the existing directory.
+Downloading a folder needs a client and a server newer than 0.3.1.
+
+With a destination directory, the source `.` copies the contents of that folder into
+the existing directory. A local source `..` arrives under the folder's real name; for a
+remote `..`, name a new destination instead.
 
 Auth matches a shell login: password (or `QUISH_PASSWORD`), or `-i <key>` for pubkey.
 
 On a terminal, stderr shows bytes transferred, elapsed time and average bytes
-per second, then a total for each completed file and recursive upload. Only
+per second, then a total for each completed file and folder. Only
 uploads with a known, nonzero size show a percentage. Redirect stderr or use
 `quish cp -q` (`--quiet`) to suppress progress and totals, not errors. Ctrl-C
 cancels the copy with status 130, SIGHUP and SIGTERM with 129 and 143.
@@ -560,12 +564,18 @@ An unfinished download leaves nothing behind. A byte count is not a publication
 receipt.
 
 Copies publish **one file at a time**, not a whole directory tree. Recursive
-uploads visit names in sorted order, parents before children. A later directory
-read error or a name that cannot be sent as UTF-8 stops the copy without undoing
+copies visit names in sorted order, parents before children. A later read error, such
+as a file you may not read, or a name that is not UTF-8 stops the copy without undoing
 earlier files. For a single local file with a non-UTF-8 name, specify an explicit
-UTF-8 remote filename. New remote folders take the source folder's mode subject to
+UTF-8 remote filename. New folders take the source folder's mode subject to
 umask, but always give their owner full access, so that read-only folders can be
-filled. Set a stricter mode after the copy if you need one.
+filled. Set a stricter mode after the copy if you need one. Files in a downloaded
+folder also take their source's mode subject to umask, while a file downloaded on its
+own is readable only by you.
+
+A folder download merges into an existing folder of the same name and replaces files
+in it. It refuses names from the server that could lead out of the destination, and
+does not follow symlinks inside it.
 
 Replacement requires write and search permission on the destination directory. It changes
 the inode: existing hard links and open descriptors still refer to the old file.

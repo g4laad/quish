@@ -1196,6 +1196,52 @@ fn download_through_symlink_uses_the_users_permissions_privsep() {
 
 #[test]
 #[ignore]
+fn cp_lists_directories_as_the_user_privsep() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = test_user();
+    let pw = test_password();
+    let server = PrivsepServer::start();
+    let ip = server.addr.ip();
+    let port = server.addr.port().to_string();
+
+    let dir = fresh_temp_dir("quish-dl-tree");
+    let chmod = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(&dir, 0o755);
+    std::fs::create_dir(dir.join("a-open")).unwrap();
+    chmod(&dir.join("a-open"), 0o755);
+    std::fs::write(dir.join("a-open/file"), b"readable").unwrap();
+    chmod(&dir.join("a-open/file"), 0o644);
+    let run = |dst: &Path| {
+        let remote = format!("{user}@{ip}:{}", dir.to_str().unwrap());
+        let args = ["cp", "-P", &port, &remote, dst.to_str().unwrap()];
+        run_client(&server, &args, Some(&pw))
+    };
+    let dst = fresh_temp_dir("quish-dl-tree-dst");
+    let allowed = run(&dst.join("allowed"));
+    let copied = std::fs::read(dst.join("allowed/a-open/file")).ok();
+
+    // Root created this directory and could list it. Its names are private too.
+    let private = dir.join("b-private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("secret-name"), b"secret").unwrap();
+    chmod(&private.join("secret-name"), 0o644);
+    chmod(&private, 0o700);
+    let refused = run(&dst.join("refused"));
+    let leaked = dst.join("refused/b-private").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dst);
+
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_eq!(copied.as_deref(), Some(&b"readable"[..]));
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!leaked, "listed a directory of root: {refused:?}");
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("secret-name"));
+}
+
+#[test]
+#[ignore]
 fn upload_writes_user_writable_file_privsep() {
     // Plan 018 happy path: uploading into a world-writable dir succeeds and the
     // created file is owned by the login user (the create/write ran AS the user,

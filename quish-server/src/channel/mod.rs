@@ -110,6 +110,7 @@ pub(crate) async fn serve(
         ChannelOpen::RemoteForwardListen { bind, .. } => bind,
         ChannelOpen::RemoteForwardData { .. } => "",
         ChannelOpen::ReadFile { path }
+        | ChannelOpen::ListDir { path }
         | ChannelOpen::WriteFile { path, .. }
         | ChannelOpen::MkDir { path, .. } => path,
     };
@@ -147,7 +148,12 @@ pub(crate) async fn serve(
             return forwards.pair(send, reader, conn_id, conn_ref).await;
         }
         ChannelOpen::ReadFile { path } => {
-            transfer::download(resources, &mut send, reader, path).await
+            let request = Request::SpawnTransfer { grant, path };
+            transfer::download(resources, &mut send, reader, request).await
+        }
+        ChannelOpen::ListDir { path } => {
+            let request = Request::SpawnList { grant, path };
+            transfer::download(resources, &mut send, reader, request).await
         }
         ChannelOpen::WriteFile { path, mode } => {
             transfer::upload(resources, reader, path, mode).await

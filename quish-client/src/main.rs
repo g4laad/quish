@@ -84,8 +84,8 @@ enum Command {
         action: known_hosts::Action,
     },
     /// Copy a file or folder to/from a server (scp-like). Exactly one of
-    /// SRC/DST is remote (`[user@]host:path`); a local folder SRC uploads
-    /// recursively (symlinks are skipped, never followed).
+    /// SRC/DST is remote (`[user@]host:path`). Folders are copied recursively;
+    /// symlinks in them are skipped, never followed.
     ///
     /// Progress and totals appear only on terminal stderr. Uploads require
     /// upload-end on both peers; older peers can still download. Each file

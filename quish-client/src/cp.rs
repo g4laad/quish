@@ -1,10 +1,10 @@
 //! `quish cp` — scp-style file/folder transfer.
 //!
 //! Exactly one of SRC/DST is a remote `[user@]host:path` spec; the other is a
-//! local path. A remote SRC downloads (into a directory or at a chosen name); a
-//! local file SRC uploads; a local directory SRC uploads recursively (creating
-//! remote directories as the authenticated user via `MkDir`). Each transfer op
-//! opens its own channel on the one authenticated session.
+//! local path. Files and directories copy either way, into a directory or at a
+//! chosen name. Directories copy recursively: `MkDir` creates remote ones and
+//! `ListDir` reads them, as the authenticated user. Each transfer op opens its
+//! own channel on the one authenticated session.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use anyhow::{Context, Result, bail};
-use quish_proto::{ChannelMessage, ChannelOpen};
+use quish_proto::{ChannelMessage, ChannelOpen, DirEntry, EntryKind, FrameDecoder};
 
 use crate::{
     mux,
@@ -126,15 +126,20 @@ fn parse_cp_spec(spec: impl AsRef<OsStr>) -> Result<CpSpec> {
 }
 
 /// Local landing path for a download: `dst` itself, or `dst/<basename of
-/// remote>` when dst names an existing dir or ends with '/'. Errors when the
-/// remote path has no basename (trailing '/' — directories can't download).
+/// remote>` when dst names an existing dir or ends with '/'. Like `cp -r .`, a
+/// remote `.` copies its contents into `dst`.
 fn resolve_local_dst(dst: impl AsRef<Path>, dst_is_dir: bool, remote: &str) -> Result<PathBuf> {
     let dst = dst.as_ref();
-    if dst_is_dir || dst.as_os_str().as_bytes().ends_with(b"/") {
-        let base = remote_basename(remote).context("cannot download a directory")?;
-        Ok(dst.join(base))
-    } else {
-        Ok(dst.to_owned())
+    if !dst_is_dir && !dst.as_os_str().as_bytes().ends_with(b"/") {
+        return Ok(dst.to_owned());
+    }
+    match remote_basename(remote) {
+        "." => Ok(dst.to_owned()),
+        // Joining `..` would leave the destination directory.
+        "" | ".." => {
+            bail!("{remote:?} has no name to copy it under; name a destination that does not exist")
+        }
+        base => Ok(dst.join(base)),
     }
 }
 
@@ -181,13 +186,11 @@ fn source_name(local: &Path) -> Result<PathBuf> {
         .with_context(|| format!("{local:?} has no name to copy it under; name the destination"))
 }
 
-/// Last path segment of a remote (Unix-style) path, or `None` when empty (the
-/// path ends with '/' or is itself empty).
-fn remote_basename(remote: &str) -> Option<&str> {
-    match remote.rsplit('/').next().unwrap_or("") {
-        "" => None,
-        base => Some(base),
-    }
+/// Last segment of a remote (Unix-style) path, ignoring trailing slashes. Empty
+/// only for the root directory and an empty path.
+fn remote_basename(remote: &str) -> &str {
+    let path = remote.trim_end_matches('/');
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn wire_path(path: &Path) -> Result<&str> {
@@ -221,7 +224,7 @@ fn resolve_cp_target(
 }
 
 /// Entry point from `main()`. Parses both specs, enforces exactly-one-remote
-/// (before any network I/O), then downloads / uploads a file / uploads a tree.
+/// (before any network I/O), then copies a file or a tree either way.
 /// Returns the process exit code (0, the first nonzero remote status, or 1 for
 /// local/transport failures via `Err`).
 pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
@@ -260,15 +263,37 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
         ) => {
             let options = args.mux.resolve(&host, &cfg);
             let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
-            let (remote, final_path) = spawn_blocking(move || -> Result<_> {
+            let (remote, final_path, is_tree) = spawn_blocking(move || -> Result<_> {
+                let remote = if remote.is_empty() {
+                    ".".into()
+                } else {
+                    remote
+                };
                 let is_dir = local.is_dir();
                 let final_path = resolve_local_dst(local, is_dir, &remote)?;
-                check_replaceable(&final_path)?;
-                Ok((remote, final_path))
+                // Otherwise the server tells whether the source is a directory.
+                let is_tree = remote.ends_with('/')
+                    || matches!(remote_basename(&remote), "." | "..")
+                    || final_path.symlink_metadata().is_ok_and(|m| m.is_dir());
+                if !is_tree {
+                    check_replaceable(&final_path)?;
+                }
+                Ok((remote, final_path, is_tree))
             })
             .await??;
             mux::run(&target, identity.as_deref(), options, async |conn| {
-                interruptible(download_one(conn, &remote, &final_path, progress)).await
+                interruptible(async {
+                    if !is_tree {
+                        let code =
+                            download_one(conn, &remote, &final_path, PRIVATE, progress).await?;
+                        if code != quish_proto::IS_DIRECTORY {
+                            return Ok(remote_status("download", &remote, code));
+                        }
+                    }
+                    progress.start_tree();
+                    download_tree(conn, &remote, &final_path, progress).await
+                })
+                .await
             })
             .await
         }
@@ -374,11 +399,166 @@ impl Walk {
     }
 }
 
-/// Download `remote` to `final_path` without exposing partial contents.
+/// Mode of a single downloaded file, whose own mode we don't know.
+const PRIVATE: u32 = 0o600;
+
+/// Something to download, by its path below the root of the copy.
+#[derive(Debug, PartialEq, Eq)]
+struct RemoteEntry {
+    path: String,
+    is_dir: bool,
+    mode: u32,
+}
+
+/// Check a listing of the directory `parent`. Returns the mode of the directory
+/// and its files and directories, last name first.
+///
+/// Never trust the names: a hostile server could use them to write anywhere.
+fn check_listing(parent: &str, listing: Vec<DirEntry>) -> Result<(u32, Vec<RemoteEntry>)> {
+    let mut listing = listing.into_iter();
+    let root = listing
+        .next()
+        .filter(|root| root.name == b"." && root.kind == EntryKind::Directory)
+        .context("the server sent an invalid directory listing")?;
+    let mut entries = Vec::with_capacity(listing.len());
+    for DirEntry { name, kind, mode } in listing {
+        let shown = Path::new(parent).join(OsStr::from_bytes(&name));
+        if matches!(name.as_slice(), b"" | b"." | b"..") || name.iter().any(|b| b"/\0".contains(b))
+        {
+            bail!("the server sent an unsafe file name: {shown:?}");
+        }
+        if kind == EntryKind::Other {
+            eprintln!("quish: skipping non-regular remote entry {shown:?}");
+            continue;
+        }
+        let Ok(name) = String::from_utf8(name) else {
+            bail!("cannot download {shown:?}: remote names must be UTF-8; rename the entry");
+        };
+        entries.push(RemoteEntry {
+            path: if parent.is_empty() {
+                name
+            } else {
+                format!("{parent}/{name}")
+            },
+            is_dir: kind == EntryKind::Directory,
+            mode: mode & 0o777,
+        });
+    }
+    entries.sort_unstable_by(|a, b| b.path.cmp(&a.path));
+    Ok((root.mode & 0o777, entries))
+}
+
+async fn list_dir(conn: &impl Connection, remote: &str) -> Result<(i32, Vec<DirEntry>)> {
+    let open = ChannelOpen::ListDir {
+        path: remote.to_string(),
+    };
+    let context = || format!("listing remote directory {remote:?}");
+    let (mut writer, mut reader) = conn.open_channel(&open).await.with_context(context)?;
+    writer.finish().await.with_context(context)?;
+
+    let mut decoder = FrameDecoder::default();
+    let mut entries = Vec::new();
+    let code = receive_transfer(
+        async || reader.next().await,
+        async |data: Vec<u8>| {
+            decoder.feed(data.as_slice());
+            while let Some(body) = decoder.next_frame()? {
+                entries.push(quish_proto::decode(&body)?);
+            }
+            Ok(())
+        },
+    )
+    .await
+    .map_err(|error| {
+        if error.is::<crate::NoStatus>() {
+            error.context("the server may be too old to copy directories (0.3.1 or older)")
+        } else {
+            error
+        }
+    })
+    .with_context(context)?;
+    if code == 0 {
+        decoder.finish().with_context(context)?;
+    }
+    Ok((code, entries))
+}
+
+/// Create a directory of a downloaded tree, or keep an existing one. The owner
+/// always gets full access, so that its entries can be written. Below the root,
+/// don't follow a link that would lead out of the destination.
+fn create_local_dir(path: &Path, mode: u32, is_root: bool) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    match std::fs::DirBuilder::new().mode(mode | 0o700).create(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = if is_root {
+                path.metadata()
+            } else {
+                path.symlink_metadata()
+            };
+            anyhow::ensure!(
+                meta.is_ok_and(|m| m.is_dir()),
+                "refusing to replace {path:?} with a directory"
+            );
+            Ok(())
+        }
+        result => result.with_context(|| format!("creating local directory {path:?}")),
+    }
+}
+
+/// Parents come before their contents, in name order. Like an upload, stop at
+/// the first failure and keep earlier files.
+async fn download_tree(
+    conn: &impl Connection,
+    remote_root: &str,
+    local_root: &Path,
+    progress: &mut Progress,
+) -> Result<i32> {
+    let mut pending = vec![RemoteEntry {
+        path: String::new(),
+        is_dir: true,
+        mode: 0,
+    }];
+    while let Some(entry) = pending.pop() {
+        let is_root = entry.path.is_empty();
+        let (remote, local) = if is_root {
+            (remote_root.to_string(), local_root.to_owned())
+        } else {
+            (
+                format!("{}/{}", remote_root.trim_end_matches('/'), entry.path),
+                local_root.join(&entry.path),
+            )
+        };
+        if !entry.is_dir {
+            let code = download_one(conn, &remote, &local, entry.mode, progress).await?;
+            if code != 0 {
+                return Ok(remote_status("download", &remote, code));
+            }
+            progress.file_done();
+            continue;
+        }
+        // List first: a missing or unreadable source must leave nothing behind.
+        let (code, listing) = list_dir(conn, &remote).await?;
+        if code == quish_proto::NOT_DIRECTORY {
+            bail!("remote {remote:?} is not a directory; cannot copy it to {local:?} as one");
+        }
+        if code != 0 {
+            return Ok(remote_status("list", &remote, code));
+        }
+        let (mode, entries) = check_listing(&entry.path, listing)?;
+        spawn_blocking(move || create_local_dir(&local, mode, is_root)).await??;
+        pending.extend(entries);
+    }
+    Ok(0)
+}
+
+/// Download `remote` to `final_path` without exposing partial contents. Returns
+/// the remote status without reporting it.
 async fn download_one(
     conn: &impl Connection,
     remote: &str,
     final_path: &std::path::Path,
+    mode: u32,
     progress: &mut Progress,
 ) -> Result<i32> {
     let open = ChannelOpen::ReadFile {
@@ -403,11 +583,12 @@ async fn download_one(
             Ok(message)
         },
         final_path,
+        mode,
     )
     .await
     .with_context(|| format!("download of {remote:?} to local file {final_path:?}"))?;
     progress.clear();
-    Ok(remote_status("download", remote, code))
+    Ok(code)
 }
 
 fn remote_status(operation: &str, remote: &str, code: i32) -> i32 {
@@ -424,9 +605,11 @@ enum Download {
     Commit,
 }
 
+/// `mode` is subject to umask.
 async fn receive_download(
     next: impl AsyncFnMut() -> Result<Option<ChannelMessage>>,
     final_path: &Path,
+    mode: u32,
 ) -> Result<i32> {
     let path = final_path.to_owned();
     let (tx, rx) = mpsc::channel(2);
@@ -435,7 +618,10 @@ async fn receive_download(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent).context("staging download")?;
+        let mut file = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(mode))
+            .tempfile_in(parent)
+            .context("staging download")?;
         if write_download(file.as_file_mut(), rx)? {
             // The destination may have changed during the transfer.
             check_replaceable(&path)?;
@@ -446,7 +632,7 @@ async fn receive_download(
         Ok(())
     });
     let result = tokio::select! {
-        result = receive_transfer(next, Some(&tx)) => result,
+        result = receive_transfer(next, async |data| queue(&tx, data).await) => result,
         _ = tx.closed() => Err(anyhow::anyhow!("download writer stopped")),
     };
     if matches!(result, Ok(0)) {
@@ -456,6 +642,12 @@ async fn receive_download(
     drop(tx);
     worker.await??;
     result
+}
+
+async fn queue(file: &mpsc::Sender<Download>, data: Vec<u8>) -> Result<()> {
+    file.send(Download::Data(data))
+        .await
+        .map_err(|_| anyhow::anyhow!("download writer stopped"))
 }
 
 fn write_download(file: &mut impl Write, mut rx: mpsc::Receiver<Download>) -> Result<bool> {
@@ -568,7 +760,7 @@ async fn upload_one(
     };
     // Read a refusal even while upload data is blocked. Keep the same reader
     // through FIN; never restart a partial frame read.
-    let response = receive_transfer(async || reader.next().await, None);
+    let response = receive_transfer(async || reader.next().await, no_data);
     tokio::pin!(response);
     let sent = tokio::select! {
         biased;
@@ -628,7 +820,7 @@ async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32) -> Result<i3
     let (mut writer, mut reader) = conn.open_channel(&open).await.with_context(context)?;
     writer.finish().await.with_context(context)?;
 
-    receive_transfer(async || reader.next().await, None)
+    receive_transfer(async || reader.next().await, no_data)
         .await
         .with_context(context)
         .map(|code| remote_status("mkdir", remote, code))
@@ -670,18 +862,19 @@ async fn upload_tree(
     Ok(0)
 }
 
-/// Only downloads carry data. Upload and mkdir replies are status-only.
+/// Upload and mkdir replies are status-only.
+async fn no_data(_: Vec<u8>) -> Result<()> {
+    bail!("unexpected data in transfer status")
+}
+
+/// Pass the data of a reply to `receive` and return its status.
 async fn receive_transfer(
     mut next: impl AsyncFnMut() -> Result<Option<ChannelMessage>>,
-    file: Option<&mpsc::Sender<Download>>,
+    mut receive: impl AsyncFnMut(Vec<u8>) -> Result<()>,
 ) -> Result<i32> {
     loop {
         match crate::validate_output(next().await, next()).await? {
-            ChannelMessage::Data(data) => file
-                .context("unexpected data in transfer status")?
-                .send(Download::Data(data))
-                .await
-                .map_err(|_| anyhow::anyhow!("download writer stopped"))?,
+            ChannelMessage::Data(data) => receive(data).await?,
             ChannelMessage::ExitStatus(code) => return Ok(code),
             _ => bail!("unexpected transfer message"),
         }
@@ -713,6 +906,7 @@ mod tests {
                 let mut download = std::pin::pin!(receive_download(
                     async || Ok(Some(ChannelMessage::Data(b"partial".to_vec()))),
                     &dst,
+                    PRIVATE,
                 ));
                 loop {
                     tokio::select! {
@@ -748,7 +942,7 @@ mod tests {
                 None,
             ]
             .into_iter();
-            let result = receive_download(async || Ok(frames.next().unwrap()), &dst).await;
+            let result = receive_download(async || Ok(frames.next().unwrap()), &dst, PRIVATE).await;
             match status {
                 None => assert!(result.is_err()),
                 Some(code) => assert_eq!(result.unwrap(), code),
@@ -775,6 +969,7 @@ mod tests {
                 Ok(status.take())
             },
             &dst,
+            PRIVATE,
         )
         .await
         .unwrap_err();
@@ -807,6 +1002,7 @@ mod tests {
                     Ok(frames.next())
                 },
                 &dst,
+                PRIVATE,
             )
             .await
         };
@@ -822,9 +1018,12 @@ mod tests {
     async fn download_requires_status_after_data() {
         let mut data = Some(ChannelMessage::Data(b"partial".to_vec()));
         let (tx, mut rx) = mpsc::channel(1);
-        let err = receive_transfer(async || Ok(data.take()), Some(&tx))
-            .await
-            .unwrap_err();
+        let err = receive_transfer(
+            async || Ok(data.take()),
+            async |data| queue(&tx, data).await,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(rx.try_recv(), Ok(Download::Data(data)) if data == b"partial"));
         assert!(err.to_string().contains("without an exit status"));
     }
@@ -836,7 +1035,7 @@ mod tests {
             Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
         ]
         .into_iter();
-        let err = receive_transfer(async || replies.next().unwrap(), None)
+        let err = receive_transfer(async || replies.next().unwrap(), no_data)
             .await
             .unwrap_err();
         assert_eq!(
@@ -854,9 +1053,12 @@ mod tests {
         .into_iter();
         let (tx, mut rx) = mpsc::channel(1);
         assert!(
-            receive_transfer(async || Ok(replies.next()), Some(&tx))
-                .await
-                .is_err()
+            receive_transfer(
+                async || Ok(replies.next()),
+                async |data| queue(&tx, data).await
+            )
+            .await
+            .is_err()
         );
         assert!(rx.try_recv().is_err());
     }
@@ -1004,6 +1206,189 @@ mod tests {
             }
         }
         assert_eq!(found, ["real", "sub", "sub/real"].map(PathBuf::from));
+    }
+
+    /// Serves listings and files from memory. A path it lacks fails with status 1.
+    struct Tree {
+        entries: std::collections::HashMap<&'static str, Vec<u8>>,
+        admission: quish_client::Admission,
+    }
+
+    impl Tree {
+        fn new(entries: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> Self {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            Self {
+                entries: entries.into_iter().collect(),
+                admission: quish_client::Admission::new(deadline, deadline),
+            }
+        }
+    }
+
+    impl Connection for Tree {
+        async fn open_channel(&self, open: &ChannelOpen) -> Result<quish_client::Channel> {
+            let (ChannelOpen::ListDir { path } | ChannelOpen::ReadFile { path }) = open else {
+                bail!("unexpected operation {open:?}");
+            };
+            let content = self.entries.get(path.as_str()).cloned();
+            let (client, server) = tokio::net::UnixStream::pair()?;
+            tokio::spawn(async move {
+                let (mut writer, mut reader) = quish_client::local::channel(server);
+                while reader.next().await?.is_some() {}
+                // Split frames of a listing.
+                for part in content.iter().flat_map(|c| c.chunks(5)) {
+                    writer.send(&ChannelMessage::Data(part.to_vec())).await?;
+                }
+                let status = i32::from(content.is_none());
+                writer.send(&ChannelMessage::ExitStatus(status)).await?;
+                writer.finish().await
+            });
+            Ok(quish_client::local::channel(client))
+        }
+        async fn closed(&self) {
+            std::future::pending().await
+        }
+        fn admission(&self) -> &quish_client::Admission {
+            &self.admission
+        }
+    }
+
+    fn listing(mode: u32, entries: &[(&[u8], EntryKind, u32)]) -> Vec<u8> {
+        std::iter::once(&(&b"."[..], EntryKind::Directory, mode))
+            .chain(entries)
+            .flat_map(|&(name, kind, mode)| {
+                let name = name.to_vec();
+                quish_proto::encode(&DirEntry { name, kind, mode }).unwrap()
+            })
+            .collect()
+    }
+
+    async fn download(server: &Tree, dst: &Path) -> Result<i32> {
+        download_tree(server, "src", dst, &mut Progress::new(true)).await
+    }
+
+    #[tokio::test]
+    async fn downloaded_tree_keeps_its_structure_and_permissions() {
+        use EntryKind::{Directory, File, Other};
+        let server = Tree::new([
+            (
+                "src",
+                listing(
+                    0o555,
+                    &[
+                        (b"sub", Directory, 0o500),
+                        (b"link", Other, 0o777),
+                        (b"run", File, 0o4700),
+                        (b"secret", File, 0o400),
+                    ],
+                ),
+            ),
+            ("src/run", b"#!".to_vec()),
+            ("src/secret", b"s".to_vec()),
+            ("src/sub", listing(0o500, &[(b"empty", File, 0o600)])),
+            ("src/sub/empty", Vec::new()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("dst");
+        // The second time replaces files and keeps directories.
+        for _ in 0..2 {
+            assert_eq!(download(&server, &dst).await.unwrap(), 0);
+        }
+        let mode = |path: &str| dst.join(path).metadata().unwrap().permissions().mode() & 0o7777;
+        assert_eq!(std::fs::read(dst.join("run")).unwrap(), b"#!");
+        assert_eq!(std::fs::read(dst.join("sub/empty")).unwrap(), b"");
+        assert_eq!(mode("run"), 0o700);
+        assert_eq!(mode("secret"), 0o400);
+        assert_eq!(mode("sub"), 0o700);
+        assert_eq!(mode("") & 0o700, 0o700);
+        assert_eq!(dst.read_dir().unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn hostile_listing_writes_nothing() {
+        use EntryKind::{Directory, File, Other};
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            &b""[..],
+            b".",
+            b"..",
+            b"../evil",
+            b"/evil",
+            b"a/b",
+            b"nul\0",
+            b"\xff",
+        ] {
+            for kind in [File, Directory] {
+                let server = Tree::new([("src", listing(0o755, &[(name, kind, 0o644)]))]);
+                let result = download(&server, &dir.path().join("dst")).await;
+                assert!(result.is_err(), "accepted {name:?}");
+            }
+        }
+        let mut truncated = listing(0o755, &[(b"file", File, 0o644)]);
+        truncated.pop();
+        let mut headless = listing(0o755, &[]);
+        headless.extend(listing(0o755, &[]));
+        for content in [Vec::new(), truncated, headless, vec![0xff; 8]] {
+            let server = Tree::new([("src", content)]);
+            assert!(download(&server, &dir.path().join("dst")).await.is_err());
+        }
+        // Not a file or directory, so its name does not matter.
+        let server = Tree::new([("src", listing(0o755, &[(b"\xff", Other, 0)]))]);
+        assert_eq!(download(&server, &dir.path().join("ok")).await.unwrap(), 0);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn download_does_not_follow_links_inside_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("sub")).unwrap();
+        let server = Tree::new([
+            (
+                "src",
+                listing(0o755, &[(b"sub", EntryKind::Directory, 0o755)]),
+            ),
+            (
+                "src/sub",
+                listing(0o755, &[(b"file", EntryKind::File, 0o644)]),
+            ),
+            ("src/sub/file", b"data".to_vec()),
+        ]);
+        let error = download(&server, &dst).await.unwrap_err();
+        assert!(
+            error.to_string().contains("refusing to replace"),
+            "{error:#}"
+        );
+        assert_eq!(outside.read_dir().unwrap().count(), 0);
+        // The user chose the destination itself.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(download(&server, &link).await.unwrap(), 0);
+        assert_eq!(std::fs::read(outside.join("sub/file")).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn failed_download_keeps_earlier_files_and_reports_the_status() {
+        use EntryKind::{Directory, File};
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("dst");
+        assert_eq!(download(&Tree::new([]), &dst).await.unwrap(), 1);
+        assert!(!dst.exists());
+        let entries: [(&[u8], _, _); 3] = [
+            (b"c", File, 0o644),
+            (b"b", Directory, 0o755),
+            (b"a", File, 0o644),
+        ];
+        let server = Tree::new([
+            ("src", listing(0o755, &entries)),
+            ("src/a", b"a".to_vec()),
+            ("src/c", b"c".to_vec()),
+        ]);
+        assert_eq!(download(&server, &dst).await.unwrap(), 1);
+        assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"a");
+        assert_eq!(dst.read_dir().unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -1175,8 +1560,20 @@ mod tests {
     }
 
     #[test]
-    fn resolve_local_remote_trailing_slash_errors() {
-        assert!(resolve_local_dst("dir", true, "/x/").is_err());
+    fn resolve_local_directory_source() {
+        for remote in ["/x/y", "/x/y/", "y//"] {
+            let landing = resolve_local_dst("dir", true, remote).unwrap();
+            assert_eq!(landing, Path::new("dir/y"), "{remote}");
+        }
+        for remote in [".", "./", "/x/."] {
+            let landing = resolve_local_dst("dir", true, remote).unwrap();
+            assert_eq!(landing, Path::new("dir"), "{remote}");
+        }
+        for remote in ["..", "../", "/x/..", "/"] {
+            assert!(resolve_local_dst("dir", true, remote).is_err(), "{remote}");
+            let landing = resolve_local_dst("new", false, remote).unwrap();
+            assert_eq!(landing, Path::new("new"), "{remote}");
+        }
     }
 
     #[test]

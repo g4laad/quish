@@ -18,15 +18,14 @@ async fn no_input(mut frames: Frames) -> Result<()> {
     Ok(())
 }
 
+/// Send what the helper for `request` writes: a file or a directory listing.
 pub(super) async fn download(
     resources: Resources<'_>,
     send: &mut SendStream,
     reader: FrameReader,
-    path: String,
+    request: Request,
 ) -> Result<i32> {
     with_frames(reader, |frames| async move {
-        let grant = resources.grant;
-        let request = Request::SpawnTransfer { grant, path };
         let (session, [out]) = resources.spawn(request).await?;
         session
             .complete(

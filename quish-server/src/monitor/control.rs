@@ -19,7 +19,8 @@ use tracing::{Instrument, info, warn};
 use super::attempts::{Attempts, Event};
 use super::login::{self, Opening, Start};
 use super::sessions::{
-    Program, observe_exit, spawn_mkdir, spawn_transfer, spawn_transfer_write, supervise_child,
+    Program, observe_exit, spawn_list, spawn_mkdir, spawn_transfer, spawn_transfer_write,
+    supervise_child,
 };
 use crate::ipc::{self, Grant, Request, Response};
 use crate::transport::{Deadline, login_span};
@@ -238,6 +239,10 @@ async fn control_loop(
             }
             Request::SpawnTransfer { grant, path } => {
                 st.spawn(&sock, id, grant, |user| spawn_transfer(user, &path))
+                    .await?;
+            }
+            Request::SpawnList { grant, path } => {
+                st.spawn(&sock, id, grant, |user| spawn_list(user, &path))
                     .await?;
             }
             Request::SpawnTransferWrite { grant, path, mode } => {

@@ -77,6 +77,10 @@ pub const ENV_SESS_TRANSFER_MODE: &str = "QUISH_SESS_TRANSFER_MODE";
 /// `ENV_SESS_TRANSFER_MODE`; an existing directory is success). Never set
 /// together with the other `ENV_SESS_TRANSFER_*` path vars.
 pub const ENV_SESS_MKDIR_PATH: &str = "QUISH_SESS_MKDIR_PATH";
+/// Present (= directory path) only for LISTING channels: the helper reads this
+/// directory AFTER dropping to the target user and writes its entries to stdout.
+/// Never set together with the other path vars.
+pub const ENV_SESS_LIST_PATH: &str = "QUISH_SESS_LIST_PATH";
 /// Soft descriptor limit to restore in a session (see [`crate::nofile`]).
 pub const ENV_SESS_NOFILE: &str = "QUISH_SESS_NOFILE";
 /// Client address, read by the login helper for `PAM_RHOST`.
@@ -224,6 +228,9 @@ pub enum Request {
     /// helper drops to the user, then open()s the file (response passes the
     /// helper's stdout read fd). The worker never resolves or opens the path.
     SpawnTransfer { grant: Grant, path: String },
+    /// Like `SpawnTransfer`, but the helper writes the entries of the directory
+    /// `path` instead of the content of a file.
+    SpawnList { grant: Grant, path: String },
     /// Spawn an UPLOAD transfer helper for the authenticated user. The response
     /// passes the helper's stdin WRITE fd (SCM_RIGHTS); the worker pumps client
     /// bytes into it. The worker never resolves or opens the path.

@@ -532,6 +532,91 @@ fn cp_uploads_directory_recursively() {
 
 #[test]
 #[ignore]
+fn cp_downloads_directory_recursively() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let server = DevServer::start("testuser");
+    let ip = server.addr.ip();
+    let port = server.addr.port().to_string();
+    let base = fresh_temp_dir("quish-dl-tree");
+    let src = base.join("src");
+    std::fs::create_dir_all(src.join("sub/deep")).unwrap();
+    std::fs::create_dir(src.join("empty")).unwrap();
+    std::fs::write(src.join("a.sh"), b"alpha").unwrap();
+    std::fs::write(src.join("sub/deep/b c.txt"), b"bravo").unwrap();
+    std::fs::set_permissions(src.join("a.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("/etc", src.join("link")).unwrap();
+    // A listing larger than one frame.
+    std::fs::create_dir(src.join("many")).unwrap();
+    for i in 0..1000 {
+        symlink("x", src.join("many").join(format!("{i:0100}"))).unwrap();
+    }
+    let run = |remote: &str, local: &Path| {
+        run_client(
+            &server,
+            &[
+                "cp",
+                "-P",
+                &port,
+                &format!("testuser@{ip}:{remote}"),
+                local.to_str().unwrap(),
+            ],
+            Some("anything"),
+        )
+    };
+    let check = |root: &Path| {
+        assert_eq!(std::fs::read(root.join("a.sh")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(root.join("sub/deep/b c.txt")).unwrap(),
+            b"bravo"
+        );
+        assert!(root.join("empty").is_dir());
+        assert!(root.join("link").symlink_metadata().is_err());
+        assert_eq!(std::fs::read_dir(root.join("many")).unwrap().count(), 0);
+        let mode = std::fs::metadata(root.join("a.sh")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o700, 0o700);
+    };
+    let remote = src.to_str().unwrap();
+
+    // A new name, then the same again into the existing tree.
+    let new = base.join("new");
+    let out = run(remote, &new);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    check(&new);
+    let into = base.join("into");
+    std::fs::create_dir(&into).unwrap();
+    for remote in [remote.to_string(), format!("{remote}/")] {
+        let out = run(&remote, &into);
+        assert!(out.status.success(), "{out:?}");
+        check(&into.join("src"));
+    }
+    let contents = base.join("contents");
+    std::fs::create_dir(&contents).unwrap();
+    let out = run(&format!("{remote}/."), &contents);
+    assert!(out.status.success(), "{out:?}");
+    check(&contents);
+
+    // A file never replaces a directory, nor a directory a file.
+    std::fs::create_dir(into.join("a.sh")).unwrap();
+    let out = run(&format!("{remote}/a.sh"), &into);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a directory"),
+        "{out:?}"
+    );
+    let file = base.join("file");
+    std::fs::write(&file, b"old").unwrap();
+    let out = run(remote, &file);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    let out = run("/nonexistent/quish/", &base.join("missing"));
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!base.join("missing").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+#[ignore]
 fn cp_rejects_two_remote_or_two_local() {
     let quishd = PathBuf::from(env!("CARGO_BIN_EXE_quishd"));
     let quish = quishd.with_file_name("quish");

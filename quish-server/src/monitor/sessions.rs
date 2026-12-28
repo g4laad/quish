@@ -231,6 +231,7 @@ pub(crate) fn spawn_local(request: Request) -> Result<Spawned> {
         other => {
             let (child, fds) = match other {
                 Request::SpawnTransfer { path, .. } => spawn_transfer(&user, &path),
+                Request::SpawnList { path, .. } => spawn_list(&user, &path),
                 Request::SpawnTransferWrite { path, mode, .. } => {
                     spawn_transfer_write(&user, &path, mode)
                 }
@@ -260,8 +261,17 @@ pub(crate) fn spawn_local(request: Request) -> Result<Spawned> {
 /// it to its stdout. Only stdout is piped; the helper never reads stdin. Returns
 /// the child (for reaping) and the stdout read fd passed to the worker.
 pub(super) fn spawn_transfer(user: &User, path: &str) -> Result<(Child, Vec<OwnedFd>)> {
+    spawn_reader(user, ipc::ENV_SESS_TRANSFER_PATH, path)
+}
+
+/// Like [`spawn_transfer`], for the entries of a directory.
+pub(super) fn spawn_list(user: &User, path: &str) -> Result<(Child, Vec<OwnedFd>)> {
+    spawn_reader(user, ipc::ENV_SESS_LIST_PATH, path)
+}
+
+fn spawn_reader(user: &User, operation: &str, path: &str) -> Result<(Child, Vec<OwnedFd>)> {
     let mut child = session_command(user)
-        .env(ipc::ENV_SESS_TRANSFER_PATH, path)
+        .env(operation, path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()

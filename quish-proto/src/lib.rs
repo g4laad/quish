@@ -153,6 +153,35 @@ pub enum ChannelOpen {
     /// socket) and bridges it to this channel as `Data` frames. Both directions
     /// carry `ChannelMessage::Data`, exactly like [`ChannelOpen::Forward`].
     RemoteForwardData { conn_ref: u64 },
+    /// List a directory AS the authenticated user, without following the links in
+    /// it. `Data` carries a stream of encoded [`DirEntry`] frames, split anywhere,
+    /// before the terminal `ExitStatus`. The first entry is the directory itself,
+    /// named `.`; the others have no particular order.
+    ListDir { path: String },
+}
+
+/// Exit status of [`ChannelOpen::ReadFile`] if the path is a directory (`EISDIR`).
+pub const IS_DIRECTORY: i32 = 21;
+/// Exit status of [`ChannelOpen::ListDir`] if the path is anything else (`ENOTDIR`).
+pub const NOT_DIRECTORY: i32 = 20;
+
+/// One entry of a [`ChannelOpen::ListDir`] reply. The receiver must check `name`
+/// before using it in a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct DirEntry {
+    /// Exact bytes, which need not be UTF-8.
+    pub name: Vec<u8>,
+    pub kind: EntryKind,
+    /// Permission bits (`& 0o777`).
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum EntryKind {
+    File,
+    Directory,
+    /// A symbolic link, device, FIFO or socket.
+    Other,
 }
 
 /// A forwardable interrupt from the client's terminal (exec channels only).
