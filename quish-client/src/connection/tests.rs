@@ -312,9 +312,12 @@ async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
     )
     .unwrap();
     let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(client_tls).unwrap(),
-    )));
+    let mut config =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
+    let mut limits = quinn::TransportConfig::default();
+    quish_webtransport::configure(&mut limits);
+    config.transport_config(Arc::new(limits));
+    client.set_default_client_config(config);
     let connect = client
         .connect(server.local_addr().unwrap(), "localhost")
         .unwrap();
@@ -929,7 +932,7 @@ async fn upload(conn: &Direct, relayed: bool) -> Result<i32> {
 }
 
 /// The remote side can give up before it has read the whole file. It may stop
-/// reading before, or never say why.
+/// reading before, or never say why. Unsent data must not hold back our close.
 #[tokio::test]
 async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() {
     timeout(DEADLINE, async {
@@ -960,14 +963,10 @@ async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() 
                         send.send(frame.unwrap().into()).await.unwrap();
                     }
                     send.finish().unwrap();
-                    // The burst of data can overflow the socket buffer, which
-                    // may also lose the client's close. Do not wait for it.
-                    std::future::pending::<()>().await;
+                    peer.expect_clean_close().await;
                 };
-                tokio::select! {
-                    result = client => assert_eq!(result.unwrap(), 0),
-                    () = server => {}
-                }
+                let (result, ()) = tokio::join!(client, server);
+                assert_eq!(result.unwrap(), 0);
             }
         }
     })

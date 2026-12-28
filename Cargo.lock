@@ -1615,6 +1615,7 @@ dependencies = [
  "bytes",
  "http",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "thiserror",

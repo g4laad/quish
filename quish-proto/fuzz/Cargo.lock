@@ -1036,6 +1036,7 @@ dependencies = [
  "bytes",
  "http",
  "quinn",
+ "quinn-proto",
  "thiserror",
  "tokio",
  "url",

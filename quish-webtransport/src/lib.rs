@@ -14,6 +14,7 @@
 //! stream that is reset right after opening can therefore lose its header. The
 //! receiver then cannot attribute it, and drops it as it would have anyway.
 
+mod congestion;
 mod connection;
 mod stream;
 pub mod wire;

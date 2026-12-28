@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use web_transport_proto::{ConnectRequest, ConnectResponse, Settings, StreamUni, VarInt};
 
 use crate::wire::{self, Head, HeadError, SessionEvent, SessionEvents, Violation};
-use crate::{Error, RecvStream, SendStream, Stream, code};
+use crate::{Error, RecvStream, SendStream, Stream, code, congestion};
 
 /// HTTP/3 needs three (control and two QPACK). Leave room for unknown types.
 const MAX_UNI_STREAMS: u32 = 8;
@@ -20,9 +20,13 @@ const DATAGRAM_BUFFER: usize = 4 * 1024;
 pub fn configure(transport: &mut quinn::TransportConfig) {
     transport.max_concurrent_uni_streams(MAX_UNI_STREAMS.into());
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
+    transport.congestion_controller_factory(Arc::new(congestion::Config::default()));
 }
 
 fn close(quic: &quinn::Connection, code: u64, reason: &str) {
+    quic.close(quinn_code(code), reason.as_bytes());
+    congestion::lift(quic);
+    // The first close stands. This only makes Quinn try to send it again.
     quic.close(quinn_code(code), reason.as_bytes());
 }
 

@@ -46,8 +46,8 @@ async fn finish(connection: quish_webtransport::Connection, endpoint: &quinn::En
     let sent = async {
         tokio::select! {
             () = connection.finish() => {}
-            // Quinn never sends the close if queued data fills the congestion
-            // window. Once the connection has drained, there is no point in waiting.
+            // It may not notice that the close went out. Once the connection has
+            // drained, there is no point in waiting.
             () = endpoint.wait_idle() => {}
         }
     };
