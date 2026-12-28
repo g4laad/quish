@@ -6,8 +6,10 @@ privilege-separated pre-auth attack surface. It is *shaped* like the ssh3 draft
 (draft-michel-ssh3-00) but uses its own wire format — no interop with the reference
 ssh3 implementation. Linux only, both sides.
 
-> Status: v1 feature-complete (interactive PTY shell + remote exec). Not yet
-> audited; run it behind something you trust.
+> Status: usable, but not yet 1.0, and new versions may break compatibility.
+> Shells, commands, file copies, loopback port forwarding, shared logins, public
+> keys, PAM passwords and TOTP work; OIDC is experimental. Not yet audited; run
+> it behind something you trust.
 
 ## How it works
 

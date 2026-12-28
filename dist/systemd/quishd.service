@@ -1,6 +1,6 @@
 [Unit]
 Description=quish — SSH-like remote shell over HTTP/3
-Documentation=https://github.com/quish/quish
+Documentation=https://github.com/g4laad/quish
 After=network-online.target
 Wants=network-online.target
 
