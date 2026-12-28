@@ -1,8 +1,17 @@
+## Changes since 0.3.1
+
+This version works with 0.3.0 and 0.3.1, so clients and servers can be upgraded in any order.
+
+- **`quish cp` now downloads folders**: `quish cp user@host:project ./backup/`. Both the client and the server need this version. A shared login that an older client started cannot do it either: end it with `quish control stop` first. Symlinks are skipped, and an existing folder of the same name is merged, replacing files in it.
+- **The server now logs who logs in.** By default it records the account, source address and method of each login, refused logins, and the start and end of each shell and command, but never the command itself. If you set `RUST_LOG` for `quishd`, include `quish_auth=info`, or most of these records are missing. To ban addresses that keep failing, see **Hardening → Login records** in the README. These logs contain account names and addresses, so check who can read them and how long you keep them.
+- **Shell completions.** The packages install them for bash, zsh and fish. Otherwise, run `quish completions <shell>`.
+- **Downloads can be verified.** Each release now has a `SHA256SUMS` file and a signed record of the workflow run that produced it. See **Build → Verify a download** in the README.
+
 ## Changes since 0.3.0
 
-0.3.1 works with 0.3.0, so clients and servers can be upgraded in any order. Everything below applies when you come from 0.2.0 or older.
-
 - **The server no longer keeps finished connections until its idle timeout.** This happened when an upload failed early or a command did not read all its input. Those connections counted towards the limit for the client's address. Upgrade the clients to fix it.
+
+Everything below applies when you come from 0.2.0 or older.
 
 ## Coordinated QUIC upgrade required
 
