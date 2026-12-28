@@ -4,7 +4,7 @@
 use std::task::Poll;
 
 use anyhow::{Context, Result};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// The process exits with status 128 plus the signal number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +46,12 @@ impl std::fmt::Display for Ended {
 
 /// Wait for the first of these signals.
 pub(crate) async fn ended_by(signals: &[Ended]) -> Result<Ended> {
+    Ok(first(handlers(signals)?).await)
+}
+
+fn handlers(signals: &[Ended]) -> Result<Vec<(Signal, Ended)>> {
     let ignored = ignored()?;
-    let mut handlers = signals
+    signals
         .iter()
         // `nohup` and shells that start us in the background ignore some.
         .filter(|end| ignored & 1 << (end.number - 1) == 0)
@@ -56,14 +60,17 @@ pub(crate) async fn ended_by(signals: &[Ended]) -> Result<Ended> {
                 .with_context(|| format!("{} handler", end.name))?;
             Ok((handler, end))
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(std::future::poll_fn(|cx| {
+        .collect()
+}
+
+async fn first(mut handlers: Vec<(Signal, Ended)>) -> Ended {
+    std::future::poll_fn(|cx| {
         handlers
             .iter_mut()
             .find_map(|(handler, end)| handler.poll_recv(cx).is_ready().then_some(*end))
             .map_or(Poll::Pending, Poll::Ready)
     })
-    .await)
+    .await
 }
 
 /// The signals this process ignores, as a mask.
@@ -80,9 +87,12 @@ fn ignored() -> Result<u64> {
 /// Run a step that does not handle signals itself. Once Tokio has caught one, it
 /// no longer ends the process, so every step needs this or its own handling.
 pub(crate) async fn interruptible<T>(step: impl Future<Output = Result<T>>) -> Result<T> {
+    // Listen before the step starts. An earlier step may have made Tokio catch
+    // these signals, and one that arrives with nobody listening is lost.
+    let ended = first(handlers(&[HUP, INT, TERM])?);
     tokio::select! {
         biased;
         result = step => result,
-        ended = ended_by(&[HUP, INT, TERM]) => Err(anyhow::Error::msg(ended?)),
+        ended = ended => Err(anyhow::Error::msg(ended)),
     }
 }

@@ -26,10 +26,14 @@ fn stalling_server() -> (Server, mpsc::Receiver<quinn::ConnectionError>) {
         async move {
             let connection = incoming.await?;
             let http = Connection::new(connection.clone()).await?;
-            let _session = accept_login(&http).await?;
-            let mut stream = channel(&http).await?;
-            let data = quish_proto::encode(&ChannelMessage::Data(b"partial".to_vec()))?;
-            stream.send.send(data.into()).await?;
+            // The client can leave before it has its data, or even its channel.
+            // Dropping the session on an error would close the connection here.
+            let _session = accept_login(&http).await;
+            let mut stream = channel(&http).await;
+            if let Ok(stream) = &mut stream {
+                let data = quish_proto::encode(&ChannelMessage::Data(b"partial".to_vec()))?;
+                let _ = stream.send.send(data.into()).await;
+            }
             tx.send(connection.closed().await)?;
             Ok(())
         }
@@ -138,15 +142,16 @@ fn every_exit_tells_the_server_that_the_connection_is_over() {
         async move {
             let connection = incoming.await?;
             let http = Connection::new(connection.clone()).await?;
+            // The client can leave as soon as it has its answer.
             if number % 2 == 0 {
                 let _session = accept_login(&http).await?;
                 let mut stream = channel(&http).await?;
                 let status = quish_proto::encode(&ChannelMessage::ExitStatus(0))?;
                 stream.send.send(status.into()).await?;
-                stream.send.finish()?;
+                let _ = stream.send.finish();
                 tx.send(connection.closed().await)?;
             } else {
-                refuse_login(&http).await?;
+                let _ = refuse_login(&http).await;
                 tx.send(connection.closed().await)?;
             }
             Ok(())
