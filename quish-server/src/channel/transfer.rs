@@ -1,11 +1,11 @@
 //! File transfers. The helpers do all file access as the user; this side only
 //! pumps their descriptors and never resolves client paths.
 use super::{
-    FrameReader, Frames, Output, Resources, SendHalf, descriptor, drain_file, with_frames,
-    write_bytes,
+    FrameReader, Frames, Output, Resources, descriptor, drain_file, with_frames, write_bytes,
 };
 use crate::ipc::Request;
 use anyhow::Result;
+use quish_webtransport::SendStream;
 
 fn is_broken_pipe(error: &anyhow::Error) -> bool {
     error
@@ -20,7 +20,7 @@ async fn no_input(mut frames: Frames) -> Result<()> {
 
 pub(super) async fn download(
     resources: Resources<'_>,
-    send: &mut SendHalf,
+    send: &mut SendStream,
     reader: FrameReader,
     path: String,
 ) -> Result<i32> {

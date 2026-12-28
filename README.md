@@ -1,6 +1,6 @@
 # quish
 
-An SSH-like remote shell that runs over **HTTP/3**. quish leans on QUIC + TLS 1.3
+An SSH-like remote shell that runs over **WebTransport** (HTTP/3). quish leans on QUIC + TLS 1.3
 for transport encryption, key exchange, and stream multiplexing, and keeps a small,
 privilege-separated pre-auth attack surface. It is *shaped* like the ssh3 draft
 (draft-michel-ssh3-00) but uses its own wire format — no interop with the reference
@@ -15,7 +15,7 @@ ssh3 implementation. Linux only, both sides.
 key exchange. Classical-only peers fail at transport setup, before login; there
 is no fallback, session resumption or 0-RTT. Keep the existing host key, DER
 certificate and SHA-256 pins. This is **hybrid key exchange with classical
-host authentication**; application protocol v3 requires a matching peer. Only ECDSA
+host authentication**; application protocol v4 requires a matching peer. Only ECDSA
 P-256/SHA-256 and P-384/SHA-384 are offered for TLS `CertificateVerify`.
 Web PKI separately verifies the certificate path and hostname. A pinned
 certificate instead relies on its independently verified digest.
@@ -32,20 +32,41 @@ Pre-pin before measuring: approving a new host takes a second connection. On the
 and `mfa` for approved logins and local `failure_category` fields. A verified
 `totp_digest` alone does not establish that account policy allowed a login.
 
-Each connection logs in once over HTTP/3 **Extended CONNECT** on a configurable
-secret path (default `/quish`; other paths return 404). Protocol v3 requires
-`quish-purpose: login` with `Authorization` (password, channel-bound public-key
-proof or OIDC token). Challenge rounds use fresh login streams. Success ends
-the login stream without starting a session. Each shell, command, file or forward
-then opens a separate `quish-purpose: channel` CONNECT without credentials.
-Channel frames use H3 DATA (length-prefixed postcard, 64 KiB cap).
+Each connection carries one **WebTransport session** on a configurable secret path
+(default `/quish`; other paths return 404). The CONNECT request for the session is
+also the login: it offers the application protocol `quish/4` in
+`WT-Available-Protocols` and has an `Authorization` header (password, channel-bound
+public-key proof or OIDC token). The server refuses it with a status code, such as
+401 for a failed login or a challenge round and 426 for another protocol version,
+or accepts it with 200. Each shell, command, file or forward then is a bidirectional
+stream of the session, without credentials or a further round trip. Streams carry
+length-prefixed postcard frames (64 KiB cap). A stream that ends early has a reset
+code that says why, for example an expired login.
+
+#### Conformance
+
+`quish-webtransport` implements
+[draft-ietf-webtrans-http3-17](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17),
+the latest version of the future standard, and announces drafts 02 to 16 as well,
+which use the same streams. It leaves out what a dedicated connection does not need:
+
+- One session per connection, so there is no WebTransport flow control. A second
+  session is reset with `H3_REQUEST_REJECTED`.
+- Datagrams, unidirectional streams and streams opened by the server are negotiated
+  as required, but never used. Incoming ones are dropped or refused.
+- **`RESET_STREAM_AT` is missing**, because Quinn does not support it. The drafts
+  since 15 require it, so a strict peer of another implementation may refuse to
+  connect. Between two quish endpoints it makes no difference.
+
+Browsers can open a session but not log in, since their API cannot set
+`Authorization`.
 
 The server accepts new channels for one hour from login by default. Set
 `admission_lifetime_secs` in server TOML or `--admission-lifetime-secs` to a
 positive number of seconds. Verified OIDC token expiry can shorten this window;
 keep-alives cannot extend it. Existing channels finish normally, then the
 connection closes. A recursive copy or forward that needs another channel
-after expiry can fail (HTTP 410 while draining). Nothing is replayed: start
+after expiry can fail (`login expired`). Nothing is replayed: start
 a fresh invocation to log in again. A connection survives a network outage of
 up to two minutes.
 
@@ -54,10 +75,10 @@ server answers, for at most 30 seconds altogether. It never tries another addres
 after a server showed a certificate that is not trusted.
 
 For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
-piped input ends when both peers support `exec-stdin-eof`. If a signal cannot
+piped input ends. If a signal cannot
 be sent, the client disconnects instead, which ends the remote command, and
 exits with 130 or 131. This happens when input that the command does not read
-holds the signal up for about one second, or after stdin EOF with an older peer.
+holds the signal up for about one second.
 Remote output stays on stdout and stderr. A nonzero remote exit also prints
 its status on stderr and returns that code. Client errors return 1, and
 Ctrl-C while connecting or at a prompt returns 130. SIGHUP and SIGTERM end the
@@ -80,7 +101,7 @@ it with `setsid`, or use `tmux`; a systemd user service survives both.
 fork+exec — `nix::fork` is `unsafe`, which the workspace forbids):
 
 - **worker** — binds UDP, then `chroot`s, `setuid`s to `quish`, and sets
-  `no_new_privs`. Runs all quinn/h3/rustls and untrusted parsing. Never holds the
+  `no_new_privs`. Runs all QUIC, TLS, WebTransport and other untrusted parsing. Never holds the
   host key; asks the monitor to authenticate and to spawn sessions.
 - **monitor** (root) — owns the host private key (signs TLS handshakes on the
   worker's behalf, so the key never enters the worker), the auth registry (PAM +
@@ -221,14 +242,14 @@ Ed25519 credentials are unchanged.
   uses the same `alice`, time and exporter as above. OpenSSH `sshkey_sign`
   signed the input directly; the signature is the inner SSH signature string.
 - Maximum composite proof: 4,094 decoded bytes, 5,471 bytes including `Bearer qpk~`
-  and padding. The entire H3 field section must fit 8,192 bytes including
-  pseudo-fields and 32 bytes overhead per field. The serialized monitor request
+  and padding. The HEADERS frame of a login may carry 8,192 bytes, including
+  all other fields. The serialized monitor request
   and the entire `authorized_keys` file each have independent 64 KiB limits;
   an oversized file authorizes nothing. `ssh-mldsa87-p384` is not accepted:
   its maximum inline Authorization value alone would take 10,267 bytes, and
   OpenSSH 10.6p1 lacks that key type. The [upstream implementation](https://github.com/openssh/openssh-portable/tree/3faca290fadf9c97955f0ee9db693e290a168617)
   uses a 2,693-byte public value and up to 4,733 signature bytes including
-  both ECDSA integers. Even a one-byte username exceeds the H3 budget.
+  both ECDSA integers. Even a one-byte username exceeds the header budget.
 
 For comparison, upstream `sshkey_sign` / `sshkey_verify` averaged 938 / 229 µs
 for ML-DSA-44/Ed25519 and 1,695 / 702 µs for ML-DSA-87/P-384 on an i5-13500
@@ -236,7 +257,7 @@ with OpenSSL 3.5.5. These are isolated OpenSSH costs, not Quish login times:
 100 serial operations per profile after one warm-up, 1,659 / 3,008-byte
 messages respectively, with keys generated and public blobs parsed before
 timing. Reassess interoperability and measure full logins before enabling a
-larger profile; do not raise the shared header limit.
+larger profile; do not raise the header limit.
 
 ### Server trust and rotation
 
@@ -480,7 +501,6 @@ the next `auto` invocation logs in again. `control list` shows the old login as
 draining, and only `control exit --id` still reaches it.
 Forwards belong only to the invocation that requested them. When admission
 expires, listeners release their ports while established bridges drain.
-Upgrade both endpoints together for bidirectional TCP half-close support.
 A master allows 16 simultaneous channels, at most eight per invocation.
 Copies and forwards share up to 12 of those slots, including at most six
 remote listeners. A busy master can refuse new channels; it never falls
@@ -529,8 +549,7 @@ do not preserve its old permissions or follow a destination file symlink.
 They refuse to replace a device, FIFO, socket or directory.
 A successful flush and atomic rename do not guarantee durability after a crash.
 
-Uploads require `upload-end` support on both peers. Older peers can still
-download. The server refuses symlinks and other non-regular destinations,
+The server refuses symlinks and other non-regular destinations,
 preserves existing file permissions, and applies the source mode subject to
 umask for new files. The destination filesystem must support Linux `O_TMPFILE`
 and hard links. If the connection fails after sending the complete upload,
@@ -669,9 +688,9 @@ connections from 128 without a login, total refusal at 512; per-connection
 channel and auth-attempt caps; at most 256 live shells, commands and transfers
 per account; auth deadline; QUIC idle timeout (with client
 keep-alive so idle shells survive); centralized constant-time auth-failure floor
-(identical 401 for every failure cause). The frame decoder and the login
-headers are fuzzed (`cargo +nightly fuzz run decode --fuzz-dir quish-proto/fuzz`,
-and the same with `login`).
+(identical 401 for every failure cause). The frame decoder, the login
+headers and the HTTP/3 and WebTransport parsers are fuzzed (`cargo +nightly fuzz
+run decode --fuzz-dir quish-proto/fuzz`, and the same with `login` and `session`).
 
 Server-side authorization: `allow_users` / `deny_users` (config keys, or the
 repeatable `--allow-user` / `--deny-user` flags) scope who may log in, sshd-style.
@@ -690,7 +709,7 @@ OpenSSH, it can still log in and use port forwards where those are enabled. Use
 The network-facing worker is privilege-separated: it binds as root, then
 `chroot`s to an empty dir, `setuid`s to the unprivileged `quish` account, and
 installs a **seccomp-bpf syscall allowlist** — after that the worker may call
-only the ~50 syscalls it legitimately makes (QUIC/TLS/H3 I/O, the tokio reactor,
+only the ~50 syscalls it legitimately makes (QUIC/TLS/HTTP/3 I/O, the tokio reactor,
 memory/thread management), so a memory-corruption exploit in the untrusted
 parsing can't reach `ptrace`, `execve`, `io_uring`, raw sockets, `openat`, etc.
 The filter is enforcing by default (unlisted syscall → the worker is killed and

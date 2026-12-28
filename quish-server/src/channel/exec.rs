@@ -1,19 +1,17 @@
-//! Exec channels keep accepting signals after negotiated stdin EOF.
-use super::{
-    FrameReader, Frames, Output, Resources, SendHalf, descriptor, with_terminal, write_bytes,
-};
+//! Exec channels keep accepting signals after stdin EOF.
+use super::{FrameReader, Frames, Output, Resources, descriptor, with_terminal, write_bytes};
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
 use anyhow::{Context, Result};
 use quish_proto::ChannelMessage;
+use quish_webtransport::SendStream;
 use std::io;
 
 pub(super) async fn run(
     resources: Resources<'_>,
-    send: &mut SendHalf,
+    send: &mut SendStream,
     reader: FrameReader,
     command: String,
-    stdin_eof: bool,
 ) -> Result<i32> {
     let request = Request::SpawnExec {
         grant: resources.grant,
@@ -23,7 +21,7 @@ pub(super) async fn run(
     let stream = tokio::sync::Mutex::new(send);
     let signals = Some(session.signals.clone());
     with_terminal(reader, &stream, signals, |frames| async {
-        let input = pump_input(frames, descriptor(stdin)?, stdin_eof);
+        let input = pump_input(frames, descriptor(stdin)?);
         let (stdout, stderr) = (descriptor(stdout)?, descriptor(stderr)?);
         session
             .complete_program(input, Output::Terminal(&stream), stdout, Some(stderr))
@@ -32,15 +30,12 @@ pub(super) async fn run(
     .await
 }
 
-async fn pump_input(mut frames: Frames, fd: RegisteredFd, stdin_eof: bool) -> Result<()> {
+async fn pump_input(mut frames: Frames, fd: RegisteredFd) -> Result<()> {
     let mut fd = Some(fd);
     let mut writable = true;
     while let Some(msg) = frames.recv().await? {
         match msg {
-            ChannelMessage::StdinEof => {
-                anyhow::ensure!(stdin_eof, "unnegotiated stdin EOF");
-                fd = None;
-            }
+            ChannelMessage::StdinEof => fd = None,
             ChannelMessage::Data(bytes) => {
                 let fd = fd.as_ref().context("data after stdin EOF")?;
                 if !writable {

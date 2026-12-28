@@ -286,7 +286,7 @@ async fn sibling_during_slow_mkdir() {
                 mode: 0o700,
             })
             .await;
-        stream.finish().await.unwrap();
+        stream.finish().unwrap();
         while !path.is_dir() {
             tokio::task::yield_now().await;
         }
@@ -321,7 +321,7 @@ async fn cancelling_slow_sink_closes_file_without_stalling_sibling() {
         client.sibling().await;
         eprintln!("exec with stalled response: {:?}", start.elapsed());
         assert!(open());
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        stream.cancel();
         while open() {
             tokio::task::yield_now().await;
         }
@@ -409,11 +409,6 @@ async fn refused_large_upload_reports_the_helper_status() {
     lifecycle::bounded(async {
         let server = lifecycle_server();
         let mut client = server.lifecycle_client().await;
-        let caps = quish_proto::Capabilities::parse(["upload-end"].into_iter());
-        client.request.headers_mut().insert(
-            quish_proto::HEADER_CAPABILITIES,
-            caps.header().unwrap().parse().unwrap(),
-        );
         let mut stream = client
             .open(quish_proto::ChannelOpen::WriteFile {
                 path: "/nonexistent/dir/file".into(),
@@ -1046,7 +1041,7 @@ async fn lifecycle_key_login_outlives_the_proof_for_exec_and_copy() {
         let fresh = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
         let stale = fresh.login_request(proof(&fresh));
         assert_eq!(
-            fresh.exchange(stale).await.status(),
+            fresh.exchange(stale).await.status,
             http::StatusCode::UNAUTHORIZED
         );
         std::fs::remove_file(authorized).unwrap();
@@ -1060,7 +1055,7 @@ async fn lifecycle_key_login_outlives_the_proof_for_exec_and_copy() {
                     path: path.to_str().unwrap().into(),
                 })
                 .await;
-            read.finish().await.unwrap();
+            read.finish().unwrap();
             lifecycle::expect_exit(read, b"still authorized", 0).await;
         }
     })
@@ -1566,10 +1561,10 @@ async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
         let stranger = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
         let mut login = owner.login_request(lifecycle_auth());
         let response = owner.exchange(login.clone()).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(!response.headers().contains_key(quish_proto::HEADER_ACCOUNT));
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        assert!(!response.headers.contains_key(quish_proto::HEADER_ACCOUNT));
         let challenge =
-            quish_proto::decode_challenge(response.headers()[HEADER_CHALLENGE].to_str().unwrap())
+            quish_proto::decode_challenge(response.headers[HEADER_CHALLENGE].to_str().unwrap())
                 .unwrap();
         owner.expect_unauthorized_channel().await;
 
@@ -1577,27 +1572,25 @@ async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
             token: challenge.token,
             responses: vec![format!("{:06}", quish_auth::totp::current_code(&raw))],
         };
-        login.headers_mut().insert(
+        login.headers.insert(
             HEADER_CHALLENGE_RESPONSE,
             quish_proto::encode_challenge_answer(&answer)
                 .try_into()
                 .unwrap(),
         );
         let foreign = stranger.exchange(login.clone()).await;
-        assert_eq!(foreign.status(), StatusCode::UNAUTHORIZED);
-        assert!(!foreign.headers().contains_key(HEADER_CHALLENGE));
+        assert_eq!(foreign.status, StatusCode::UNAUTHORIZED);
+        assert!(!foreign.headers.contains_key(HEADER_CHALLENGE));
         stranger.expect_unauthorized_channel().await;
         let success = owner.exchange(login.clone()).await;
-        assert_eq!(success.status(), StatusCode::OK);
+        assert_eq!(success.status, StatusCode::OK);
         assert_eq!(
-            success.headers()[quish_proto::HEADER_ACCOUNT]
+            success.headers[quish_proto::HEADER_ACCOUNT]
                 .to_str()
                 .unwrap(),
             quish_proto::account_header(test_user())
         );
-        let replay = owner.exchange(login).await;
-        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-        assert!(!replay.headers().contains_key(HEADER_CHALLENGE));
+        owner.expect_second_login_rejected(login).await;
         owner.sibling().await;
     })
     .await;

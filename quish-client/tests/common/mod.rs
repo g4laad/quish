@@ -10,10 +10,10 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use http::{HeaderName, HeaderValue};
 
-pub type Stream = h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
-pub type Requests = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
+use quish_webtransport::{ConnectResponse, Connection, Incoming, Request, Session, Stream};
 
 pub struct Server {
     _runtime: tokio::runtime::Runtime,
@@ -84,52 +84,43 @@ pub fn serve<F: Future<Output = Result<()>> + Send>(
     }
 }
 
-pub async fn requests(connection: quinn::Connection) -> Result<Requests> {
-    Ok(h3::server::builder()
-        .enable_extended_connect(true)
-        .build(h3_quinn::Connection::new(connection))
-        .await?)
+async fn next(connection: &Connection) -> Result<Incoming> {
+    let incoming = connection.accept().await?.resolve().await?;
+    incoming.context("request for something else")
 }
 
-async fn next(requests: &mut Requests) -> Result<(http::Request<()>, Stream)> {
-    let Some(request) = requests.accept().await? else {
-        anyhow::bail!("no request");
-    };
-    Ok(request.resolve_request().await?)
-}
-
-/// Let the next login in, whatever its password.
-pub async fn accept_login(requests: &mut Requests) -> Result<()> {
-    let (_, mut stream) = next(requests).await?;
-    // Dropping an unread request would reset the client's side of it.
-    while stream.recv_data().await?.is_some() {}
-    let response = http::Response::builder()
-        .header(quish_proto::HEADER_LIFETIME_MS, "60000")
-        .header(
-            quish_proto::HEADER_ACCOUNT,
-            quish_proto::account_header("u"),
-        )
-        .body(())?;
-    stream.send_response(response).await?;
-    stream.finish().await?;
-    Ok(())
-}
-
-/// Accept the next channel with every capability it asks for.
-pub async fn channel(requests: &mut Requests) -> Result<Stream> {
-    let (request, mut stream) = next(requests).await?;
-    let mut response = http::Response::builder();
-    if let Some(wanted) = request.headers().get(quish_proto::HEADER_CAPABILITIES) {
-        response = response.header(quish_proto::HEADER_CAPABILITIES, wanted);
+async fn login(connection: &Connection) -> Result<Request> {
+    match next(connection).await? {
+        Incoming::Request(request) => Ok(request),
+        Incoming::Stream(_) => anyhow::bail!("channel before login"),
     }
-    stream.send_response(response.body(())?).await?;
-    Ok(stream)
+}
+
+/// Let the next login in, whatever its password. Keep the session open.
+pub async fn accept_login(connection: &Connection) -> Result<Session> {
+    let response = ConnectResponse::default()
+        .with_protocol(quish_proto::PROTOCOL)
+        .with_header(
+            HeaderName::from_static(quish_proto::HEADER_LIFETIME_MS),
+            HeaderValue::from_static("60000"),
+        )
+        .with_header(
+            HeaderName::from_static(quish_proto::HEADER_ACCOUNT),
+            quish_proto::account_header("u").try_into()?,
+        );
+    Ok(login(connection).await?.accept(response).await?)
+}
+
+/// The next channel, whatever it asks for.
+pub async fn channel(connection: &Connection) -> Result<Stream> {
+    match next(connection).await? {
+        Incoming::Stream(stream) => Ok(stream),
+        Incoming::Request(_) => anyhow::bail!("second login"),
+    }
 }
 
 /// The next login, answered with one question.
-pub async fn challenge(requests: &mut Requests, question: &str) -> Result<()> {
-    let (_, mut stream) = next(requests).await?;
-    while stream.recv_data().await?.is_some() {}
+pub async fn challenge(connection: &Connection, question: &str) -> Result<()> {
     let challenge = quish_proto::Challenge {
         token: "token".into(),
         prompts: vec![quish_proto::Prompt {
@@ -137,16 +128,11 @@ pub async fn challenge(requests: &mut Requests, question: &str) -> Result<()> {
             echo: false,
         }],
     };
-    let response = http::Response::builder()
-        .status(http::StatusCode::UNAUTHORIZED)
-        .header(
-            quish_proto::HEADER_CHALLENGE,
-            quish_proto::encode_challenge(&challenge),
-        )
-        .body(())?;
-    stream.send_response(response).await?;
-    stream.finish().await?;
-    Ok(())
+    let response = ConnectResponse::new(http::StatusCode::UNAUTHORIZED).with_header(
+        HeaderName::from_static(quish_proto::HEADER_CHALLENGE),
+        quish_proto::encode_challenge(&challenge).try_into()?,
+    );
+    Ok(login(connection).await?.refuse(response).await?)
 }
 
 pub fn private_home() -> tempfile::TempDir {

@@ -254,7 +254,7 @@ async fn open_remote_forward(conn: &impl Connection, spec: &Spec) -> Result<Remo
         bind: spec.bind.to_string(),
         port: spec.listen,
     };
-    let (control, recv, _) = conn.open_channel(&open).await?;
+    let (control, recv) = conn.open_channel(&open).await?;
     info!(
         bind = %spec.bind, rport = spec.listen, lhost = %spec.host, lport = spec.port,
         "remote forward requested"
@@ -272,7 +272,7 @@ async fn serve_remote_forward(
     let lhost = spec.host.as_str();
     let incoming = stream::try_unfold(control, |(control, mut reader)| async move {
         let body = match reader.next_frame().await {
-            // Admission can be refused by trailer after a successful CONNECT.
+            // The server may refuse admission after the stream opened.
             Err(err) if err.is::<quish_client::LoginExpired>() => return Ok(None),
             result => result?.context("remote-forward control channel closed")?,
         };
@@ -361,7 +361,7 @@ async fn serve_forwards<T, F: Future<Output = ()>>(
 /// Each EOF half-closes only its destination. The dedicated receive loop stays
 /// pinned until both directions finish or an error aborts the whole bridge.
 async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) -> Result<()> {
-    let (mut writer, mut reader, _) = conn.open_channel(open).await?;
+    let (mut writer, mut reader) = conn.open_channel(open).await?;
     let (mut tcp_read, mut tcp_write) = tcp.split();
     let down = async move {
         let mut eof = false;
@@ -384,7 +384,7 @@ async fn bridge(conn: &impl Connection, mut tcp: TcpStream, open: &ChannelOpen) 
         }
         Ok::<_, anyhow::Error>(())
     };
-    // Keep the request open after TCP EOF: dropping the bridge must still
+    // Keep the stream open after TCP EOF: dropping the bridge must still
     // reset a server pump blocked on a silent destination.
     let up = async {
         let mut buf = vec![0u8; 8192];

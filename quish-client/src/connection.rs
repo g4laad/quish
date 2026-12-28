@@ -1,13 +1,13 @@
-//! One QUIC connection and its HTTP/3 driver. Only login handles credentials.
+//! One QUIC connection and its WebTransport session. Only login handles credentials.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use h3::ext::Protocol;
-use http::{HeaderValue, Request, StatusCode};
-use quish_proto::{Capabilities, ChannelOpen, single_header};
-use tokio::{task::JoinSet, time::Instant};
+use http::{HeaderName, HeaderValue, StatusCode};
+use quish_proto::{ChannelOpen, single_header};
+use quish_webtransport::{Answer, ConnectRequest, Session, Url, code::H3_NO_ERROR};
+use tokio::time::Instant;
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -19,8 +19,6 @@ use crate::{
 };
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection};
 
-type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-
 struct Transport {
     endpoint: quinn::Endpoint,
     transport: quinn::Connection,
@@ -29,13 +27,13 @@ struct Transport {
 /// The sole owner. Operations borrow `channels`, never the shutdown handle.
 pub(crate) struct Driver {
     channels: Direct,
-    task: JoinSet<h3::error::ConnectionError>,
 }
 
 pub(crate) struct Direct {
     socket: Transport,
-    requests: Requests,
-    request: Request<()>,
+    session: Session,
+    /// Closes the QUIC connection when dropped, so it comes after the session.
+    connection: quish_webtransport::Connection,
     admission: Admission,
 }
 
@@ -54,7 +52,7 @@ impl Driver {
             .context("resolving host")?
             .collect();
         ensure!(!addrs.is_empty(), "no address for {host_key}");
-        let uri = format!("https://{host_key}{}", target.path);
+        let url = session_url(&host_key, &target.path)?;
         let host = || Host::for_target(&host_key);
         let approve = async |host: &str, fp: &str| {
             if shared {
@@ -69,7 +67,6 @@ impl Driver {
         let (transport, host) = establish(&endpoint, addr, name, first, approve).await?;
         info!(%addr, "connected");
 
-        let request = build_connect_request(uri)?;
         let connected = Instant::now();
         // Typing a password takes any time, and the server does not wait for it.
         let (kind, secret) = credentials.read(&target.user).await?;
@@ -86,7 +83,7 @@ impl Driver {
                 transport,
             },
             &host,
-            request,
+            url,
             authorization,
             shared.then_some(target.user.as_str()),
         )
@@ -97,50 +94,24 @@ impl Driver {
     async fn authenticate(
         socket: Transport,
         host: &Host,
-        request: Request<()>,
+        url: Url,
         authorization: HeaderValue,
         shared_user: Option<&str>,
     ) -> Result<Self> {
-        let (mut driver, mut requests) = h3::client::builder()
-            .enable_extended_connect(true)
-            .build::<_, _, Bytes>(h3_quinn::Connection::new(socket.transport.clone()))
+        let connection = quish_webtransport::Connection::new(socket.transport.clone())
             .await
-            .context("h3 handshake")?;
-        // JoinSet aborts the driver if the owner is cancelled, including mid-login.
-        let mut task = JoinSet::new();
-        let stopped = tokio::sync::watch::Sender::new(false);
-        let mut goaway = Some(stopped.clone());
-        task.spawn(async move {
-            use h3::ConnectionState;
-            // GOAWAY forbids new requests, not delivery of outstanding responses.
-            std::future::poll_fn(|cx| {
-                let result = driver.poll_close(cx);
-                if driver.is_closing()
-                    && let Some(stop) = goaway.take()
-                {
-                    stop.send_replace(true);
-                }
-                result
-            })
-            .await
-        });
-        let (earliest, deadline) =
-            match login(&mut requests, host, &request, authorization, shared_user).await {
-                Ok(bounds) => bounds,
-                Err(error) => {
-                    drop(requests);
-                    let _ = task.join_next().await;
-                    return Err(error);
-                }
-            };
+            .context("HTTP/3 handshake")?;
+        let (session, earliest, deadline) =
+            login(&connection, host, &url, authorization, shared_user).await?;
+        // A draining server forbids new channels, not delivery on existing ones.
+        let admission = Admission::with_stop(earliest, deadline, connection.draining());
         Ok(Self {
             channels: Direct {
                 socket,
-                requests,
-                request,
-                admission: Admission::with_stop(earliest, deadline, stopped),
+                session,
+                connection,
+                admission,
             },
-            task,
         })
     }
 
@@ -154,7 +125,7 @@ impl Driver {
     ) -> Result<i32> {
         let result = operation(self.channels()).await;
         let endpoint = self.channels.socket.endpoint.clone();
-        let closed = self.shutdown().await;
+        let closed = self.shutdown();
         if result.is_err() {
             // The remote command only ends early if the server hears from us.
             // Quinn sends the close in the background, and we may exit first.
@@ -167,17 +138,15 @@ impl Driver {
         Ok(status)
     }
 
-    pub(crate) async fn shutdown(self) -> Result<()> {
-        let Self { channels, mut task } = self;
-        // The last SendRequest wakes wait_idle. Keep the endpoint through the join.
-        drop(channels.requests);
-        let closed = task
-            .join_next()
-            .await
-            .context("missing connection driver")??;
-        if !closed.is_h3_no_error() {
-            return Err(closed).context("connection driver failed");
+    pub(crate) fn shutdown(self) -> Result<()> {
+        let connection = &self.channels.connection;
+        // Anything but a clean end before ours may have cost us data.
+        if let Some(reason) = connection.close_reason()
+            && !reason.is_clean()
+        {
+            return Err(reason).context("connection driver failed");
         }
+        connection.close();
         Ok(())
     }
 }
@@ -261,8 +230,7 @@ async fn reconnect(
     old: quinn::Connection,
     host: &Host,
 ) -> Result<(quinn::Connection, Arc<Host>)> {
-    let code = h3::error::Code::H3_NO_ERROR.value();
-    old.close(quinn::VarInt::from_u64(code)?, b"");
+    old.close(quinn::VarInt::from_u64(H3_NO_ERROR)?, b"");
     let host = Arc::new(host.reconnect()?);
     let transport = handshake(endpoint, addr, name, &host, connect::HANDSHAKE_TIMEOUT)
         .await
@@ -287,7 +255,7 @@ async fn handshake(
         .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
         .with_context(|| format!("transport connection to {addr} failed"))?;
     if tracing::enabled!(tracing::Level::DEBUG) {
-        // Snapshot Quinn before H3 starts. These are UDP payload counters,
+        // Snapshot Quinn before HTTP/3 starts. These are UDP payload counters,
         // including retransmissions, not a count of TLS message bytes.
         let elapsed = started.elapsed();
         let stats = transport.stats();
@@ -306,48 +274,36 @@ async fn handshake(
 /// final login request and receiving its reply. Stop opening at the upper
 /// bound; use the lower bound only to explain a racing transport shutdown.
 async fn login(
-    requests: &mut Requests,
+    connection: &quish_webtransport::Connection,
     host: &Host,
-    base: &Request<()>,
+    url: &Url,
     authorization: HeaderValue,
     shared_user: Option<&str>,
-) -> Result<(Instant, Instant)> {
+) -> Result<(Session, Instant, Instant)> {
     let mut answer = None;
     for round in 0..=MAX_CHALLENGE_ROUNDS {
-        let req = login_request(base, &authorization, answer.take());
+        let req = login_request(url, &authorization, answer.take());
         // A password or challenge prompt may outlast the rotation window.
         let pending = host.before_login()?;
         let sent = Instant::now();
-        let mut stream = requests
-            .send_request(req)
-            .await
-            .context("transport interrupted while sending login CONNECT")?;
-        stream.finish().await.context("finishing login request")?;
-        let resp = stream
-            .recv_response()
-            .await
-            .context("transport interrupted awaiting login response")?;
+        let answered = match connection.connect(req).await {
+            Err(quish_webtransport::Error::Unsupported) => bail!(
+                "the server does not support WebTransport; it may run an older quish version, \
+                 so upgrade client and server together"
+            ),
+            answered => answered.context("transport interrupted awaiting login response")?,
+        };
         let received = Instant::now();
-        if matches!(resp.status(), StatusCode::OK | StatusCode::UNAUTHORIZED) {
-            ensure!(
-                stream.recv_data().await?.is_none(),
-                "unexpected login response body"
-            );
-            ensure!(
-                stream.recv_trailers().await?.is_none(),
-                "unexpected login trailers"
-            );
-        }
-        match resp.status() {
-            StatusCode::OK => {
+        let resp = match answered {
+            Answer::Accepted(resp, session) => {
                 if let Some(user) = shared_user {
                     ensure!(
-                        single_header(resp.headers(), quish_proto::HEADER_ACCOUNT)
+                        single_header(&resp.headers, quish_proto::HEADER_ACCOUNT)
                             == Some(quish_proto::account_header(user).as_str()),
                         "authenticated account does not match shared login"
                     );
                 }
-                let lifetime = login_lifetime(resp.headers())?;
+                let lifetime = login_lifetime(&resp.headers)?;
                 let deadline = received
                     .checked_add(lifetime)
                     .context("login lifetime overflow")?;
@@ -355,10 +311,13 @@ async fn login(
                     login.confirm()?;
                 }
                 info!(challenge_rounds = round, "session authenticated");
-                return Ok((sent + lifetime, deadline));
+                return Ok((session, sent + lifetime, deadline));
             }
+            Answer::Refused(resp) => resp,
+        };
+        match resp.status {
             StatusCode::UNAUTHORIZED if round < MAX_CHALLENGE_ROUNDS => {
-                let challenge = single_header(resp.headers(), quish_proto::HEADER_CHALLENGE)
+                let challenge = single_header(&resp.headers, quish_proto::HEADER_CHALLENGE)
                     .and_then(quish_proto::decode_challenge)
                     .ok_or_else(authentication_failed)?;
                 let read = async |prompt: &quish_proto::Prompt| {
@@ -379,10 +338,9 @@ async fn login(
             }
             StatusCode::UNAUTHORIZED => return Err(authentication_failed()),
             StatusCode::UPGRADE_REQUIRED => bail!(
-                "server rejected our protocol version (quish-version {}); client/server mismatch",
-                quish_proto::PROTOCOL_VERSION
+                "server rejected our protocol version ({}); client/server mismatch",
+                quish_proto::PROTOCOL
             ),
-            StatusCode::GONE => bail!("login expired"),
             s => bail!("server rejected login: HTTP {s}"),
         }
     }
@@ -398,7 +356,7 @@ fn login_lifetime(headers: &http::HeaderMap) -> Result<Duration> {
 }
 
 /// Only a failure while sending the opening frame can leave a remote
-/// operation running. CONNECT and negotiation failures precede that frame.
+/// operation running. Failing to open the stream precedes that frame.
 #[derive(Debug)]
 pub(crate) struct OpenOutcomeUnknown;
 
@@ -410,14 +368,12 @@ impl std::fmt::Display for OpenOutcomeUnknown {
 
 impl Connection for Direct {
     async fn closed(&self) {
-        let reason = self.socket.transport.closed().await;
-        // A graceful close can follow GOAWAY before a slow local reader
+        self.socket.transport.closed().await;
+        // A graceful end can follow a drain before a slow local reader
         // consumes buffered QUIC data. Let each stream report its own FIN
         // or truncation; only unexpected connection loss aborts every pump.
-        if matches!(&reason, quinn::ConnectionError::ApplicationClosed(app)
-            if app.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value())
-            && self.admission.is_expired()
-        {
+        let reason = self.connection.close_reason();
+        if reason.is_some_and(|reason| reason.is_clean()) && self.admission.is_expired() {
             std::future::pending::<()>().await;
         }
     }
@@ -426,54 +382,22 @@ impl Connection for Direct {
         &self.admission
     }
 
-    /// Negotiate before sending the opening frame. In particular, a peer
-    /// without transactional uploads could truncate on seeing WriteFile.
+    /// The server only answers with the channel's own frames. If it does not admit
+    /// the channel, reading from it reports why.
     async fn open_channel(&self, open: &ChannelOpen) -> Result<Channel> {
-        let requested = Capabilities {
-            upload_end: matches!(open, ChannelOpen::WriteFile { .. }),
-            exec_stdin_eof: matches!(open, ChannelOpen::Exec { .. }),
-        };
         ensure!(!self.admission.is_expired(), "login expired");
-        let req = channel_request(&self.request, requested);
-        let connect = async {
-            let mut stream = self
-                .requests
-                .clone()
-                .send_request(req)
-                .await
-                .with_context(|| {
-                    self.admission
-                        .error("transport interrupted while sending channel CONNECT")
-                })?;
-            let resp = stream.recv_response().await.with_context(|| {
-                self.admission
-                    .error("transport interrupted awaiting channel response")
-            })?;
-            Ok::<_, anyhow::Error>((stream, resp))
-        };
-        let (stream, resp) = tokio::select! {
+        // All streams may be in use.
+        let (send, recv) = tokio::select! {
             biased;
             _ = self.admission.expired() => bail!("login expired"),
-            result = connect => result?,
+            opened = self.session.open() => opened.with_context(|| {
+                self.admission
+                    .error("transport interrupted while opening a channel")
+            })?,
         };
-        match resp.status() {
-            StatusCode::OK => {}
-            StatusCode::GONE => {
-                self.admission.expire();
-                bail!("login expired");
-            }
-            s => bail!("server rejected channel: HTTP {s}"),
-        }
-        let caps = negotiate(requested, resp.headers())?;
-        let (send, recv) = stream.split();
         let mut writer = ChannelWriter::direct(send);
-        ensure!(!self.admission.is_expired(), "login expired");
         writer.send(open).await.context(OpenOutcomeUnknown)?;
-        Ok((
-            writer,
-            ChannelReader::direct(recv, self.admission.clone()),
-            caps,
-        ))
+        Ok((writer, ChannelReader::direct(recv, self.admission.clone())))
     }
 }
 
@@ -519,68 +443,27 @@ fn sensitive(value: String) -> Result<HeaderValue> {
     Ok(header)
 }
 
-/// h3's Protocol enum is closed. The secret path and version header identify
-/// quish within Extended CONNECT using WEB_TRANSPORT.
-fn build_connect_request(uri: String) -> Result<Request<()>> {
-    Request::builder()
-        .method(http::Method::CONNECT)
-        .uri(uri)
-        .header(quish_proto::HEADER_VERSION, quish_proto::PROTOCOL_VERSION)
-        .extension(Protocol::WEB_TRANSPORT)
-        .body(())
-        .context("building CONNECT request")
+/// The server compares the path literally, so do not let `Url` rewrite it.
+fn session_url(host_key: &str, path: &str) -> Result<Url> {
+    let url = Url::parse(&format!("https://{host_key}{path}"))
+        .with_context(|| format!("invalid server address {host_key}{path}"))?;
+    ensure!(url.path() == path, "invalid server path {path:?}");
+    Ok(url)
 }
 
 fn login_request(
-    base: &Request<()>,
+    url: &Url,
     authorization: &HeaderValue,
     answer: Option<HeaderValue>,
-) -> Request<()> {
-    let mut req = base.clone();
-    req.headers_mut().insert(
-        quish_proto::HEADER_PURPOSE,
-        HeaderValue::from_static(quish_proto::PURPOSE_LOGIN),
-    );
-    req.headers_mut()
-        .insert(quish_proto::HEADER_AUTHORIZATION, authorization.clone());
+) -> ConnectRequest {
+    let mut request = ConnectRequest::new(url.clone())
+        .with_protocol(quish_proto::PROTOCOL)
+        .with_header(http::header::AUTHORIZATION, authorization.clone());
     if let Some(answer) = answer {
-        req.headers_mut()
-            .insert(quish_proto::HEADER_CHALLENGE_RESPONSE, answer);
+        let name = HeaderName::from_static(quish_proto::HEADER_CHALLENGE_RESPONSE);
+        request = request.with_header(name, answer);
     }
-    req
-}
-
-fn channel_request(base: &Request<()>, requested: Capabilities) -> Request<()> {
-    let mut req = base.clone();
-    req.headers_mut().insert(
-        quish_proto::HEADER_PURPOSE,
-        HeaderValue::from_static(quish_proto::PURPOSE_CHANNEL),
-    );
-    if let Some(value) = requested.header() {
-        req.headers_mut().insert(
-            quish_proto::HEADER_CAPABILITIES,
-            HeaderValue::from_static(value),
-        );
-    }
-    req
-}
-
-fn negotiate(requested: Capabilities, headers: &http::HeaderMap) -> Result<Capabilities> {
-    let echoed = Capabilities::parse(
-        headers
-            .get_all(quish_proto::HEADER_CAPABILITIES)
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-    );
-    if requested.upload_end && !echoed.upload_end {
-        bail!(
-            "protocol mismatch: server does not support transactional uploads (missing upload-end capability)"
-        );
-    }
-    Ok(Capabilities {
-        exec_stdin_eof: requested.exec_stdin_eof && echoed.exec_stdin_eof,
-        ..requested
-    })
+    request
 }
 
 /// How long the server accepts an answer to its challenge.

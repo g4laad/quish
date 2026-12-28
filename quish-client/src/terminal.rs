@@ -91,7 +91,7 @@ const SIGNAL_WATCH: Duration = Duration::from_secs(2);
 /// Input and output run side by side. The remote command may stop reading until
 /// we drain its output, and our own output may block while a signal is due.
 pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
-    let (writer, recv, caps) = interruptible(conn.open_channel(&open)).await?;
+    let (writer, recv) = interruptible(conn.open_channel(&open)).await?;
     let interactive = matches!(open, ChannelOpen::Shell { .. });
     let _raw = interactive.then(RawMode::enable);
 
@@ -108,7 +108,6 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
             .then(|| signal(SignalKind::window_change()).context("SIGWINCH handler"))
             .transpose()?,
         interrupts: (!interactive).then(Interrupts::new).transpose()?,
-        stdin_eof: caps.exec_stdin_eof,
     };
     tokio::select! {
         biased;
@@ -262,7 +261,6 @@ struct Input<'a> {
     stdin: Option<Stdin>,
     winch: Option<tokio::signal::unix::Signal>,
     interrupts: Option<Interrupts>,
-    stdin_eof: bool,
 }
 
 impl Input<'_> {
@@ -300,17 +298,12 @@ impl Input<'_> {
                         Some(bytes) => ChannelMessage::Data(bytes),
                         None => {
                             self.stdin = None;
-                            if self.stdin_eof {
-                                ChannelMessage::StdinEof
-                            } else if self.interrupts.is_some() {
-                                // Ends the only path for signals too.
-                                let _ = self.writer.finish().await;
-                                break;
-                            } else {
-                                // PTYs have no directional EOF. Keep the request live
-                                // for resize and RESET after redirected stdin ends.
+                            // PTYs have no directional EOF. Keep the stream open
+                            // for resize and RESET after redirected stdin ends.
+                            if self.interrupts.is_none() {
                                 continue;
                             }
+                            ChannelMessage::StdinEof
                         }
                     },
                 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["quish-proto", "quish-auth", "quish-server", "quish-client", "quish-tls"]
+members = ["quish-proto", "quish-auth", "quish-server", "quish-client", "quish-tls", "quish-webtransport"]
 
 [workspace.package]
 edition = "2024"

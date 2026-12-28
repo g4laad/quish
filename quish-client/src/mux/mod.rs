@@ -171,7 +171,7 @@ impl Method {
             target,
             scope.as_os_str().as_encoded_bytes(),
             self,
-            quish_proto::PROTOCOL_VERSION,
+            quish_proto::PROTOCOL,
             // A client must not meet a master that speaks another local protocol.
             wire::VERSION,
             "h3/tls13/X25519MLKEM768/pin-or-webpki-v1",

@@ -13,6 +13,7 @@ cargo-fuzz = true
 base64 = "0.23.1"
 libfuzzer-sys = "0.4"
 quish-auth = { version = "0.2.0", path = "../../quish-auth" }
+quish-webtransport = { version = "0.1.0", path = "../../quish-webtransport" }
 
 [dependencies.quish-proto]
 path = ".."
@@ -27,6 +28,13 @@ bench = false
 [[bin]]
 name = "login"
 path = "fuzz_targets/login.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
 test = false
 doc = false
 bench = false

@@ -4,7 +4,7 @@
 //! local path. A remote SRC downloads (into a directory or at a chosen name); a
 //! local file SRC uploads; a local directory SRC uploads recursively (creating
 //! remote directories as the authenticated user via `MkDir`). Each transfer op
-//! opens its own Extended CONNECT channel on the one authed connection.
+//! opens its own channel on the one authenticated session.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -384,7 +384,7 @@ async fn download_one(
     let open = ChannelOpen::ReadFile {
         path: remote.to_string(),
     };
-    let (mut writer, mut reader, _) = conn
+    let (mut writer, mut reader) = conn
         .open_channel(&open)
         .await
         .with_context(|| format!("opening remote download {remote:?}"))?;
@@ -552,7 +552,7 @@ async fn upload_one(
         path: remote.to_string(),
         mode: meta.permissions().mode() & 0o777,
     };
-    let (mut writer, mut reader, _) = conn
+    let (mut writer, mut reader) = conn
         .open_channel(&open)
         .await
         .with_context(|| format!("opening remote upload {remote:?}"))?;
@@ -625,7 +625,7 @@ async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32) -> Result<i3
         mode: mode | 0o700,
     };
     let context = || format!("remote mkdir {remote:?}");
-    let (mut writer, mut reader, _) = conn.open_channel(&open).await.with_context(context)?;
+    let (mut writer, mut reader) = conn.open_channel(&open).await.with_context(context)?;
     writer.finish().await.with_context(context)?;
 
     receive_transfer(async || reader.next().await, None)
@@ -991,12 +991,12 @@ mod tests {
                 self.opened.lock().unwrap().push(open.clone());
                 let (client, server) = UnixStream::pair()?;
                 tokio::spawn(async move {
-                    let (mut writer, mut reader, _) = local::channel(server, Default::default());
+                    let (mut writer, mut reader) = local::channel(server);
                     while reader.next().await?.is_some() {}
                     writer.send(&ChannelMessage::ExitStatus(0)).await?;
                     writer.finish().await
                 });
-                Ok(local::channel(client, Default::default()))
+                Ok(local::channel(client))
             }
             async fn closed(&self) {
                 std::future::pending().await

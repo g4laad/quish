@@ -1,7 +1,7 @@
 //! `quish` — the client CLI.
 //!
-//! Verify the server over QUIC, log in once, then use independent HTTP/3
-//! Extended CONNECT channels for shell, exec, forwarding and file transfers.
+//! Verify the server over QUIC, log in once, then use independent WebTransport
+//! streams as channels for shell, exec, forwarding and file transfers.
 
 mod config;
 mod connect;

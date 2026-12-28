@@ -1,7 +1,8 @@
 //! One forwarding policy and bounded rendezvous table per server.
-use super::{FrameReader, SendHalf, send_frame, send_msg, with_frames, with_stall_signal};
+use super::{FrameReader, send_frame, send_msg, with_frames, with_stall_signal};
 use anyhow::{Context, Result};
-use quish_proto::{ChannelMessage, DataFrame};
+use quish_proto::{ChannelMessage, DataFrame, ResetCode};
+use quish_webtransport::SendStream;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -129,24 +130,24 @@ impl ForwardManager {
     }
 
     /// Serve a `Forward` channel: enforce the loopback-only egress policy, then
-    /// bridge the H3 channel to a server-side TCP connection. The channel is closed
+    /// bridge the channel to a server-side TCP connection. The channel is closed
     /// WITHOUT connecting when forwarding is disabled or the destination is not
     /// loopback (see [`loopback_addrs`]).
     pub(super) async fn connect(
         &self,
-        mut send: SendHalf,
+        mut send: SendStream,
         reader: FrameReader,
         host: String,
         port: u16,
     ) -> Result<()> {
         if !self.local {
             warn!(%port, "forward channel refused: forwarding disabled");
-            return send.finish().await.map_err(Into::into);
+            return send.finish().map_err(Into::into);
         }
         let addrs = loopback_addrs(&host, port);
         if addrs.is_empty() {
             warn!(%host, %port, "forward channel refused: destination not loopback-only");
-            return send.finish().await.map_err(Into::into);
+            return send.finish().map_err(Into::into);
         }
         info!(%host, %port, "forward channel connecting");
         // A `localhost` service may listen on only one address family.
@@ -161,7 +162,7 @@ impl ForwardManager {
     /// sends `Accepted` down this already-open, client-opened channel.
     pub(super) async fn listen(
         &self,
-        mut send: SendHalf,
+        mut send: SendStream,
         reader: FrameReader,
         conn_id: u64,
         bind: String,
@@ -169,16 +170,16 @@ impl ForwardManager {
     ) -> Result<()> {
         if !self.remote {
             warn!(%port, "remote-forward listen refused: remote forwarding disabled");
-            return send.finish().await.map_err(Into::into);
+            return send.finish().map_err(Into::into);
         }
         let Some(addr) = remote_bind_addr(&bind, port) else {
             warn!(%bind, %port, "remote-forward listen refused: non-loopback bind or privileged port");
-            return send.finish().await.map_err(Into::into);
+            return send.finish().map_err(Into::into);
         };
         let listener = match TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
-                send.stop_stream(h3::error::Code::H3_CONNECT_ERROR);
+                send.reset(ResetCode::ConnectFailed.into());
                 return Err(e).context("binding remote-forward listener");
             }
         };
@@ -206,7 +207,7 @@ impl ForwardManager {
                     },
                     msg = frames.recv() => {
                         anyhow::ensure!(msg?.is_none(), "unexpected remote-forward control input");
-                        return stream.finish().await.context("finishing remote-forward listener");
+                        return stream.finish().context("finishing remote-forward listener");
                     }
                 };
                 delay = Duration::ZERO;
@@ -221,25 +222,25 @@ impl ForwardManager {
         })
         .await;
         if result.is_err() {
-            send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            send.reset(ResetCode::Failed.into());
         }
         result
     }
 
     /// Serve a `RemoteForwardData` channel: reclaim the parked inbound socket for
-    /// `conn_ref` (scoped to this connection) and bridge it to the H3 channel,
+    /// `conn_ref` (scoped to this connection) and bridge it to the channel,
     /// reusing the `-L` forward pump. The channel closes without bridging when the
     /// `conn_ref` is unknown, expired, or belongs to another connection.
     pub(super) async fn pair(
         &self,
-        mut send: SendHalf,
+        mut send: SendStream,
         reader: FrameReader,
         conn_id: u64,
         conn_ref: u64,
     ) -> Result<()> {
         let Some(tcp) = self.take(conn_id, conn_ref) else {
             warn!(%conn_ref, "remote-forward data channel: no parked socket (expired or forged)");
-            return send.finish().await.map_err(Into::into);
+            return send.finish().map_err(Into::into);
         };
         info!(%conn_ref, "remote-forward data channel paired");
         pump_forward(&mut send, reader, std::future::ready(Ok(tcp))).await
@@ -252,16 +253,16 @@ impl ForwardManager {
 /// each direction must still make progress while the other is backpressured.
 /// A client that leaves also cancels `connect`, which can otherwise take minutes.
 async fn pump_forward(
-    send: &mut SendHalf,
+    send: &mut SendStream,
     reader: FrameReader,
     connect: impl Future<Output = io::Result<TcpStream>>,
 ) -> Result<()> {
     let stream = &mut *send;
-    let mut error = h3::error::Code::H3_CONNECT_ERROR;
+    let mut error = ResetCode::ConnectFailed;
     let code = &mut error;
     let result = with_stall_signal(reader, None, |mut frames, blocked| async move {
         let mut tcp = connect.await.context("connecting to forward destination")?;
-        *code = h3::error::Code::H3_INTERNAL_ERROR;
+        *code = ResetCode::Failed;
         let (mut tcp_read, mut tcp_write) = tcp.split();
         let input_closed = Notify::new();
         let to_tcp = async {
@@ -288,14 +289,14 @@ async fn pump_forward(
                     result => break result.context("half-closing TCP stream")?,
                 }
             }
-            // The client waits for response FIN before finishing its request.
+            // The client waits for our FIN before it finishes its own direction.
             input_closed.notify_one();
             if explicit_eof {
                 anyhow::ensure!(frames.recv().await?.is_none(), "input after forward EOF");
             }
             Ok::<_, anyhow::Error>(())
         };
-        let to_h3 = async {
+        let to_client = async {
             let mut buf = [0; 8192];
             let mut output_eof = false;
             loop {
@@ -303,7 +304,7 @@ async fn pump_forward(
                 // selecting again, including when both halves close together.
                 let n = tokio::select! {
                     _ = input_closed.notified(), if output_eof => {
-                        return stream.finish().await.context("finishing forward stream");
+                        return stream.finish().context("finishing forward stream");
                     }
                     _ = blocked.notified() => 0,
                     read = tcp_read.read(&mut buf), if !output_eof => match read {
@@ -320,13 +321,13 @@ async fn pump_forward(
                 send_frame(stream, DataFrame::Data(&buf[..n]).encode()?).await?;
             }
         };
-        tokio::try_join!(to_tcp, to_h3)?;
+        tokio::try_join!(to_tcp, to_client)?;
         Ok(())
     })
     .await;
     if result.is_err() {
         // Dropping a Quinn send half implicitly finishes it, hiding TCP errors.
-        send.stop_stream(error);
+        send.reset(error.into());
     }
     result
 }

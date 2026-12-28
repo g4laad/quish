@@ -12,7 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Server, challenge, private_home, requests, serve};
+use common::{Server, challenge, private_home, serve};
+use quish_webtransport::Connection;
 
 use rustix::{
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
@@ -24,8 +25,8 @@ const DEADLINE: Duration = Duration::from_secs(20);
 /// A server that answers every login with one question.
 fn server(question: &'static str) -> Server {
     serve(move |_, incoming| async move {
-        let mut requests = requests(incoming.await?).await?;
-        while challenge(&mut requests, question).await.is_ok() {}
+        let http = Connection::new(incoming.await?).await?;
+        while challenge(&http, question).await.is_ok() {}
         Ok(())
     })
 }
@@ -136,9 +137,9 @@ fn password_typed_after_the_server_closed_the_connection_still_logs_in() {
             connection.close(0x100u32.into(), b"");
             return Ok(());
         }
-        let mut requests = requests(connection).await?;
-        challenge(&mut requests, "code: ").await?;
-        challenge(&mut requests, "asked again: ").await
+        let http = Connection::new(connection).await?;
+        challenge(&http, "code: ").await?;
+        challenge(&http, "asked again: ").await
     });
     let home = private_home();
     server.pin(home.path());

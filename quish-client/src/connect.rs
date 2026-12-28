@@ -66,6 +66,9 @@ pub(crate) fn config(host: Arc<Host>) -> Result<quinn::ClientConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
     transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
+    quish_webtransport::configure(&mut transport);
+    // The server never opens a channel.
+    transport.max_concurrent_bidi_streams(0u32.into());
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic));
     client_config.transport_config(Arc::new(transport));
     Ok(client_config)

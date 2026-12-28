@@ -1,8 +1,9 @@
 //! Foreground channel API. Only the authenticated owner can shut down a driver.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use bytes::Bytes;
-use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, FrameDecoder};
+use quish_proto::{ChannelMessage, ChannelOpen, FrameDecoder, ResetCode};
+use quish_webtransport::{RecvStream, SendStream, StreamError};
 use tokio::{
     io::AsyncWriteExt,
     net::unix::{OwnedReadHalf, OwnedWriteHalf},
@@ -10,11 +11,11 @@ use tokio::{
     time::Instant,
 };
 
-pub type Channel = (ChannelWriter, ChannelReader, Capabilities);
+pub type Channel = (ChannelWriter, ChannelReader);
 
 pub trait Connection: Sync {
     fn open_channel(&self, open: &ChannelOpen) -> impl Future<Output = Result<Channel>> + Send;
-    /// Transport loss cancels work. GOAWAY only ends admission.
+    /// Transport loss cancels work. A draining session only ends admission.
     fn closed(&self) -> impl Future<Output = ()> + Send;
     fn admission(&self) -> &Admission;
 }
@@ -74,11 +75,8 @@ impl Admission {
     }
 }
 
-type SendHalf = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
-
 enum Output {
-    Direct(Box<SendHalf>),
+    Direct(SendStream),
     Unix(Option<OwnedWriteHalf>),
 }
 
@@ -87,9 +85,9 @@ pub struct ChannelWriter {
 }
 
 impl ChannelWriter {
-    pub fn direct(send: SendHalf) -> Self {
+    pub fn direct(send: SendStream) -> Self {
         Self {
-            output: Some(Output::Direct(Box::new(send))),
+            output: Some(Output::Direct(send)),
         }
     }
 
@@ -114,7 +112,7 @@ impl ChannelWriter {
             .context("channel send already finished")?
         {
             Output::Direct(send) => send
-                .send_data(frame)
+                .send(frame)
                 .await
                 .context("transport interrupted while sending channel frame"),
             Output::Unix(slot) => {
@@ -136,7 +134,6 @@ impl ChannelWriter {
         {
             Output::Direct(send) => send
                 .finish()
-                .await
                 .context("transport interrupted while finishing channel send")?,
             Output::Unix(slot) => {
                 let mut stream = slot.take().context("interrupted local channel write")?;
@@ -152,9 +149,7 @@ impl ChannelWriter {
     /// Quinn otherwise finishes on drop, which could commit a partial upload.
     pub fn cancel(&mut self) {
         match self.output.take() {
-            Some(Output::Direct(mut send)) => {
-                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED)
-            }
+            Some(Output::Direct(mut send)) => send.reset(ResetCode::Cancelled.into()),
             Some(Output::Unix(Some(stream))) => {
                 // Drop cannot wait for capacity. A short write or a full
                 // socket closes the channel without ever signalling FIN.
@@ -176,7 +171,7 @@ impl Drop for ChannelWriter {
     }
 }
 
-/// Definitive refusal before any remote work, even though CONNECT succeeded.
+/// Definitive refusal before any remote work, even though the stream opened.
 #[derive(Debug)]
 pub struct LoginExpired;
 
@@ -187,7 +182,7 @@ impl std::fmt::Display for LoginExpired {
 }
 
 enum Input {
-    Direct(Box<RecvHalf>, FrameDecoder, Option<Admission>),
+    Direct(RecvStream, FrameDecoder, Option<Admission>),
     Unix(OwnedReadHalf),
 }
 
@@ -196,9 +191,9 @@ enum Input {
 pub struct ChannelReader(Input);
 
 impl ChannelReader {
-    pub fn direct(recv: RecvHalf, admission: Admission) -> Self {
+    pub fn direct(recv: RecvStream, admission: Admission) -> Self {
         Self(Input::Direct(
-            Box::new(recv),
+            recv,
             FrameDecoder::default(),
             Some(admission),
         ))
@@ -235,35 +230,27 @@ impl ChannelReader {
                     *admission = None;
                     return Ok(Some(body));
                 }
-                match recv
-                    .recv_data()
-                    .await
-                    .context("transport interrupted while receiving channel data")?
-                {
-                    Some(chunk) => decoder.feed(chunk),
-                    None => {
+                match recv.recv().await {
+                    Ok(Some(chunk)) => decoder.feed(chunk),
+                    Ok(None) => {
                         decoder
                             .finish()
                             .context("protocol error: truncated frame")?;
-                        let trailers = recv
-                            .recv_trailers()
-                            .await
-                            .context("transport interrupted while finishing channel receive")?;
-                        if let Some(trailers) = trailers {
-                            ensure!(
-                                quish_proto::single_header(
-                                    &trailers,
-                                    quish_proto::HEADER_ADMISSION
-                                ) == Some(quish_proto::ADMISSION_EXPIRED),
-                                "invalid admission trailer"
-                            );
-                            admission
-                                .as_ref()
-                                .context("admission refusal after channel output")?
-                                .expire();
-                            return Err(anyhow::Error::msg(LoginExpired));
-                        }
                         return Ok(None);
+                    }
+                    Err(StreamError::Reset(Some(code))) if code == ResetCode::Expired as u32 => {
+                        admission
+                            .as_ref()
+                            .context("admission refusal after channel output")?
+                            .expire();
+                        return Err(anyhow::Error::msg(LoginExpired));
+                    }
+                    Err(StreamError::Reset(Some(code))) if code == ResetCode::Denied as u32 => {
+                        anyhow::bail!("server refused the channel; log in again");
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .context("transport interrupted while receiving channel data");
                     }
                 }
             },
@@ -279,9 +266,7 @@ pub mod local {
 
     use anyhow::{Context, Result, ensure};
     use bytes::Bytes;
-    use quish_proto::{
-        Capabilities, ChannelMessage, ChannelOpen, DataFrame, LEN_PREFIX, decode, parse_len,
-    };
+    use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, LEN_PREFIX, decode, parse_len};
     use tokio::{
         io::{AsyncRead, AsyncReadExt},
         net::UnixStream,
@@ -301,14 +286,13 @@ pub mod local {
         Expired,
     }
 
-    pub fn channel(stream: UnixStream, caps: Capabilities) -> Channel {
+    pub fn channel(stream: UnixStream) -> Channel {
         let (rx, tx) = stream.into_split();
         (
             ChannelWriter {
                 output: Some(Output::Unix(Some(tx))),
             },
             ChannelReader(Input::Unix(rx)),
-            caps,
         )
     }
 
@@ -355,7 +339,7 @@ pub mod local {
         }
     }
 
-    /// Keep the prefix so the master can pass a complete frame directly to H3.
+    /// Keep the prefix so the master can pass a complete frame on unchanged.
     /// Any read error (including timeout) is terminal for this socket.
     pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
         read_with_timeout(stream, Duration::from_secs(5)).await

@@ -8,6 +8,9 @@ use rustls::crypto::aws_lc_rs;
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, HandshakeKind, NamedGroup, ServerConfig};
 
+use super::StatusCode;
+use quish_webtransport::{Answer, ConnectRequest, Incoming};
+
 fn identity() -> (CertifiedKey, Arc<WebPkiServerVerifier>) {
     let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = pair.cert.der().clone();
@@ -125,83 +128,34 @@ fn composite_header() -> String {
     quish_auth::bearer_header(&token)
 }
 
+/// The largest login that a client can send, in one CONNECT request.
 #[tokio::test]
-async fn connect_field_budget_counts_pseudo_fields_and_rejects_truncation() {
-    use bytes::Bytes;
-    use quish_proto::{HEADER_AUTHORIZATION, HEADER_VERSION, PROTOCOL_VERSION};
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (key, verifier) = identity();
-        let (client, server) = endpoints(
-            quish_tls::client(verifier).unwrap(),
-            quish_tls::server(key).unwrap(),
-        );
-        let (outgoing, incoming) = connect(&client, &server).await;
-        let conn = outgoing.unwrap();
-        // Leave the client driver unpolled so peer SETTINGS can't suppress
-        // the oversized request before the server sees it.
-        let (_driver, mut requests) = h3::client::builder()
-            .enable_extended_connect(true)
-            .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
-            .await
-            .unwrap();
-        let mut server = super::h3_server()
-            .build::<_, Bytes>(h3_quinn::Connection::new(incoming.unwrap()))
-            .await
-            .unwrap();
-
-        let auth = composite_header();
-        let version = PROTOCOL_VERSION.to_string();
-        let fixed: usize = [
-            (":method", "CONNECT"),
-            (":scheme", "https"),
-            (":authority", "localhost"),
-            (":path", "/quish"),
-            (":protocol", "webtransport"),
-            (HEADER_VERSION, &version),
-            (quish_proto::HEADER_PURPOSE, quish_proto::PURPOSE_LOGIN),
-            (HEADER_AUTHORIZATION, &auth),
-            ("x-padding", ""),
-        ]
-        .iter()
-        .map(|(name, value)| 32 + name.len() + value.len())
-        .sum();
-        let cap = super::MAX_FIELD_SECTION_SIZE;
-        for extra in [0, 1] {
-            let req = http::Request::builder()
-                .method(http::Method::CONNECT)
-                .uri("https://localhost/quish")
-                .extension(h3::ext::Protocol::WEB_TRANSPORT)
-                .header(HEADER_VERSION, version.as_str())
-                .header(quish_proto::HEADER_PURPOSE, quish_proto::PURPOSE_LOGIN)
-                .header(HEADER_AUTHORIZATION, auth.as_str())
-                .header("x-padding", "p".repeat(cap as usize - fixed + extra))
-                .body(())
-                .unwrap();
-            let _stream = requests.send_request(req).await.unwrap();
-            let resolver = server.accept().await.unwrap().unwrap();
-            let result = resolver.resolve_request().await;
-            if extra == 0 {
-                let (req, _) = result.unwrap();
-                assert_eq!(req.headers()[HEADER_AUTHORIZATION], auth.as_str());
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(h3::error::StreamError::HeaderTooBig { actual_size, max_size, .. })
-                        if actual_size == cap + 1 && max_size == cap
-                ));
-            }
-        }
-
-        // HEADERS declares three payload bytes, then FIN after two.
-        let (mut send, _recv) = conn.open_bi().await.unwrap();
-        send.write_all(&[1, 3, 0, 0]).await.unwrap();
-        send.finish().unwrap();
-        let resolver = server.accept().await.unwrap().unwrap();
-        assert!(resolver.resolve_request().await.is_err());
-    })
-    .await
-    .expect("header resolution stalled");
+async fn the_largest_login_fits_the_request_limit() {
+    let mut headers = login_request("/quish", "u").headers;
+    headers.insert(
+        quish_proto::HEADER_AUTHORIZATION,
+        composite_header().parse().unwrap(),
+    );
+    let answer = quish_proto::ChallengeAnswer {
+        token: "t".repeat(64),
+        responses: vec!["123456".into()],
+    };
+    headers.insert(
+        quish_proto::HEADER_CHALLENGE_RESPONSE,
+        quish_proto::encode_challenge_answer(&answer)
+            .parse()
+            .unwrap(),
+    );
+    let mut bytes = Vec::new();
+    login_request("/quish", "u")
+        .with_headers(headers.clone())
+        .encode(&mut bytes)
+        .unwrap();
+    let head = quish_webtransport::wire::read_head(&mut bytes.as_slice()).await;
+    let Ok(quish_webtransport::wire::Head::Connect(request)) = head else {
+        panic!("{head:?}")
+    };
+    assert_eq!(request.headers, headers);
 }
 
 #[test]
@@ -234,6 +188,7 @@ async fn login_admission_tracks_completion_of_the_response() {
         let ready = Login::Ready {
             grant: Grant::issue(1).unwrap(),
             deadline: Deadline::new(Duration::from_secs(60), None).unwrap(),
+            session: 0,
         };
         let (finish, fin) = tokio::sync::oneshot::channel();
         let response = publish_login(&login, ready, async {
@@ -279,22 +234,25 @@ async fn concurrent_failures_cannot_spend_the_same_attempt() {
     assert_eq!(begin_login(&login, exhausted), None);
 }
 
-fn login_request(path: &str, user: &str) -> http::Request<()> {
-    http::Request::builder()
-        .method(http::Method::CONNECT)
-        .uri(format!("https://localhost{path}"))
-        .extension(h3::ext::Protocol::WEB_TRANSPORT)
-        .header(
-            quish_proto::HEADER_VERSION,
-            quish_proto::PROTOCOL_VERSION.to_string(),
+fn login_request(path: &str, user: &str) -> ConnectRequest {
+    let url = quish_webtransport::Url::parse(&format!("https://localhost{path}")).unwrap();
+    ConnectRequest::new(url)
+        .with_protocol(quish_proto::PROTOCOL)
+        .with_header(
+            http::header::AUTHORIZATION,
+            quish_auth::basic_header(user, "pw").parse().unwrap(),
         )
-        .header(quish_proto::HEADER_PURPOSE, quish_proto::PURPOSE_LOGIN)
-        .header(
-            quish_proto::HEADER_AUTHORIZATION,
-            quish_auth::basic_header(user, "pw"),
-        )
-        .body(())
-        .unwrap()
+}
+
+async fn exchange(http: &quish_webtransport::Connection, request: ConnectRequest) -> Answer {
+    http.connect(request).await.unwrap()
+}
+
+fn refused(answer: Answer) -> StatusCode {
+    match answer {
+        Answer::Refused(response) => response.status,
+        Answer::Accepted(..) => panic!("unexpected login"),
+    }
 }
 
 fn shared(
@@ -373,19 +331,12 @@ async fn anonymous_connection_is_bounded_and_closed_at_the_login_deadline() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client, addr, server) = serve_dev(Duration::from_millis(500));
         let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
-        let (_driver, mut requests) = h3::client::builder()
-            .enable_extended_connect(true)
-            .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(conn.clone()))
+        let http = quish_webtransport::Connection::new(conn.clone())
             .await
             .unwrap();
         // Any request disarms the first-request timer.
-        let mut stream = requests
-            .send_request(login_request("/other", "u"))
-            .await
-            .unwrap();
-        stream.finish().await.unwrap();
-        let response = stream.recv_response().await.unwrap();
-        assert_eq!(response.status(), super::StatusCode::NOT_FOUND);
+        let answer = exchange(&http, login_request("/other", "u")).await;
+        assert_eq!(refused(answer), StatusCode::NOT_FOUND);
 
         let mut held = Vec::new();
         let filled = tokio::time::timeout(Duration::from_millis(200), async {
@@ -409,24 +360,17 @@ async fn login_raises_limits_and_disarms_the_login_deadline() {
         let login_deadline = Duration::from_millis(500);
         let (client, addr, server) = serve_dev(login_deadline);
         let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
-        let (_driver, mut requests) = h3::client::builder()
-            .enable_extended_connect(true)
-            .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(conn.clone()))
+        let http = quish_webtransport::Connection::new(conn.clone())
             .await
             .unwrap();
-        let mut stream = requests
-            .send_request(login_request("/quish", "u"))
-            .await
-            .unwrap();
-        stream.finish().await.unwrap();
-        let response = stream.recv_response().await.unwrap();
-        assert_eq!(response.status(), super::StatusCode::OK);
-        assert!(stream.recv_data().await.unwrap().is_none());
+        let answer = exchange(&http, login_request("/quish", "u")).await;
+        let Answer::Accepted(_, _session) = answer else {
+            panic!("login refused")
+        };
 
         let mut held = Vec::new();
-        // Quinn may withhold up to 1/8 of the credit after the login stream.
-        let available = super::MAX_CHANNELS_PER_CONN - super::MAX_CHANNELS_PER_CONN / 8;
-        while held.len() < available as usize {
+        // The open CONNECT stream does not take one of the channels.
+        while held.len() < super::MAX_CHANNELS_PER_CONN as usize {
             held.push(conn.open_bi().await.unwrap());
         }
         tokio::time::sleep(login_deadline).await;
@@ -441,12 +385,12 @@ async fn login_raises_limits_and_disarms_the_login_deadline() {
     .expect("login did not raise the limits");
 }
 
-/// Drive both requests on one H3 connection against the real worker and
+/// Drive both logins on one connection against the real worker and
 /// monitor pair in the control-loop tests.
 pub(crate) async fn timeout_then_retry(
     monitor: Arc<crate::worker::MonitorClient>,
 ) -> crate::ipc::Grant {
-    use super::{Backend, Connection, Login, RateLimiter, StatusCode};
+    use super::{Backend, Connection, Login, RateLimiter};
     use std::sync::atomic::AtomicU64;
 
     let (key, verifier) = identity();
@@ -455,18 +399,14 @@ pub(crate) async fn timeout_then_retry(
         quish_tls::server(key).unwrap(),
     );
     let (outgoing, incoming) = connect(&client, &server).await;
-    let (_driver, mut requests) = h3::client::builder()
-        .enable_extended_connect(true)
-        .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(outgoing.unwrap()))
-        .await
-        .unwrap();
     let incoming = incoming.unwrap();
     let quic = incoming.clone();
     let peer = incoming.remote_address();
-    let mut server = super::h3_server()
-        .build::<_, bytes::Bytes>(h3_quinn::Connection::new(incoming))
-        .await
-        .unwrap();
+    let (http, server) = tokio::join!(
+        quish_webtransport::Connection::new(outgoing.unwrap()),
+        quish_webtransport::Connection::new(incoming)
+    );
+    let (http, server) = (http.unwrap(), server.unwrap());
     let delay = Duration::from_millis(1);
     let context = Connection {
         server: shared(
@@ -482,29 +422,28 @@ pub(crate) async fn timeout_then_retry(
         },
         conn_id: AtomicU64::new(1),
         login: tokio::sync::watch::Sender::new(Login::Pending { attempts: 2 }),
+        webtransport: true,
+        session: Default::default(),
     };
     for (user, timeout, status) in [
         ("u", Duration::from_millis(50), StatusCode::UNAUTHORIZED),
         ("retry", Duration::from_secs(2), StatusCode::OK),
     ] {
-        let request = login_request("/quish", user);
-        let mut stream = requests.send_request(request).await.unwrap();
-        stream.finish().await.unwrap();
-        let resolver = server.accept().await.unwrap().unwrap();
-        let (req, incoming) = resolver.resolve_request().await.unwrap();
-        let accepted = *context.login.borrow();
-        context
-            .login(incoming, req.headers(), accepted, timeout)
-            .await
-            .unwrap();
-        let response = stream.recv_response().await.unwrap();
-        assert_eq!(response.status(), status);
+        let serve = async {
+            let pending = server.accept().await.unwrap();
+            let Some(Incoming::Request(request)) = pending.resolve().await.unwrap() else {
+                panic!("not a login")
+            };
+            let accepted = *context.login.borrow();
+            context.login(request, accepted, timeout).await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(exchange(&http, login_request("/quish", user)), serve);
+        let response = match answer {
+            Answer::Accepted(response, _) | Answer::Refused(response) => response,
+        };
+        assert_eq!(response.status, status);
         if status == StatusCode::UNAUTHORIZED {
-            assert!(
-                !response
-                    .headers()
-                    .contains_key(quish_proto::HEADER_CHALLENGE)
-            );
+            assert!(!response.headers.contains_key(quish_proto::HEADER_CHALLENGE));
             assert_eq!(context.server.limiter.backoff(peer.ip()), delay);
             assert!(matches!(
                 *context.login.borrow(),
@@ -512,7 +451,7 @@ pub(crate) async fn timeout_then_retry(
             ));
         } else {
             assert_eq!(
-                response.headers()[quish_proto::HEADER_ACCOUNT],
+                response.headers[quish_proto::HEADER_ACCOUNT],
                 quish_proto::account_header(user).as_str()
             );
             // The failure belongs to another account.

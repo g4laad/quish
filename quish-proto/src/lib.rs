@@ -1,24 +1,24 @@
 //! quish wire protocol: shared types + frame codec. No I/O — callers own the streams.
 //!
-//! A quish connection is HTTP/3. Session and channel setup ride Extended CONNECT
-//! (see the header/pseudo-header consts below). Once a channel stream is open, both
-//! directions exchange length-prefixed postcard frames: a leading [`ChannelOpen`]
-//! from the client, then [`ChannelMessage`]s each way.
+//! A quish connection carries one WebTransport session. The CONNECT request that
+//! asks for the session also logs in (see the header consts below). Each channel is
+//! a bidirectional stream of the session, which exchanges length-prefixed postcard
+//! frames: a leading [`ChannelOpen`] from the client, then [`ChannelMessage`]s each
+//! way. A [`ResetCode`] says why a stream ended early.
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-/// Bumped on any incompatible wire change. Sent in the `quish-version` header.
+/// The application protocol that both sides negotiate for the session, in
+/// `WT-Available-Protocols` and `WT-Protocol`. Bumped on any incompatible wire change.
 ///
-/// Version 3 separates connection login from credential-free channel opens.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Version 4 carries channels on WebTransport streams. Up to version 3, every
+/// channel was an Extended CONNECT request of its own.
+pub const PROTOCOL: &str = "quish/4";
 
 /// ALPN for the QUIC/TLS handshake. quish speaks HTTP/3, so this is `h3`.
 pub const ALPN: &[u8] = b"h3";
-
-/// Header carrying [`PROTOCOL_VERSION`] as a decimal string.
-pub const HEADER_VERSION: &str = "quish-version";
 
 /// Security-sensitive fields must be single-valued and valid header text.
 pub fn single_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -27,61 +27,33 @@ pub fn single_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a
     values.next().is_none().then_some(value)
 }
 
-/// Exactly one purpose is required on every CONNECT.
-pub const HEADER_PURPOSE: &str = "quish-purpose";
-pub const PURPOSE_LOGIN: &str = "login";
-pub const PURPOSE_CHANNEL: &str = "channel";
-
 /// Successful login response: remaining channel admission time in milliseconds.
 pub const HEADER_LIFETIME_MS: &str = "quish-lifetime-ms";
-
-/// Response trailer when admission expires after CONNECT but before remote work.
-pub const HEADER_ADMISSION: &str = "quish-admission";
-pub const ADMISSION_EXPIRED: &str = "expired";
 
 /// Successful login response: authenticated account, encoded by [`account_header`].
 pub const HEADER_ACCOUNT: &str = "quish-account";
 
-/// Comma-separated tokens requested on CONNECT and echoed only on success.
-pub const HEADER_CAPABILITIES: &str = "quish-capabilities";
-pub const CAP_UPLOAD_END: &str = "upload-end";
-pub const CAP_EXEC_STDIN_EOF: &str = "exec-stdin-eof";
-
-/// Known tokens on a single CONNECT, across all header field lines.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Capabilities {
-    pub upload_end: bool,
-    pub exec_stdin_eof: bool,
+/// Why a channel stream was reset, or is no longer read. These are WebTransport
+/// application error codes; 0 is left for streams that end without a reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ResetCode {
+    /// The sender gave up. Its peer must not treat earlier data as complete.
+    Cancelled = 1,
+    /// The login expired before the operation started.
+    Expired = 2,
+    /// The server no longer accepts this login. The operation did not start.
+    Denied = 3,
+    /// The server could not bind or reach the forwarded address.
+    ConnectFailed = 4,
+    /// The operation failed after it started.
+    Failed = 5,
 }
 
-impl Capabilities {
-    pub fn parse<'a>(values: impl Iterator<Item = &'a str>) -> Self {
-        let mut caps = Self::default();
-        for token in values.flat_map(|v| v.split(',')) {
-            match token.trim() {
-                CAP_UPLOAD_END => caps.upload_end = true,
-                CAP_EXEC_STDIN_EOF => caps.exec_stdin_eof = true,
-                _ => {}
-            }
-        }
-        caps
+impl From<ResetCode> for u32 {
+    fn from(code: ResetCode) -> Self {
+        code as Self
     }
-
-    pub fn header(self) -> Option<&'static str> {
-        match (self.upload_end, self.exec_stdin_eof) {
-            (true, true) => Some("upload-end, exec-stdin-eof"),
-            (true, false) => Some(CAP_UPLOAD_END),
-            (false, true) => Some(CAP_EXEC_STDIN_EOF),
-            (false, false) => None,
-        }
-    }
-}
-
-/// Whether a `quish-version` header value names a protocol version this build
-/// speaks. `None` (header absent) and any unparseable/mismatched value are
-/// unsupported. Kept here so server and client agree on the rule.
-pub fn version_supported(header: Option<&str>) -> bool {
-    header.is_some_and(|version| version == PROTOCOL_VERSION.to_string())
 }
 
 /// Default secret path; anything else gets a generic 404 before quish logic runs.
@@ -155,7 +127,7 @@ pub enum ChannelOpen {
     ReadFile { path: String },
     /// Upload a regular file to the server, created/written AS the authenticated
     /// user (open() happens in the setuid'd session helper, never as root/worker).
-    /// Requires negotiated `upload-end`: Data*, UploadEnd, clean FIN. The server
+    /// The client sends Data*, UploadEnd and a clean FIN. The server
     /// replies with `ExitStatus` after publication or failure. `mode` is the
     /// creation mode, applied subject to the user's umask.
     WriteFile { path: String, mode: u32 },
@@ -209,11 +181,11 @@ pub enum ChannelMessage {
     ExitStatus(i32),
     /// Deliver a signal to the remote process (client→server, exec only).
     Signal(Signal),
-    /// Final upload byte count. Only valid with negotiated `upload-end`.
+    /// Final upload byte count. Without it the server publishes nothing.
     UploadEnd { bytes: u64 },
-    /// Negotiated exec only: close stdin, leaving the stream open for signals.
+    /// Exec only: close stdin, leaving the stream open for signals.
     StdinEof,
-    /// Half-close forwarded TCP in this direction. Keep both H3 halves open
+    /// Half-close forwarded TCP in this direction. Keep both stream halves open
     /// for cancellation until both TCP directions end. The server may still
     /// send empty `Data` probes after its `ForwardEof`.
     ForwardEof,
@@ -563,19 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_echo_only_known_requested_tokens_once() {
-        let caps = Capabilities::parse(
-            ["unknown, exec-stdin-eof", "upload-end, exec-stdin-eof"].into_iter(),
-        );
-        assert_eq!(caps.header(), Some("upload-end, exec-stdin-eof"));
-        assert_eq!(
-            Capabilities::parse(["not-exec-stdin-eof"].into_iter()).header(),
-            None
-        );
-    }
-
-    #[test]
-    fn exec_eof_preserves_v2_discriminants() {
+    fn message_discriminants_are_stable() {
         for (tag, msg) in [
             ChannelMessage::Data(vec![]),
             ChannelMessage::DataErr(vec![]),
@@ -613,15 +573,6 @@ mod tests {
             parse_len(prefix),
             Err(CodecError::TooLarge { .. })
         ));
-    }
-
-    #[test]
-    fn version_supported_accepts_current_rejects_others() {
-        assert!(version_supported(Some(&PROTOCOL_VERSION.to_string())));
-        assert!(!version_supported(None));
-        for invalid in ["1", "2", "4", "03", "+3", "3, 3", "abc", ""] {
-            assert!(!version_supported(Some(invalid)));
-        }
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Channel sessions: shared dispatch, frame supervision and descriptor pumps.
 //!
-//! After the authed Extended CONNECT gets its 200, the client sends one
+//! On each WebTransport stream of a logged-in session, the client sends one
 //! [`ChannelOpen`] frame; this module reads it and runs the requested channel,
-//! tunnelling [`ChannelMessage`] frames over H3 DATA both directions until the
-//! process exits (final `ExitStatus` frame) or a side hangs up.
+//! exchanging [`ChannelMessage`] frames in both directions until the process
+//! exits (final `ExitStatus` frame) or a side hangs up.
 //!
-//! Cancel-safety: H3 `recv_data` is not cancel-safe, so it is never `select!`ed
+//! Cancel-safety: reading a frame is not cancel-safe, so it is never `select!`ed
 //! directly. A dedicated task ([`read_frames`]) owns the recv half and
 //! feeds decoded frames into an mpsc the main loop selects over.
 
@@ -20,16 +20,14 @@ use crate::worker::MonitorClient;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 pub(crate) use forward::ForwardManager;
-use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder, Signal};
+use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder, ResetCode, Signal};
+use quish_webtransport::{RecvStream, SendStream, Stream};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use tokio::io::Interest;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::warn;
-pub(crate) type FullStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type RecvHalf = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 /// Max byte length of a client-supplied command/term forwarded to the monitor.
 /// Kept well below ipc::IPC_CAP so the wrapped Request (enum tag + conn_id +
@@ -62,23 +60,17 @@ impl Resources<'_> {
     }
 }
 
-async fn expired(mut send: SendHalf) -> Result<()> {
-    let mut trailers = http::HeaderMap::new();
-    trailers.insert(
-        quish_proto::HEADER_ADMISSION,
-        http::HeaderValue::from_static(quish_proto::ADMISSION_EXPIRED),
-    );
-    send.send_trailers(trailers).await?;
-    send.finish().await?;
+/// Tell the client that its operation never started.
+fn expired(mut send: SendStream) -> Result<()> {
+    send.reset(ResetCode::Expired.into());
     Ok(())
 }
 
 pub(crate) async fn serve(
-    stream: FullStream,
+    stream: Stream,
     backend: &crate::transport::Backend,
     grant: crate::ipc::Grant,
     forwards: &ForwardManager,
-    caps: quish_proto::Capabilities,
     deadline: crate::transport::Deadline,
 ) -> Result<()> {
     use crate::transport::{Admission, Backend};
@@ -88,10 +80,10 @@ pub(crate) async fn serve(
         Backend::Privsep { client } => Some(client),
     };
     let resources = Resources { client, grant };
-    let (send, recv) = stream.split();
+    let Stream { send, recv, .. } = stream;
     let mut reader = FrameReader::new(recv);
 
-    // A CONNECT is not a reservation to start work after admission expires.
+    // An open stream is not a reservation to start work after admission expires.
     let body = {
         let read = reader.next_frame();
         tokio::pin!(read);
@@ -99,7 +91,7 @@ pub(crate) async fn serve(
         loop {
             match tokio::time::timeout(deadline.next_check(), &mut read).await {
                 Ok(result) => break result?,
-                Err(_) if deadline.expired() => return expired(send).await,
+                Err(_) if deadline.expired() => return expired(send),
                 Err(_) => continue,
             }
         }
@@ -109,7 +101,7 @@ pub(crate) async fn serve(
     };
     let open = quish_proto::decode::<ChannelOpen>(&body).context("decoding ChannelOpen")?;
     if deadline.expired() {
-        return expired(send).await;
+        return expired(send);
     }
     let arg = match &open {
         ChannelOpen::Shell { term, .. } => term,
@@ -134,8 +126,8 @@ pub(crate) async fn serve(
     {
         match client.admit(grant).await? {
             Admission::Denied => anyhow::bail!("forward admission denied"),
-            Admission::Expired => return expired(send).await,
-            Admission::Allowed if deadline.expired() => return expired(send).await,
+            Admission::Expired => return expired(send),
+            Admission::Allowed if deadline.expired() => return expired(send),
             Admission::Allowed => {}
         }
     }
@@ -144,9 +136,7 @@ pub(crate) async fn serve(
         ChannelOpen::Shell { term, cols, rows } => {
             shell::run(resources, &mut send, reader, term, cols, rows).await
         }
-        ChannelOpen::Exec { command } => {
-            exec::run(resources, &mut send, reader, command, caps.exec_stdin_eof).await
-        }
+        ChannelOpen::Exec { command } => exec::run(resources, &mut send, reader, command).await,
         ChannelOpen::Forward { host, port } => {
             return forwards.connect(send, reader, host, port).await;
         }
@@ -159,22 +149,21 @@ pub(crate) async fn serve(
         ChannelOpen::ReadFile { path } => {
             transfer::download(resources, &mut send, reader, path).await
         }
-        ChannelOpen::WriteFile { .. } if !caps.upload_end => Ok(1),
         ChannelOpen::WriteFile { path, mode } => {
             transfer::upload(resources, reader, path, mode).await
         }
         ChannelOpen::MkDir { path, mode } => transfer::mkdir(resources, reader, path, mode).await,
     };
     let code = match code {
-        Err(err) if err.is::<crate::worker::Expired>() => return expired(send).await,
+        Err(err) if err.is::<crate::worker::Expired>() => return expired(send),
         result => result?,
     };
     send_msg(&mut send, &ChannelMessage::ExitStatus(code)).await?;
-    send.finish().await.map_err(Into::into)
+    send.finish().map_err(Into::into)
 }
 
 /// Dropping the last signal sender cancels the independent supervisor. Keeping
-/// it here (not in the input pump) makes a clean request FIN just stdin EOF.
+/// it here (not in the input pump) makes a clean stream FIN just stdin EOF.
 pub(crate) struct Session {
     pub signals: mpsc::Sender<Signal>,
     pub collect: Option<oneshot::Sender<()>>,
@@ -291,8 +280,8 @@ async fn read_output(fd: Option<&RegisteredFd>, buf: &mut [u8]) -> std::io::Resu
 }
 
 enum Output<'a, 'b> {
-    File(&'a mut SendHalf),
-    Terminal(&'a Mutex<&'b mut SendHalf>),
+    File(&'a mut SendStream),
+    Terminal(&'a Mutex<&'b mut SendStream>),
 }
 
 impl Output<'_, '_> {
@@ -388,23 +377,23 @@ async fn drain_file(mut send: Output<'_, '_>, file: RegisteredFd) -> Result<()> 
 
 /// Encode + send one frame (any serializable frame type — [`ChannelMessage`] on
 /// data channels, [`quish_proto::AcceptedSignal`] on a remote-forward control
-/// channel). Even H3_NO_ERROR is cancellation, not successful delivery.
-async fn send_msg<T: serde::Serialize>(send: &mut SendHalf, msg: &T) -> Result<()> {
+/// channel).
+async fn send_msg<T: serde::Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {
     send_frame(send, Bytes::from(quish_proto::encode(msg)?)).await
 }
 
-async fn send_frame(send: &mut SendHalf, frame: Bytes) -> Result<()> {
-    send.send_data(frame).await.context("sending frame")
+async fn send_frame(send: &mut SendStream, frame: Bytes) -> Result<()> {
+    send.send(frame).await.context("sending frame")
 }
 
-/// Owns the recv half, spooling H3 DATA into complete frame bodies.
+/// Owns the recv half, collecting its bytes into complete frame bodies.
 struct FrameReader {
-    recv: RecvHalf,
+    recv: RecvStream,
     decoder: FrameDecoder,
 }
 
 impl FrameReader {
-    fn new(recv: RecvHalf) -> Self {
+    fn new(recv: RecvStream) -> Self {
         Self {
             recv,
             decoder: FrameDecoder::default(),
@@ -417,14 +406,9 @@ impl FrameReader {
             if let Some(body) = self.decoder.next_frame()? {
                 return Ok(Some(body));
             }
-            match self.recv.recv_data().await.context("receiving frame")? {
+            match self.recv.recv().await.context("receiving frame")? {
                 Some(chunk) => self.decoder.feed(chunk),
                 None => {
-                    // H3 also ends DATA on receiving trailers, before QUIC FIN.
-                    self.recv
-                        .recv_trailers()
-                        .await
-                        .context("finishing channel input")?;
                     self.decoder.finish()?;
                     return Ok(None);
                 }
@@ -453,8 +437,8 @@ where
     supervise_frames(|tx| read_frames(reader, tx, None, None), run).await
 }
 
-// A full queue prevents the reader from observing RESET_STREAM. h3-quinn
-// exposes STOP_SENDING only on writes, so signal the response pump to send
+// A full queue prevents the reader from observing RESET_STREAM. A write shows
+// STOP_SENDING, so signal the response pump to send
 // an empty Data frame while input stays blocked. Never time out a healthy peer.
 async fn with_stall_signal<T, O>(
     reader: FrameReader,
@@ -478,7 +462,7 @@ where
 /// the empty Data frames tell the client so.
 async fn with_terminal<T: Future<Output = Result<i32>>>(
     reader: FrameReader,
-    output: &Mutex<&mut SendHalf>,
+    output: &Mutex<&mut SendStream>,
     signals: Option<mpsc::Sender<Signal>>,
     run: impl FnOnce(Frames) -> T,
 ) -> Result<i32> {

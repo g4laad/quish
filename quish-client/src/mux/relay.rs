@@ -13,7 +13,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Buf;
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection, local};
-use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, LEN_PREFIX};
+use quish_proto::{ChannelMessage, ChannelOpen, LEN_PREFIX};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,14 +33,8 @@ pub(crate) struct Shared {
 /// The master's answer to a `ChannelOpen`, after `wire::Reply` let the socket in.
 #[derive(Serialize, Deserialize)]
 enum OpenReply {
-    Opened {
-        upload_end: bool,
-        exec_stdin_eof: bool,
-    },
-    Rejected {
-        expired: bool,
-        message: String,
-    },
+    Opened,
+    Rejected { expired: bool, message: String },
     Unknown,
 }
 
@@ -82,22 +76,7 @@ impl Shared {
                 }
                 bail!("channel open rejected: {message}");
             }
-            OpenReply::Opened {
-                upload_end,
-                exec_stdin_eof,
-            } => {
-                ensure!(
-                    upload_end || !matches!(open, ChannelOpen::WriteFile { .. }),
-                    "master did not negotiate transactional uploads"
-                );
-                Ok(local::channel(
-                    stream,
-                    Capabilities {
-                        upload_end,
-                        exec_stdin_eof,
-                    },
-                ))
-            }
+            OpenReply::Opened => Ok(local::channel(stream)),
         }
     }
 }
@@ -139,14 +118,14 @@ pub(super) async fn serve(
         let channel = conn.open_channel(&open).await?;
         Ok::<_, anyhow::Error>((permit, channel))
     };
-    // The foreground must wait for capability negotiation. Until then any
-    // input, including EOF, abandons the pending CONNECT.
+    // The foreground waits for the reply. Until then any input, including EOF,
+    // abandons the pending channel.
     let result = tokio::select! {
         biased;
         _ = stream.read_u8() => bail!("local channel interrupted during open"),
         result = admit => result,
     };
-    let (_permit, (writer, reader, caps)) = match result {
+    let (_permit, (writer, reader)) = match result {
         Ok(channel) => channel,
         Err(error) => {
             // Expiry can race a send failure. Stop further admission without
@@ -163,11 +142,9 @@ pub(super) async fn serve(
             return Ok(());
         }
     };
-    let reply = OpenReply::Opened {
-        upload_end: caps.upload_end,
-        exec_stdin_eof: caps.exec_stdin_eof,
-    };
-    stream.write_all(&quish_proto::encode(&reply)?).await?;
+    stream
+        .write_all(&quish_proto::encode(&OpenReply::Opened)?)
+        .await?;
     let listener =
         matches!(open, ChannelOpen::RemoteForwardListen { .. }).then(|| claims.listener(sequence));
     bridge(stream, writer, reader, &open, listener).await
@@ -208,7 +185,7 @@ async fn bridge(
                     // Anything else is a refusal that the client must see.
                     if confirmed && upload_failed.load(Ordering::Relaxed) {
                         tx.write_u32(local::RESET).await?;
-                        bail!("upload interrupted before request FIN");
+                        bail!("upload interrupted before FIN");
                     }
                     tx.write_u32(local::FIN).await?;
                     return Ok(());
@@ -253,7 +230,7 @@ async fn bridge(
                         // A short-lived command can stop accepting stdin before
                         // its status and FIN reach the reader.
                         ChannelOpen::Shell { .. } | ChannelOpen::Exec { .. } => {}
-                        // STOP_SENDING can precede a definitive expiry trailer.
+                        // STOP_SENDING can precede the reset that reports expiry.
                         // Drain local input until the reply or client cancellation.
                         ChannelOpen::WriteFile { .. } => {
                             upload_failed.store(true, Ordering::Relaxed);
@@ -297,9 +274,9 @@ mod tests {
     async fn reset_is_not_upload_fin_and_does_not_discard_the_reply() -> Result<()> {
         let (client, master) = UnixStream::pair()?;
         let (outbound, server) = UnixStream::pair()?;
-        let (mut input, mut output, _) = local::channel(client, Capabilities::default());
-        let (writer, reader, _) = local::channel(outbound, Capabilities::default());
-        let (mut reply, mut request, _) = local::channel(server, Capabilities::default());
+        let (mut input, mut output) = local::channel(client);
+        let (writer, reader) = local::channel(outbound);
+        let (mut reply, mut request) = local::channel(server);
 
         let exchange = async {
             input.send_data(b"partial").await?;
@@ -330,9 +307,9 @@ mod tests {
     async fn a_burst_of_connections_does_not_end_the_remote_listener() -> Result<()> {
         let (client, master) = UnixStream::pair()?;
         let (outbound, server) = UnixStream::pair()?;
-        let (_input, mut output, _) = local::channel(client, Capabilities::default());
-        let (writer, reader, _) = local::channel(outbound, Capabilities::default());
-        let (mut remote, _request, _) = local::channel(server, Capabilities::default());
+        let (_input, mut output) = local::channel(client);
+        let (writer, reader) = local::channel(outbound);
+        let (mut remote, _request) = local::channel(server);
         let claims = Claims::default();
         let open = ChannelOpen::RemoteForwardListen {
             bind: "127.0.0.1".into(),
@@ -372,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn lost_socket_after_status_does_not_confirm_publication() -> Result<()> {
         let (client, mut master) = UnixStream::pair()?;
-        let (_, mut reader, _) = local::channel(client, Capabilities::default());
+        let (_, mut reader) = local::channel(client);
         master
             .write_all(&quish_proto::encode(&ChannelMessage::ExitStatus(0))?)
             .await?;

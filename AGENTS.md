@@ -2,7 +2,7 @@
 
 ## Goal
 
-Maintain a Linux-only remote shell over HTTP/3 with a small, privilege-separated
+Maintain a Linux-only remote shell over WebTransport (HTTP/3) with a small, privilege-separated
 pre-auth surface. Both endpoints use quish’s own wire format, not ssh3 interop.
 
 ## Context and commands
@@ -12,6 +12,9 @@ Rust 2024 Cargo workspace. Build with `cargo build --release`; for PAM use
 
 - `quish-proto`: wire types, postcard framing, size caps and headers; no I/O.
 - `quish-tls`: QUIC TLS policy shared by both endpoints.
+- `quish-webtransport`: the HTTP/3 connection and its one WebTransport session,
+  shared by both endpoints. `wire.rs` parses everything an anonymous peer sends;
+  its fuzz target is `session` in `quish-proto/fuzz`.
 - `quish-auth`: registry, `UserPolicy`, PAM, public keys, OIDC and TOTP.
   Add auth methods via `AuthBackend` and registry dispatch.
 - `quish-server` (`quishd`): `monitor/`, `worker.rs`, `ipc.rs`, `signproxy.rs`,
@@ -21,9 +24,10 @@ Rust 2024 Cargo workspace. Build with `cargo build --release`; for PAM use
 - `quish-client` (`quish`): `connect.rs`, `connection/`, `known_hosts/`,
   `terminal.rs`, `prompt.rs`, `forward.rs`, `cp/`, `mux/` and `config.rs`.
 
-For wire changes, see [How it works](README.md#how-it-works): v3 separates login
-from credential-free channel CONNECTs. Use H3 DATA, not raw QUIC streams.
-Keep the secret-path 404 and `webtransport` pseudo-protocol (h3’s closed enum).
+For wire changes, see [How it works](README.md#how-it-works): in v4 the CONNECT
+request logs in and channels are streams of the session. Follow
+draft-ietf-webtrans-http3 and keep the secret-path 404. Incompatible changes bump
+`quish_proto::PROTOCOL`.
 For proof formats, host pins or MFA, see [Client auth](README.md#client-auth).
 
 For rootless development only (any password, no privilege separation), run

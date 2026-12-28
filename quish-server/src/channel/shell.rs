@@ -1,17 +1,16 @@
 //! Interactive shell. stderr is merged into the terminal output.
-use super::{
-    FrameReader, Frames, Output, Resources, SendHalf, descriptor, with_terminal, write_bytes,
-};
+use super::{FrameReader, Frames, Output, Resources, descriptor, with_terminal, write_bytes};
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
 use anyhow::Result;
 use quish_proto::ChannelMessage;
+use quish_webtransport::SendStream;
 use std::fs::File;
 use std::io;
 
 pub(super) async fn run(
     resources: Resources<'_>,
-    send: &mut SendHalf,
+    send: &mut SendStream,
     reader: FrameReader,
     term: String,
     cols: u16,
@@ -51,7 +50,7 @@ async fn pump_input(mut frames: Frames, master: RegisteredFd) -> Result<()> {
                 }
             }
             ChannelMessage::Resize { cols, rows } => resize(master.get_ref(), cols, rows)?,
-            ChannelMessage::StdinEof => anyhow::bail!("unnegotiated stdin EOF"),
+            ChannelMessage::StdinEof => anyhow::bail!("stdin EOF on a terminal"),
             _ => {}
         }
     }

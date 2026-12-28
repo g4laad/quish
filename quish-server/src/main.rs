@@ -4,7 +4,7 @@
 //!   * **monitor** (default): root parent; owns the host key + auth registry,
 //!     re-execs and serves the worker (see `monitor`).
 //!   * **worker** (`--internal-worker`): unprivileged chrooted child running all
-//!     QUIC/H3/TLS (see `worker.rs`).
+//!     QUIC/TLS/HTTP/3 (see `worker.rs`).
 //!   * **login helper** (`--internal-login-session`): root parent of one shell or
 //!     command; holds its PAM session (see `monitor/login.rs`).
 //!   * **session helper** (`--internal-run-session`): setuids to the target user

@@ -26,8 +26,6 @@ bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 close_fds = "0.3.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
-h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn = "0.0.12"
 http = "1.6.0"
 nix = { version = "0.32.0", default-features = false, features = ["user"] }
 postcard = { version = "1.2.0", features = ["use-std"], default-features = false }
@@ -36,6 +34,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 quish-auth = { version = "0.2.0", path = "../quish-auth", default-features = false }
 quish-proto = { version = "0.2.0", path = "../quish-proto" }
 quish-tls = { version = "0.1.0", path = "../quish-tls" }
+quish-webtransport = { version = "0.1.0", path = "../quish-webtransport" }
 rustix = { version = "1.1.6", features = ["termios", "stdio", "fs", "process", "net", "rand", "event"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = "1.16.0"

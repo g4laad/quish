@@ -593,7 +593,7 @@ async fn lifecycle_concurrent_logins_commit_only_the_winning_identity() {
         let user = client.login_request(lifecycle_auth());
         let root = client.login_request(quish_auth::basic_header("root", &root_password()));
         let (user, root) = tokio::join!(client.exchange(user), client.exchange(root));
-        let winner = match (user.status(), root.status()) {
+        let winner = match (user.status, root.status) {
             (StatusCode::OK, StatusCode::UNAUTHORIZED) => test_user(),
             (StatusCode::UNAUTHORIZED, StatusCode::OK) => "root".into(),
             statuses => panic!("expected exactly one successful login, got {statuses:?}"),
@@ -603,7 +603,7 @@ async fn lifecycle_concurrent_logins_commit_only_the_winning_identity() {
                 command: "id -un".into(),
             })
             .await;
-        stream.finish().await.unwrap();
+        stream.finish().unwrap();
         lifecycle::expect_exit(stream, format!("{winner}\n").as_bytes(), 0).await;
     })
     .await;

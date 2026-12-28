@@ -1,11 +1,15 @@
-//! A real H3 client for login races, reuse, request resets and explicit closes.
+//! A WebTransport client for login races, reuse, stream resets and explicit closes.
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http::{Request, Response, StatusCode};
-use quish_proto::{ChannelMessage, ChannelOpen, Signal, decode, encode, take_frame};
+use http::StatusCode;
+use quish_proto::{ChannelMessage, ChannelOpen, ResetCode, Signal, decode, encode, take_frame};
+use quish_webtransport::{
+    Answer, ConnectRequest, ConnectResponse, RecvStream, SendStream, Session, StreamError, Url,
+    code,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -61,12 +65,42 @@ impl ServerCertVerifier for Pin {
     }
 }
 
-pub(super) type Channel = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub(super) struct Channel {
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl Channel {
+    pub(super) async fn send_data(&mut self, data: Bytes) -> Result<(), StreamError> {
+        self.send.send(data).await
+    }
+
+    pub(super) async fn recv_data(&mut self) -> Result<Option<Bytes>, StreamError> {
+        self.recv.recv().await
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), StreamError> {
+        self.send.finish()
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.send.reset(ResetCode::Cancelled.into());
+    }
+
+    async fn expect_expired(mut self) {
+        let error = self.recv_data().await.unwrap_err();
+        let expired = ResetCode::Expired as u32;
+        assert!(
+            matches!(error, StreamError::Reset(Some(code)) if code == expired),
+            "{error:?}"
+        );
+    }
+}
 
 pub(super) struct Client {
     pub(super) conn: quinn::Connection,
-    requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    pub(super) request: Request<()>,
+    http: quish_webtransport::Connection,
+    session: std::sync::OnceLock<Session>,
 }
 
 fn pinned_endpoint(pin: &str) -> quinn::Endpoint {
@@ -142,22 +176,8 @@ async fn preauth_baseline() {
     );
 }
 
-fn connect_request(addr: SocketAddr, purpose: &str) -> Request<()> {
-    Request::builder()
-        .method(http::Method::CONNECT)
-        .uri(format!("https://{addr}{}", quish_proto::DEFAULT_PATH))
-        .extension(h3::ext::Protocol::WEB_TRANSPORT)
-        .header(quish_proto::HEADER_VERSION, quish_proto::PROTOCOL_VERSION)
-        .header(quish_proto::HEADER_PURPOSE, purpose)
-        .body(())
-        .unwrap()
-}
-
-async fn empty_response(mut stream: Channel) -> Response<()> {
-    stream.finish().await.unwrap();
-    let response = stream.recv_response().await.unwrap();
-    assert!(stream.recv_data().await.unwrap().is_none(), "expected FIN");
-    response
+fn connect_request(addr: SocketAddr, path: &str) -> ConnectRequest {
+    ConnectRequest::new(Url::parse(&format!("https://{addr}{path}")).unwrap())
 }
 
 impl Client {
@@ -167,16 +187,13 @@ impl Client {
             .unwrap()
             .await
             .unwrap();
-        let (mut driver, requests) = h3::client::builder()
-            .enable_extended_connect(true)
-            .build(h3_quinn::Connection::new(conn.clone()))
+        let http = quish_webtransport::Connection::new(conn.clone())
             .await
             .unwrap();
-        tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
         Self {
             conn,
-            requests,
-            request: connect_request(addr, quish_proto::PURPOSE_CHANNEL),
+            http,
+            session: Default::default(),
         }
     }
 
@@ -188,18 +205,24 @@ impl Client {
         client
     }
 
-    pub(super) fn login_request(&self, authorization: String) -> Request<()> {
-        let mut req = connect_request(self.conn.remote_address(), quish_proto::PURPOSE_LOGIN);
-        req.headers_mut().insert(
-            quish_proto::HEADER_AUTHORIZATION,
-            authorization.try_into().unwrap(),
-        );
-        req
+    pub(super) fn login_request(&self, authorization: String) -> ConnectRequest {
+        connect_request(self.conn.remote_address(), quish_proto::DEFAULT_PATH)
+            .with_protocol(quish_proto::PROTOCOL)
+            .with_header(
+                http::header::AUTHORIZATION,
+                authorization.try_into().unwrap(),
+            )
     }
 
-    pub(super) async fn exchange(&self, request: Request<()>) -> Response<()> {
-        let stream = self.requests.clone().send_request(request).await.unwrap();
-        empty_response(stream).await
+    /// Send a login. If it succeeds, its session becomes the client's.
+    pub(super) async fn exchange(&self, request: ConnectRequest) -> ConnectResponse {
+        match self.http.connect(request).await.unwrap() {
+            Answer::Refused(response) => response,
+            Answer::Accepted(response, session) => {
+                assert!(self.session.set(session).is_ok(), "two sessions");
+                response
+            }
+        }
     }
 
     pub(super) async fn login(
@@ -208,8 +231,8 @@ impl Client {
         expected_user: impl AsRef<str>,
     ) -> Duration {
         let response = self.exchange(self.login_request(authorization)).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let accounts = response.headers().get_all(quish_proto::HEADER_ACCOUNT);
+        assert_eq!(response.status, StatusCode::OK);
+        let accounts = response.headers.get_all(quish_proto::HEADER_ACCOUNT);
         let mut values = accounts.iter();
         let account = values.next().expect("missing authenticated account");
         assert_eq!(
@@ -217,7 +240,7 @@ impl Client {
             quish_proto::account_header(expected_user.as_ref())
         );
         assert!(values.next().is_none(), "duplicate authenticated account");
-        let lifetimes = response.headers().get_all(quish_proto::HEADER_LIFETIME_MS);
+        let lifetimes = response.headers.get_all(quish_proto::HEADER_LIFETIME_MS);
         let mut values = lifetimes.iter();
         let value = values
             .next()
@@ -230,75 +253,60 @@ impl Client {
         lifetime
     }
 
+    /// Open a stream for a session that the server has not accepted.
     pub(super) async fn expect_unauthorized_channel(&self) {
-        let response = self.exchange(self.request.clone()).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            !response
-                .headers()
-                .contains_key(quish_proto::HEADER_CHALLENGE)
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        // Signal value 0x41, then the ID of the first possible session.
+        send.write_all(&[0x40, 0x41, 0x00]).await.unwrap();
+        let rejected = quinn::VarInt::from_u32(code::WT_BUFFERED_STREAM_REJECTED as u32);
+        assert_eq!(
+            recv.read(&mut [0]).await,
+            Err(quinn::ReadError::Reset(rejected))
         );
+        assert!(self.conn.close_reason().is_none());
+    }
+
+    /// A connection has room for one session, whatever the credentials.
+    pub(super) async fn expect_second_login_rejected(&self, request: ConnectRequest) {
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        request.write(&mut send).await.unwrap();
+        let rejected = quinn::VarInt::from_u32(code::H3_REQUEST_REJECTED as u32);
+        assert_eq!(
+            recv.read(&mut [0]).await,
+            Err(quinn::ReadError::Reset(rejected))
+        );
+    }
+
+    fn session(&self) -> &Session {
+        self.session.get().expect("not logged in")
+    }
+
+    async fn stream(&self) -> Channel {
+        let (send, recv) = self.session().open().await.unwrap();
+        Channel { send, recv }
     }
 
     pub(super) async fn expect_drain(&mut self, lifetime: Duration) {
         let deadline = tokio::time::Instant::now() + lifetime;
         let (channel, mut gate, _) = self.blocked(":").await;
-        // CONNECT succeeded, but no opening frame arrived before expiry.
-        let mut pending = self
-            .requests
-            .send_request(self.request.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            pending.recv_response().await.unwrap().status(),
-            StatusCode::OK
-        );
+        // The stream is open, but no opening frame arrives before expiry.
+        let pending = self.stream().await;
         // Allow for millisecond truncation in the lifetime header.
         tokio::time::sleep_until(deadline + Duration::from_millis(2)).await;
-        let response = self.exchange(self.request.clone()).await;
-        assert_eq!(response.status(), StatusCode::GONE);
-        assert!(pending.recv_data().await.unwrap().is_none());
-        let trailers = pending.recv_trailers().await.unwrap().unwrap();
-        assert_eq!(
-            trailers[quish_proto::HEADER_ADMISSION],
-            quish_proto::ADMISSION_EXPIRED
-        );
+        self.stream().await.expect_expired().await;
+        pending.expect_expired().await;
+        let mut draining = self.http.draining().subscribe();
+        draining.wait_for(|draining| *draining).await.unwrap();
         gate.write_all(b"go\n").await.unwrap();
         expect_exit(channel, b"", 37).await;
         self.conn.closed().await;
-        assert!(
-            self.requests
-                .send_request(self.request.clone())
-                .await
-                .is_err()
-        );
+        assert!(self.session().open().await.is_err());
     }
 
     pub(super) async fn open(&mut self, open: ChannelOpen) -> Channel {
-        let mut stream = self
-            .requests
-            .send_request(self.request.clone())
-            .await
-            .unwrap();
-        let response = stream.recv_response().await.unwrap();
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let requested = self
-            .request
-            .headers()
-            .get(quish_proto::HEADER_CAPABILITIES)
-            .map(|v| v.to_str().unwrap());
-        let expected = quish_proto::Capabilities::parse(requested.into_iter()).header();
-        assert_eq!(
-            response
-                .headers()
-                .get(quish_proto::HEADER_CAPABILITIES)
-                .map(|v| v.to_str().unwrap()),
-            expected
-        );
-        stream
-            .send_data(encode(&open).unwrap().into())
-            .await
-            .unwrap();
+        let mut stream = self.stream().await;
+        let frame = encode(&open).unwrap();
+        stream.send_data(frame.into()).await.unwrap();
         stream
     }
 
@@ -337,7 +345,7 @@ impl Client {
                 command: "printf sibling".into(),
             })
             .await;
-        stream.finish().await.unwrap();
+        stream.finish().unwrap();
         expect_exit(stream, b"sibling", 0).await;
     }
 }
@@ -370,69 +378,70 @@ pub(super) async fn bounded(test: impl Future<Output = ()>) {
 
 #[tokio::test]
 #[ignore]
-async fn purposes_are_explicit_and_checked_after_path_and_version() {
-    use quish_proto::{HEADER_PURPOSE, HEADER_VERSION, PURPOSE_LOGIN};
-
+async fn requests_are_checked_for_the_path_and_then_the_version() {
     bounded(async {
         let server = lifecycle_server();
         let client = Client::dial(server.addr, &server.fingerprint).await;
-        let mut req = client.login_request(super::lifecycle_auth());
-        req.headers_mut().remove(HEADER_PURPOSE);
-        assert_eq!(
-            client.exchange(req.clone()).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-        req.headers_mut()
-            .insert(HEADER_VERSION, "2".parse().unwrap());
-        assert_eq!(
-            client.exchange(req.clone()).await.status(),
-            StatusCode::UPGRADE_REQUIRED
-        );
-        *req.uri_mut() = format!("https://{}/wrong", server.addr).parse().unwrap();
-        assert_eq!(client.exchange(req).await.status(), StatusCode::NOT_FOUND);
-
-        let unknown = connect_request(server.addr, "other");
-        assert_eq!(
-            client.exchange(unknown).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-        for purpose in [PURPOSE_LOGIN, quish_proto::PURPOSE_CHANNEL] {
-            let mut req = client.login_request(super::lifecycle_auth());
-            req.headers_mut()
-                .append(HEADER_PURPOSE, purpose.parse().unwrap());
-            assert_eq!(client.exchange(req).await.status(), StatusCode::BAD_REQUEST);
+        for (path, protocol, status) in [
+            ("/wrong", quish_proto::PROTOCOL, StatusCode::NOT_FOUND),
+            ("/wrong", "quish/5", StatusCode::NOT_FOUND),
+            ("/quish", "quish/5", StatusCode::UPGRADE_REQUIRED),
+        ] {
+            let mut request = client.login_request(super::lifecycle_auth());
+            request.url.set_path(path);
+            request.protocols = vec![protocol.into()];
+            assert_eq!(client.exchange(request).await.status, status, "{path}");
         }
         client.expect_unauthorized_channel().await;
     })
     .await;
 }
 
+/// Protocol v3 used the same path and `:protocol`, but announced no WebTransport.
 #[tokio::test]
 #[ignore]
-async fn authenticated_channels_reject_credentials_and_relogin() {
+async fn protocol_v3_client_learns_that_it_must_upgrade() {
+    bounded(async {
+        let server = lifecycle_server();
+        let conn = pinned_endpoint(&server.fingerprint)
+            .connect(server.addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let mut control = conn.open_uni().await.unwrap();
+        control.write_all(&[0, 4, 2, 8, 1]).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let name = http::HeaderName::from_static;
+        connect_request(server.addr, quish_proto::DEFAULT_PATH)
+            .with_header(name("quish-version"), "3".parse().unwrap())
+            .with_header(name("quish-purpose"), "login".parse().unwrap())
+            .with_header(
+                http::header::AUTHORIZATION,
+                super::lifecycle_auth().try_into().unwrap(),
+            )
+            .write(&mut send)
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let response = ConnectResponse::read(&mut recv).await.unwrap();
+        assert_eq!(response.status, StatusCode::UPGRADE_REQUIRED);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn second_login_is_rejected_without_ending_the_first() {
     bounded(async {
         let server = lifecycle_server();
         let mut client = server.lifecycle_client().await;
-        for (header, value) in [
-            (quish_proto::HEADER_AUTHORIZATION, super::lifecycle_auth()),
-            (quish_proto::HEADER_CHALLENGE, "challenge".into()),
-            (quish_proto::HEADER_CHALLENGE_RESPONSE, "answer".into()),
+        for authorization in [
+            super::lifecycle_auth(),
+            quish_auth::basic_header("nonexistent", "wrong"),
         ] {
-            let mut request = client.request.clone();
-            request
-                .headers_mut()
-                .insert(header, value.try_into().unwrap());
-            assert_eq!(
-                client.exchange(request).await.status(),
-                StatusCode::BAD_REQUEST,
-                "{header}"
-            );
+            let request = client.login_request(authorization);
+            client.expect_second_login_rejected(request).await;
         }
-        let relogin = client.login_request(super::lifecycle_auth());
-        assert_eq!(
-            client.exchange(relogin).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
         client.sibling().await;
     })
     .await;
@@ -446,33 +455,41 @@ async fn failed_login_does_not_admit_channels() {
         let client = Client::dial(server.addr, &server.fingerprint).await;
         let request = client.login_request(quish_auth::basic_header("nonexistent", "wrong"));
         let response = client.exchange(request).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(!response.headers().contains_key(quish_proto::HEADER_ACCOUNT));
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        assert!(!response.headers.contains_key(quish_proto::HEADER_ACCOUNT));
         client.expect_unauthorized_channel().await;
     })
     .await;
 }
 
+/// The bytes that a client writes to log in.
+fn login_bytes(client: &Client) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let request = client.login_request(super::lifecycle_auth());
+    request.encode(&mut bytes).unwrap();
+    bytes
+}
+
 #[tokio::test]
 #[ignore]
-async fn login_rejects_an_opening_frame_without_committing() {
+async fn login_stream_carries_only_capsules() {
     bounded(async {
         let server = lifecycle_server();
-        let mut client = Client::dial(server.addr, &server.fingerprint).await;
-        let request = client.login_request(super::lifecycle_auth());
-        let mut stream = client.requests.send_request(request).await.unwrap();
+        let client = Client::dial(server.addr, &server.fingerprint).await;
         let open = ChannelOpen::Exec {
             command: "true".into(),
         };
-        stream
-            .send_data(encode(&open).unwrap().into())
-            .await
-            .unwrap();
-        assert_eq!(
-            empty_response(stream).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-        client.expect_unauthorized_channel().await;
+        // A close capsule that is too short, where version 3 had a channel.
+        let mut bytes = login_bytes(&client);
+        bytes.extend([0x00, 0x03, 0x68, 0x43, 0x00]);
+        bytes.extend(encode(&open).unwrap());
+        let (mut send, _recv) = client.conn.open_bi().await.unwrap();
+        send.write_all(&bytes).await.unwrap();
+        let quinn::ConnectionError::ApplicationClosed(close) = client.conn.closed().await else {
+            panic!("wrong end")
+        };
+        assert_eq!(close.error_code.into_inner(), code::H3_MESSAGE_ERROR);
+        server.lifecycle_client().await.sibling().await;
     })
     .await;
 }
@@ -482,14 +499,31 @@ async fn login_rejects_an_opening_frame_without_committing() {
 async fn channel_cannot_race_an_unfinished_login() {
     bounded(async {
         let server = lifecycle_server();
-        let mut client = Client::dial(server.addr, &server.fingerprint).await;
-        let request = client.login_request(super::lifecycle_auth());
-        let pending = client.requests.send_request(request).await.unwrap();
-        // Keep FIN back: valid headers alone must not commit the login, and
-        // the competing CONNECT must not queue behind it and inherit success.
+        let client = Client::dial(server.addr, &server.fingerprint).await;
+        let bytes = login_bytes(&client);
+        let (last, start) = bytes.split_last().unwrap();
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        send.write_all(start).await.unwrap();
+        // The competing channel names the right session, but must not queue
+        // behind the login and inherit its success.
+        assert_eq!(quinn::VarInt::from(send.id()).into_inner(), 0);
         client.expect_unauthorized_channel().await;
-        assert_eq!(empty_response(pending).await.status(), StatusCode::OK);
-        client.sibling().await;
+        send.write_all(&[*last]).await.unwrap();
+        let response = ConnectResponse::read(&mut recv).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        let open = ChannelOpen::Exec {
+            command: "printf sibling".into(),
+        };
+        let channel = [&[0x40, 0x41, 0x00], &encode(&open).unwrap()[..]].concat();
+        send.write_all(&channel).await.unwrap();
+        let output = recv.read_to_end(1024).await.unwrap();
+        let expected = [
+            encode(&ChannelMessage::Data(b"sibling".to_vec())).unwrap(),
+            encode(&ChannelMessage::ExitStatus(0)).unwrap(),
+        ];
+        assert_eq!(output, expected.concat());
     })
     .await;
 }
@@ -593,7 +627,7 @@ async fn cancelling_a_forward_stops_its_pending_connection() {
         while fd_count(pid) == idle {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        stream.cancel();
         while fd_count(pid) > idle {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -647,7 +681,7 @@ async fn remote_forward_is_connection_scoped_and_releases_unpaired_sockets() {
             if disconnect {
                 owner.close();
             } else {
-                listener.finish().await.unwrap();
+                listener.finish().unwrap();
                 assert!(listener.recv_data().await.unwrap().is_none());
             }
             assert_eq!(inbound.read(&mut [0]).await.unwrap(), 0);
@@ -709,7 +743,7 @@ async fn quiet_exit_waits_for_side_effect_without_blocking_a_sibling() {
         let server = lifecycle_server();
         let mut client = server.lifecycle_client().await;
         let (mut channel, mut gate, _) = client.blocked("exec 1>&- 2>&-").await;
-        channel.finish().await.unwrap();
+        channel.finish().unwrap();
         client.sibling().await;
         gate.write_all(b"go\n").await.unwrap();
         let mut completed = [0; 10];
@@ -742,55 +776,31 @@ async fn exec_stdin_eof_is_stream_local_and_idempotent() {
     bounded(async {
         let server = lifecycle_server();
         let mut client = server.lifecycle_client().await;
-        for (value, negotiated) in [
-            (None, false),
-            (Some("unknown, exec-stdin-eof"), true),
-            (Some("not-exec-stdin-eof"), false),
-            (Some("exec-stdin-eof, unknown, upload-end"), true),
-        ] {
-            if let Some(value) = value {
-                client
-                    .request
-                    .headers_mut()
-                    .insert(quish_proto::HEADER_CAPABILITIES, value.parse().unwrap());
-            }
-            let open = || ChannelOpen::Exec {
+        let mut channel = client
+            .open(ChannelOpen::Exec {
                 command: "cat; exit 37".into(),
-            };
-            let mut channel = client.open(open()).await;
-            channel
-                .send_data(
-                    encode(&ChannelMessage::Data(b"input".to_vec()))
-                        .unwrap()
-                        .into(),
-                )
-                .await
-                .unwrap();
-            let eof = Bytes::from(encode(&ChannelMessage::StdinEof).unwrap());
-            if negotiated {
-                channel
-                    .send_data([&eof[..], &eof[..]].concat().into())
-                    .await
-                    .unwrap();
-            } else {
-                channel.finish().await.unwrap();
-            }
-            expect_exit(channel, b"input", 37).await;
+            })
+            .await;
+        let input = encode(&ChannelMessage::Data(b"input".to_vec())).unwrap();
+        channel.send_data(input.into()).await.unwrap();
+        let eof = encode(&ChannelMessage::StdinEof).unwrap();
+        channel.send_data(eof.repeat(2).into()).await.unwrap();
+        expect_exit(channel, b"input", 37).await;
 
-            // Without agreement EOF itself is invalid; with agreement Data after it is invalid.
-            let mut channel = client
-                .open(ChannelOpen::Exec {
-                    command: "cat; exit 0".into(),
-                })
-                .await;
-            let mut invalid = eof.to_vec();
-            if negotiated {
-                invalid.extend(encode(&ChannelMessage::Data(vec![1])).unwrap());
-            }
-            channel.send_data(invalid.into()).await.unwrap();
-            let _ = channel.finish().await;
-            reject_channel(channel).await;
-        }
+        // Data after EOF is invalid.
+        let mut channel = client
+            .open(ChannelOpen::Exec {
+                command: "cat; exit 0".into(),
+            })
+            .await;
+        let data = encode(&ChannelMessage::Data(vec![1])).unwrap();
+        channel
+            .send_data([eof, data].concat().into())
+            .await
+            .unwrap();
+        let _ = channel.finish();
+        reject_channel(channel).await;
+        client.sibling().await;
     })
     .await;
 }
@@ -846,26 +856,14 @@ async fn transactional_upload() {
         let end = |bytes| Bytes::from(encode(&ChannelMessage::UploadEnd { bytes }).unwrap());
         let data = Bytes::from(encode(&ChannelMessage::Data(b"new".to_vec())).unwrap());
 
-        // Legacy clients cannot accidentally replace a file by closing stdin.
-        for value in [None, Some("not-upload-end")] {
-            if let Some(value) = value {
-                client
-                    .request
-                    .headers_mut()
-                    .insert(quish_proto::HEADER_CAPABILITIES, value.parse().unwrap());
-            }
-            let mut stream = client.open(open()).await;
-            stream.finish().await.unwrap();
-            expect_exit(stream, b"", 1).await;
-            assert!(!path.exists());
-        }
-        client.request.headers_mut().insert(
-            quish_proto::HEADER_CAPABILITIES,
-            "unknown, upload-end".parse().unwrap(),
-        );
+        // Closing the stream alone publishes nothing.
+        let mut stream = client.open(open()).await;
+        stream.finish().unwrap();
+        reject_channel(stream).await;
+        assert!(!path.exists());
         let mut stream = client.open(open()).await;
         stream.send_data(end(0)).await.unwrap();
-        stream.finish().await.unwrap();
+        stream.finish().unwrap();
         expect_exit(stream, b"", 0).await;
         assert_eq!(fs::read(&path).unwrap(), b"");
         fs::write(&path, b"old").unwrap();
@@ -873,7 +871,7 @@ async fn transactional_upload() {
 
         for case in [
             "reset",
-            "no-error",
+            "no-reason",
             "truncated",
             "missing",
             "count",
@@ -883,8 +881,8 @@ async fn transactional_upload() {
             let mut stream = client.open(open()).await;
             stream.send_data(data.clone()).await.unwrap();
             match case {
-                "reset" => stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
-                "no-error" => stream.stop_stream(h3::error::Code::H3_NO_ERROR),
+                "reset" => stream.cancel(),
+                "no-reason" => stream.send.reset(0),
                 _ => {
                     if case != "missing" {
                         stream
@@ -901,7 +899,7 @@ async fn transactional_upload() {
                         "duplicate" => stream.send_data(end(3)).await.unwrap(),
                         _ => {}
                     }
-                    stream.finish().await.unwrap();
+                    stream.finish().unwrap();
                 }
             }
             reject_channel(stream).await;
@@ -922,7 +920,7 @@ async fn transactional_upload() {
             })
             .await;
         stream.send_data(end(0)).await.unwrap();
-        stream.finish().await.unwrap();
+        stream.finish().unwrap();
         reject_channel(stream).await;
         assert!(link.is_symlink());
         assert_eq!(fs::read(&path).unwrap(), b"old");
@@ -930,7 +928,7 @@ async fn transactional_upload() {
         let mut stream = client.open(open()).await;
         stream.send_data(data).await.unwrap();
         stream.send_data(end(3)).await.unwrap();
-        stream.finish().await.unwrap();
+        stream.finish().unwrap();
         expect_exit(stream, b"", 0).await;
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(
@@ -944,7 +942,7 @@ async fn transactional_upload() {
 
 #[tokio::test]
 #[ignore]
-async fn request_reset_reaps_stubborn_command_and_releases_pipes() {
+async fn stream_reset_reaps_stubborn_command_and_releases_pipes() {
     bounded(async {
         let server = lifecycle_server();
         let mut client = server.lifecycle_client().await;
@@ -958,9 +956,9 @@ async fn request_reset_reaps_stubborn_command_and_releases_pipes() {
         while fd_count(worker) <= baseline {
             sleep(Duration::from_millis(10)).await;
         }
-        // Reset only the request body. Keep both the response and the QUIC
+        // Reset only our direction. Keep both the other one and the QUIC
         // connection alive, and don't unblock the command by closing its gate.
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        stream.cancel();
         reaped(pid).await;
         while fd_count(worker) > baseline {
             sleep(Duration::from_millis(10)).await;

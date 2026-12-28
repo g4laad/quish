@@ -1,13 +1,14 @@
-use http::Response;
+use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use tokio::time::timeout;
 
 use super::*;
 use crate::{forward, known_hosts::Action};
-use quish_proto::ChannelMessage;
+use quish_proto::{ChannelMessage, ResetCode};
+use quish_webtransport::{ConnectResponse, Incoming, Request, Stream, StreamError};
 
-fn request() -> Request<()> {
-    build_connect_request("https://localhost/quish".into()).unwrap()
+fn url() -> Url {
+    session_url("localhost", "/quish").unwrap()
 }
 
 fn authorization() -> HeaderValue {
@@ -17,54 +18,12 @@ fn authorization() -> HeaderValue {
 #[test]
 fn credentials_are_redacted_even_on_a_challenge_retry() {
     let answer = sensitive("private-answer".into()).unwrap();
-    let req = login_request(&request(), &authorization(), Some(answer));
+    let req = login_request(&url(), &authorization(), Some(answer));
     let debug = format!("{req:?}");
     assert!(!debug.contains("private-token"));
     assert!(!debug.contains("private-answer"));
     let err = sensitive("private-token\n".into()).unwrap_err();
     assert!(!format!("{err:#}").contains("private-token"));
-}
-
-#[test]
-fn upload_refuses_a_successful_connect_without_server_agreement() {
-    let response = Response::new(());
-    let upload = Capabilities {
-        upload_end: true,
-        ..Default::default()
-    };
-    let err = negotiate(upload, response.headers()).unwrap_err();
-    assert!(err.to_string().contains("upload-end"));
-}
-
-#[test]
-fn capabilities_require_agreement_on_each_channel() {
-    let base = request();
-    let exec = Capabilities {
-        exec_stdin_eof: true,
-        ..Default::default()
-    };
-    let upload = Capabilities {
-        upload_end: true,
-        ..Default::default()
-    };
-    let legacy = Capabilities::default();
-    for caps in [upload, exec, legacy] {
-        let req = channel_request(&base, caps);
-        assert_eq!(negotiate(caps, req.headers()).unwrap(), caps);
-        assert_eq!(negotiate(legacy, req.headers()).unwrap(), legacy);
-    }
-    let mut headers = http::HeaderMap::new();
-    assert_eq!(negotiate(exec, &headers).unwrap(), legacy);
-    headers.insert(
-        quish_proto::HEADER_CAPABILITIES,
-        "not-exec-stdin-eof, upload-end".parse().unwrap(),
-    );
-    assert_eq!(negotiate(exec, &headers).unwrap(), legacy);
-    headers.append(
-        quish_proto::HEADER_CAPABILITIES,
-        "other, exec-stdin-eof".parse().unwrap(),
-    );
-    assert_eq!(negotiate(exec, &headers).unwrap(), exec);
 }
 
 #[tokio::test]
@@ -123,12 +82,14 @@ fn socket_target_brackets_ipv6_only() {
 }
 
 #[test]
-fn connect_uri_authority_is_bracketed_for_ipv6() {
-    let req =
-        build_connect_request(format!("https://{}/quish", socket_target("::1", 4433))).unwrap();
-    assert_eq!(req.uri().host(), Some("[::1]"));
-    assert_eq!(req.uri().port_u16(), Some(4433));
-    assert_eq!(req.uri().path(), "/quish");
+fn session_url_keeps_the_authority_and_the_literal_path() {
+    let url = session_url(&socket_target("::1", 4433), "/quish").unwrap();
+    assert_eq!(url.as_str(), "https://[::1]:4433/quish");
+    let request = login_request(&url, &authorization(), None);
+    assert_eq!(request.protocols, [quish_proto::PROTOCOL]);
+    for path in ["quish", "/a/../quish", "/a b", "/a?b", "/a#b"] {
+        assert!(session_url("host:1", path).is_err(), "{path}");
+    }
 }
 
 #[test]
@@ -155,13 +116,67 @@ fn login_requires_one_unsigned_decimal_lifetime() {
 }
 
 const DEADLINE: Duration = Duration::from_secs(5);
-type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 struct Peer {
     transport: quinn::Connection,
-    requests: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    /// The client only starts HTTP/3 when it logs in.
+    http: Option<quish_webtransport::Connection>,
+    session: Option<Session>,
     home: tempfile::TempDir,
     fingerprint: String,
+}
+
+/// A channel whose opening frame has arrived.
+struct Remote {
+    open: ChannelOpen,
+    send: quish_webtransport::SendStream,
+    recv: quish_webtransport::RecvStream,
+    decoder: quish_proto::FrameDecoder,
+}
+
+impl Remote {
+    async fn new(stream: Stream) -> Self {
+        let mut channel = Self {
+            open: ChannelOpen::RemoteForwardData { conn_ref: 0 },
+            send: stream.send,
+            recv: stream.recv,
+            decoder: Default::default(),
+        };
+        let open = channel.frame().await.unwrap().unwrap();
+        channel.open = quish_proto::decode(&open).unwrap();
+        channel
+    }
+
+    async fn frame(&mut self) -> Result<Option<Bytes>, StreamError> {
+        loop {
+            if let Some(frame) = self.decoder.next_frame().unwrap() {
+                return Ok(Some(frame));
+            }
+            match self.recv.recv().await? {
+                Some(chunk) => self.decoder.feed(chunk),
+                None => {
+                    self.decoder.finish().unwrap();
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    async fn reply(&mut self, message: &impl serde::Serialize) {
+        let frame = quish_proto::encode(message).unwrap();
+        self.send.send(frame.into()).await.unwrap();
+    }
+}
+
+fn unauthorized(challenge: Option<&quish_proto::Challenge>) -> ConnectResponse {
+    let mut response = ConnectResponse::new(StatusCode::UNAUTHORIZED);
+    if let Some(challenge) = challenge {
+        response = response.with_header(
+            HeaderName::from_static(quish_proto::HEADER_CHALLENGE),
+            quish_proto::encode_challenge(challenge).try_into().unwrap(),
+        );
+    }
+    response
 }
 
 impl Peer {
@@ -174,81 +189,77 @@ impl Peer {
         .apply(&self.home.path().join("known_hosts"))
     }
 
-    async fn accept(&mut self, purpose: &str) -> (Request<()>, RequestStream) {
-        let resolver = self.requests.accept().await.unwrap().unwrap();
-        let (req, stream) = resolver.resolve_request().await.unwrap();
-        assert_eq!(req.method(), http::Method::CONNECT);
-        assert_eq!(
-            single_header(req.headers(), quish_proto::HEADER_PURPOSE),
-            Some(purpose)
-        );
-        assert!(quish_proto::version_supported(single_header(
-            req.headers(),
-            quish_proto::HEADER_VERSION
-        )));
-        (req, stream)
+    async fn accept(&mut self) -> Incoming {
+        if self.http.is_none() {
+            let http = quish_webtransport::Connection::new(self.transport.clone()).await;
+            self.http = Some(http.unwrap());
+        }
+        let pending = self.http.as_ref().unwrap().accept().await.unwrap();
+        pending.resolve().await.unwrap().expect("not for us")
     }
 
-    async fn accept_login(&mut self, token: Option<&str>) -> RequestStream {
-        let (req, mut stream) = self.accept(quish_proto::PURPOSE_LOGIN).await;
+    async fn accept_login(&mut self, token: Option<&str>) -> Request {
+        let Incoming::Request(request) = self.accept().await else {
+            panic!("channel before login")
+        };
+        assert_eq!(request.connect.url.path(), "/quish");
+        assert_eq!(request.connect.protocols, [quish_proto::PROTOCOL]);
+        let headers = &request.connect.headers;
         assert_eq!(
-            req.headers()[quish_proto::HEADER_AUTHORIZATION],
+            headers[quish_proto::HEADER_AUTHORIZATION],
             "Bearer private-token"
         );
-        assert!(!req.headers().contains_key(quish_proto::HEADER_CAPABILITIES));
-        let answer = single_header(req.headers(), quish_proto::HEADER_CHALLENGE_RESPONSE)
+        let answer = single_header(headers, quish_proto::HEADER_CHALLENGE_RESPONSE)
             .map(|value| quish_proto::decode_challenge_answer(value).unwrap());
         assert_eq!(answer.as_ref().map(|a| a.token.as_str()), token);
-        // Wait for FIN before replying: login is never a channel.
-        assert!(stream.recv_data().await.unwrap().is_none());
-        assert!(stream.recv_trailers().await.unwrap().is_none());
-        stream
+        request
     }
 
     async fn login(&mut self, token: Option<&str>) {
-        let mut stream = self.accept_login(token).await;
-        stream
-            .send_response(
-                Response::builder()
-                    .header(quish_proto::HEADER_LIFETIME_MS, "60000")
-                    .body(())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        stream.finish().await.unwrap();
+        self.login_for(token, "60000").await;
     }
 
-    async fn channel(&mut self) -> RequestStream {
-        let (req, stream) = self.accept(quish_proto::PURPOSE_CHANNEL).await;
-        for forbidden in [
-            quish_proto::HEADER_AUTHORIZATION,
-            quish_proto::HEADER_CHALLENGE,
-            quish_proto::HEADER_CHALLENGE_RESPONSE,
-        ] {
-            assert!(!req.headers().contains_key(forbidden));
-        }
-        stream
+    async fn login_for(&mut self, token: Option<&str>, lifetime_ms: &'static str) {
+        let request = self.accept_login(token).await;
+        let response = ConnectResponse::default()
+            .with_protocol(quish_proto::PROTOCOL)
+            .with_header(
+                HeaderName::from_static(quish_proto::HEADER_LIFETIME_MS),
+                HeaderValue::from_static(lifetime_ms),
+            );
+        self.session = Some(request.accept(response).await.unwrap());
+    }
+
+    async fn drain(&mut self) {
+        self.session.as_mut().unwrap().drain().await.unwrap();
+    }
+
+    async fn channel(&mut self) -> Remote {
+        let Incoming::Stream(stream) = self.accept().await else {
+            panic!("a channel must not log in again")
+        };
+        assert_eq!(Some(stream.session), self.session.as_ref().map(Session::id));
+        Remote::new(stream).await
     }
 
     async fn expect_clean_close(&self) {
         let close = self.transport.closed().await;
         assert!(
             matches!(&close, quinn::ConnectionError::ApplicationClosed(app)
-            if app.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value()),
+            if app.error_code.into_inner() == H3_NO_ERROR),
             "{close:?}"
         );
     }
 }
 
-async fn run_h3(
+async fn run_session(
     transport: Transport,
     host: Arc<Host>,
-    request: Request<()>,
+    url: Url,
     authorization: HeaderValue,
     operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
 ) -> Result<i32> {
-    let driver = Driver::authenticate(transport, &host, request, authorization, None).await?;
+    let driver = Driver::authenticate(transport, &host, url, authorization, None).await?;
     driver.run(operation).await
 }
 
@@ -310,11 +321,6 @@ async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
     let (connection, transport) = tokio::join!(connect, async {
         server.accept().await.unwrap().await.unwrap()
     });
-    let requests = h3::server::builder()
-        .enable_extended_connect(true)
-        .build(h3_quinn::Connection::new(transport.clone()))
-        .await
-        .unwrap();
     (
         Transport {
             endpoint: client,
@@ -323,7 +329,8 @@ async fn pair_with_rotation(rotate: bool) -> (Transport, Arc<Host>, Peer) {
         host,
         Peer {
             transport,
-            requests,
+            http: None,
+            session: None,
             home,
             fingerprint,
         },
@@ -511,7 +518,7 @@ async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certifica
 #[tokio::test]
 async fn changed_pin_after_tls_blocks_connect_before_credentials() {
     timeout(DEADLINE, async {
-        let (transport, host, peer) = pair().await;
+        let (transport, host, mut peer) = pair().await;
         Action::Add {
             host: "localhost:4433".into(),
             sha256: quish_proto::cert_fingerprint(b"approved instead"),
@@ -519,12 +526,18 @@ async fn changed_pin_after_tls_blocks_connect_before_credentials() {
         }
         .apply(&peer.home.path().join("known_hosts"))
         .unwrap();
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             conn.open_channel(&ChannelOpen::RemoteForwardData { conn_ref: 1 })
                 .await?;
             Ok(0)
         });
-        let (result, ()) = tokio::join!(client, peer.expect_clean_close());
+        let server = async {
+            let http = quish_webtransport::Connection::new(peer.transport.clone());
+            // The client may already be gone.
+            peer.http = http.await.ok();
+            peer.expect_clean_close().await;
+        };
+        let (result, ()) = tokio::join!(client, server);
         assert!(
             result
                 .unwrap_err()
@@ -537,26 +550,17 @@ async fn changed_pin_after_tls_blocks_connect_before_credentials() {
 }
 
 #[tokio::test]
-async fn rejected_login_still_joins_the_driver() {
+async fn rejected_login_still_closes_cleanly() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair_with_rotation(true).await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             conn.open_channel(&ChannelOpen::RemoteForwardData { conn_ref: 1 })
                 .await?;
             Ok(0)
         });
         let server = async {
-            let mut stream = peer.accept_login(None).await;
-            stream
-                .send_response(
-                    Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            stream.finish().await.unwrap();
+            let request = peer.accept_login(None).await;
+            request.refuse(unauthorized(None)).await.unwrap();
             peer.expect_clean_close().await;
         };
         let (result, ()) = tokio::join!(client, server);
@@ -568,36 +572,23 @@ async fn rejected_login_still_joins_the_driver() {
 }
 
 #[tokio::test]
-async fn login_with_channel_data_cannot_confirm_a_rotated_pin() {
+async fn login_without_our_protocol_cannot_confirm_a_rotated_pin() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair_with_rotation(true).await;
-        let client = run_h3(transport, host, request(), authorization(), async |_| {
-            panic!("operation started without a clean login FIN")
+        let client = run_session(transport, host, url(), authorization(), async |_| {
+            panic!("operation started on some other WebTransport service")
         });
         let server = async {
-            let mut login = peer.accept_login(None).await;
-            login
-                .send_response(
-                    Response::builder()
-                        .header(quish_proto::HEADER_LIFETIME_MS, "60000")
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            login
-                .send_data(Bytes::from_static(b"not a login"))
-                .await
-                .unwrap();
-            login.finish().await.unwrap();
-            peer.expect_clean_close().await;
+            let request = peer.accept_login(None).await;
+            let _session = request.accept(ConnectResponse::default()).await.unwrap();
+            peer.transport.closed().await
         };
-        let (result, ()) = tokio::join!(client, server);
+        let (result, close) = tokio::join!(client, server);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("application protocol"), "{error}");
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("login response body")
+            matches!(&close, quinn::ConnectionError::ApplicationClosed(app)
+            if app.error_code.into_inner() == quish_webtransport::code::WT_ALPN_ERROR)
         );
         assert!(peer.retire().unwrap_err().to_string().contains("login"));
     })
@@ -606,17 +597,51 @@ async fn login_with_channel_data_cannot_confirm_a_rotated_pin() {
 }
 
 #[tokio::test]
-async fn goaway_wakes_idle_owner_before_quic_close() {
+async fn servers_of_other_versions_are_named_as_such() {
+    timeout(DEADLINE, async {
+        for older in [true, false] {
+            let (transport, host, mut peer) = pair().await;
+            let client = run_session(transport, host, url(), authorization(), async |_| {
+                panic!("operation started without a login")
+            });
+            let server = async {
+                if older {
+                    // Protocol v3: extended CONNECT, but no WebTransport.
+                    let mut control = peer.transport.open_uni().await.unwrap();
+                    control.write_all(&[0, 4, 2, 8, 1]).await.unwrap();
+                    peer.transport.closed().await;
+                } else {
+                    let request = peer.accept_login(None).await;
+                    let status = StatusCode::UPGRADE_REQUIRED;
+                    request.refuse(status).await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(client, server);
+            let error = result.unwrap_err().to_string();
+            let expected = if older {
+                "older quish version"
+            } else {
+                "protocol version (quish/4)"
+            };
+            assert!(error.contains(expected), "{error}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn drain_wakes_idle_owner_before_quic_close() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             conn.admission().expired().await;
             assert!(conn.socket.transport.close_reason().is_none());
             Ok(0)
         });
         let server = async {
             peer.login(None).await;
-            peer.requests.shutdown(0).await.unwrap();
+            peer.drain().await;
             peer.expect_clean_close().await;
         };
         let (result, ()) = tokio::join!(client, server);
@@ -631,7 +656,7 @@ async fn transport_failure_still_interrupts_a_draining_lease() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair().await;
         let server = peer.transport.clone();
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             mux::with_lease(conn, async |shared| {
                 shared.admission().expired().await;
                 server.close(0x102u32.into(), b"server failure");
@@ -642,7 +667,7 @@ async fn transport_failure_still_interrupts_a_draining_lease() {
         });
         let server = async {
             peer.login(None).await;
-            peer.requests.shutdown(0).await.unwrap();
+            peer.drain().await;
         };
         let (result, ()) = tokio::join!(client, server);
         assert_eq!(result.unwrap_err().to_string(), "transport lost");
@@ -652,64 +677,64 @@ async fn transport_failure_still_interrupts_a_draining_lease() {
 }
 
 #[tokio::test]
-async fn goaway_stops_shared_opens_but_drains_a_stalled_unix_reader() {
-    use quish_proto::ChannelMessage;
-
+async fn drain_stops_shared_opens_but_not_a_stalled_unix_reader() {
+    // The server may end the session or the whole connection.
     timeout(DEADLINE, async {
-        let (transport, host, mut peer) = pair().await;
-        let payload = ChannelMessage::Data(vec![42; 32 * 1024]);
-        let status = ChannelMessage::ExitStatus(37);
-        let server = peer.transport.clone();
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            mux::with_lease(conn, async |shared| {
-                let open = ChannelOpen::Exec {
-                    command: "large-output".into(),
-                };
-                let (mut input, mut output, _) = shared.open_channel(&open).await?;
-                input.finish().await?;
-                // Do not drain even the first frame until the owner has
-                // received GOAWAY and notified this lease.
-                shared.admission().expired().await;
-                assert!(shared.open_channel(&open).await.is_err());
-                let code = h3::error::Code::H3_NO_ERROR.value();
-                server.close(quinn::VarInt::from_u64(code)?, b"");
-                assert!(matches!(
-                    conn.socket.transport.closed().await,
-                    quinn::ConnectionError::ApplicationClosed(app)
-                        if app.error_code.into_inner() == code
-                ));
+        for end_session in [false, true] {
+            let (transport, host, mut peer) = pair().await;
+            let (ending, ended) = tokio::sync::oneshot::channel();
+            let payload = ChannelMessage::Data(vec![42; 32 * 1024]);
+            let status = ChannelMessage::ExitStatus(37);
+            let server = peer.transport.clone();
+            let client = run_session(transport, host, url(), authorization(), async |conn| {
+                mux::with_lease(conn, async |shared| {
+                    let open = ChannelOpen::Exec {
+                        command: "large-output".into(),
+                    };
+                    let (mut input, mut output) = shared.open_channel(&open).await?;
+                    input.finish().await?;
+                    // Do not drain even the first frame until the owner has
+                    // received the drain and notified this lease.
+                    shared.admission().expired().await;
+                    assert!(shared.open_channel(&open).await.is_err());
+                    if end_session {
+                        ending.send(()).unwrap();
+                    } else {
+                        server.close(quinn::VarInt::from_u64(H3_NO_ERROR)?, b"");
+                    }
+                    conn.socket.transport.closed().await;
+                    assert!(conn.connection.close_reason().unwrap().is_clean());
+                    for _ in 0..16 {
+                        assert_eq!(output.next().await?.as_ref(), Some(&payload));
+                    }
+                    assert_eq!(output.next().await?.as_ref(), Some(&status));
+                    assert_eq!(output.next().await?, None);
+                    Ok(())
+                })
+                .await?;
+                Ok(0)
+            });
+            let server = async {
+                peer.login(None).await;
+                let mut stream = peer.channel().await;
+                assert!(stream.frame().await.unwrap().is_none());
                 for _ in 0..16 {
-                    assert_eq!(output.next().await?.as_ref(), Some(&payload));
+                    stream.reply(&payload).await;
                 }
-                assert_eq!(output.next().await?.as_ref(), Some(&status));
-                assert_eq!(output.next().await?, None);
-                Ok(())
-            })
-            .await?;
-            Ok(0)
-        });
-        let server = async {
-            peer.login(None).await;
-            let mut stream = peer.channel().await;
-            stream.send_response(Response::new(())).await.unwrap();
-            assert!(stream.recv_data().await.unwrap().is_some());
-            assert!(stream.recv_data().await.unwrap().is_none());
-            let frame = Bytes::from(quish_proto::encode(&payload).unwrap());
-            for _ in 0..16 {
-                stream.send_data(frame.clone()).await.unwrap();
-            }
-            stream
-                .send_data(Bytes::from(quish_proto::encode(&status).unwrap()))
-                .await
-                .unwrap();
-            stream.finish().await.unwrap();
-            // Require acknowledgement of the queued response before sending
-            // GOAWAY so the test closes over buffered, not in-flight, data.
-            peer.transport.set_send_window(1);
-            peer.requests.shutdown(0).await.unwrap();
-        };
-        let (result, ()) = tokio::join!(client, server);
-        assert_eq!(result.unwrap(), 0);
+                stream.reply(&status).await;
+                stream.send.finish().unwrap();
+                // Require acknowledgement of the queued response before sending
+                // the drain so the test closes over buffered, not in-flight, data.
+                peer.transport.set_send_window(1);
+                peer.drain().await;
+                if end_session {
+                    ended.await.unwrap();
+                    peer.session = None;
+                }
+            };
+            let (result, ()) = tokio::join!(client, server);
+            assert_eq!(result.unwrap(), 0);
+        }
     })
     .await
     .unwrap();
@@ -719,7 +744,7 @@ async fn goaway_stops_shared_opens_but_drains_a_stalled_unix_reader() {
 async fn advertised_expiry_blocks_opens_even_if_transport_stays_up() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             conn.open_channel(&ChannelOpen::Exec {
                 command: "id".into(),
             })
@@ -727,17 +752,7 @@ async fn advertised_expiry_blocks_opens_even_if_transport_stays_up() {
             Ok(0)
         });
         let server = async {
-            let mut login = peer.accept_login(None).await;
-            login
-                .send_response(
-                    Response::builder()
-                        .header(quish_proto::HEADER_LIFETIME_MS, "0")
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            login.finish().await.unwrap();
+            peer.login_for(None, "0").await;
             peer.expect_clean_close().await;
         };
         let (result, ()) = tokio::join!(client, server);
@@ -748,41 +763,43 @@ async fn advertised_expiry_blocks_opens_even_if_transport_stays_up() {
 }
 
 #[tokio::test]
-async fn a_channel_challenge_cannot_trigger_another_login() {
+async fn a_denied_channel_reports_the_refusal_without_another_login() {
     timeout(DEADLINE, async {
-        let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
-            conn.open_channel(&ChannelOpen::Exec {
-                command: "id".into(),
-            })
-            .await?;
-            Ok(0)
-        });
-        let server = async {
-            peer.login(None).await;
-            let challenge = quish_proto::Challenge {
-                token: "unexpected".into(),
-                prompts: vec![],
+        for relayed in [false, true] {
+            let (transport, host, mut peer) = pair().await;
+            async fn operation(conn: &impl Connection) -> Result<()> {
+                let open = ChannelOpen::Exec {
+                    command: "id".into(),
+                };
+                let (_writer, mut reader) = conn.open_channel(&open).await?;
+                let error = reader.next().await.unwrap_err();
+                assert!(!error.is::<quish_client::LoginExpired>(), "{error:#}");
+                assert!(!conn.admission().is_expired());
+                Err(error)
+            }
+            let client = run_session(transport, host, url(), authorization(), async |conn| {
+                if relayed {
+                    mux::with_lease(conn, async |shared| operation(shared).await).await?;
+                } else {
+                    operation(conn).await?;
+                }
+                Ok(0)
+            });
+            let server = async {
+                peer.login(None).await;
+                let mut channel = peer.channel().await;
+                channel.send.reset(ResetCode::Denied.into());
+                peer.expect_clean_close().await;
             };
-            let mut channel = peer.channel().await;
-            channel
-                .send_response(
-                    Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .header(
-                            quish_proto::HEADER_CHALLENGE,
-                            quish_proto::encode_challenge(&challenge),
-                        )
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            channel.finish().await.unwrap();
-            peer.expect_clean_close().await;
-        };
-        let (result, ()) = tokio::join!(client, server);
-        assert!(result.unwrap_err().to_string().contains("HTTP 401"));
+            let (result, ()) = tokio::join!(client, server);
+            let error = result.unwrap_err().to_string();
+            let expected = if relayed {
+                "reset"
+            } else {
+                "refused the channel"
+            };
+            assert!(error.contains(expected), "{error}");
+        }
     })
     .await
     .unwrap();
@@ -792,13 +809,13 @@ async fn a_channel_challenge_cannot_trigger_another_login() {
 async fn cancellation_while_waiting_for_connect_releases_the_transport() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             conn.open_channel(&ChannelOpen::RemoteForwardData { conn_ref: 2 })
                 .await?;
             Ok(0)
         });
         let _pending = tokio::select! {
-            result = client => panic!("CONNECT completed without a response: {result:?}"),
+            result = client => panic!("login completed without a response: {result:?}"),
             stream = peer.accept_login(None) => stream,
         };
         assert!(matches!(
@@ -815,9 +832,9 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
     timeout(DEADLINE, async {
         let (transport, host, mut peer) = pair_with_rotation(true).await;
         assert!(peer.retire().unwrap_err().to_string().contains("login"));
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             let channel = async |conn_ref| {
-                let (mut writer, mut recv, _) = conn
+                let (mut writer, mut recv) = conn
                     .open_channel(&ChannelOpen::RemoteForwardData { conn_ref })
                     .await?;
                 writer.finish().await?;
@@ -832,40 +849,21 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
                 token: "one-round".into(),
                 prompts: vec![],
             };
-            let mut initial = peer.accept_login(None).await;
-            initial
-                .send_response(
-                    Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .header(
-                            quish_proto::HEADER_CHALLENGE,
-                            quish_proto::encode_challenge(&challenge),
-                        )
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            initial.finish().await.unwrap();
+            let initial = peer.accept_login(None).await;
+            let response = unauthorized(Some(&challenge));
+            initial.refuse(response).await.unwrap();
             peer.login(Some(&challenge.token)).await;
 
-            // Neither channel CONNECT gets a reply until both are in flight.
+            // Neither channel gets a reply until both are in flight.
             let streams = [peer.channel().await, peer.channel().await];
             let mut refs = vec![];
             for mut stream in streams {
-                stream.send_response(Response::new(())).await.unwrap();
-                let mut decoder = quish_proto::FrameDecoder::default();
-                while let Some(data) = stream.recv_data().await.unwrap() {
-                    decoder.feed(data);
-                }
-                let body = decoder.next_frame().unwrap().unwrap();
-                let ChannelOpen::RemoteForwardData { conn_ref } =
-                    quish_proto::decode(&body).unwrap()
-                else {
+                assert!(stream.frame().await.unwrap().is_none());
+                let ChannelOpen::RemoteForwardData { conn_ref } = stream.open else {
                     panic!("wrong channel")
                 };
                 refs.push(conn_ref);
-                stream.finish().await.unwrap();
+                stream.send.finish().unwrap();
             }
             refs.sort_unstable();
             assert_eq!(refs, [11, 22]);
@@ -879,31 +877,13 @@ async fn concurrent_channels_share_one_driver_and_close_after_both_finish() {
     .unwrap();
 }
 
-async fn refuse_after_connect(stream: &mut RequestStream) {
-    stream.send_response(Response::new(())).await.unwrap();
-    assert!(stream.recv_data().await.unwrap().is_some());
-    send_expiry(stream).await;
-}
-
-async fn send_expiry(
-    stream: &mut h3::server::RequestStream<impl h3::quic::SendStream<Bytes>, Bytes>,
-) {
-    let mut trailers = http::HeaderMap::new();
-    trailers.insert(
-        quish_proto::HEADER_ADMISSION,
-        HeaderValue::from_static(quish_proto::ADMISSION_EXPIRED),
-    );
-    stream.send_trailers(trailers).await.unwrap();
-    stream.finish().await.unwrap();
-}
-
 #[tokio::test]
-async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
+async fn expiry_is_a_refusal_not_an_ambiguous_reset() {
     async fn operation(conn: &impl Connection) -> Result<()> {
         let open = ChannelOpen::Exec {
             command: "true".into(),
         };
-        let (_writer, mut reader, _) = conn.open_channel(&open).await?;
+        let (_writer, mut reader) = conn.open_channel(&open).await?;
         let err = reader.next().await.unwrap_err();
         assert!(err.is::<quish_client::LoginExpired>(), "{err:#}");
         Ok(())
@@ -912,7 +892,7 @@ async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
     timeout(DEADLINE, async {
         for relayed in [false, true] {
             let (socket, host, mut peer) = pair().await;
-            let client = run_h3(socket, host, request(), authorization(), async |conn| {
+            let client = run_session(socket, host, url(), authorization(), async |conn| {
                 if relayed {
                     mux::with_lease(conn, async |shared| operation(shared).await).await?;
                 } else {
@@ -924,7 +904,7 @@ async fn admission_trailer_is_a_refusal_not_an_ambiguous_reset() {
             let server = async {
                 peer.login(None).await;
                 let mut stream = peer.channel().await;
-                refuse_after_connect(&mut stream).await;
+                stream.send.reset(ResetCode::Expired.into());
                 peer.expect_clean_close().await;
             };
             let (result, ()) = tokio::join!(client, server);
@@ -956,7 +936,7 @@ async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() 
         for status in [Some(7), Some(0), None] {
             for (relayed, stopped) in [(false, false), (false, true), (true, false), (true, true)] {
                 let (socket, host, mut peer) = pair().await;
-                let client = run_h3(socket, host, request(), authorization(), async |conn| {
+                let client = run_session(socket, host, url(), authorization(), async |conn| {
                     let result = upload(conn, relayed).await;
                     match status {
                         Some(7) => assert_eq!(result.unwrap(), 7),
@@ -970,27 +950,16 @@ async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() 
                 });
                 let server = async {
                     peer.login(None).await;
-                    let mut stream = peer.channel().await;
-                    stream
-                        .send_response(
-                            Response::builder()
-                                .header(quish_proto::HEADER_CAPABILITIES, "upload-end")
-                                .body(())
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    assert!(stream.recv_data().await.unwrap().is_some());
-                    let (mut stream, input) = stream.split();
-                    let _input = (!stopped).then_some(input);
+                    let Remote { mut send, recv, .. } = peer.channel().await;
+                    let _input = (!stopped).then_some(recv);
                     while stopped && peer.transport.stats().frame_rx.reset_stream == 0 {
                         tokio::task::yield_now().await;
                     }
                     if let Some(code) = status {
                         let frame = quish_proto::encode(&ChannelMessage::ExitStatus(code));
-                        stream.send_data(frame.unwrap().into()).await.unwrap();
+                        send.send(frame.unwrap().into()).await.unwrap();
                     }
-                    stream.finish().await.unwrap();
+                    send.finish().unwrap();
                     // The burst of data can overflow the socket buffer, which
                     // may also lose the client's close. Do not wait for it.
                     std::future::pending::<()>().await;
@@ -1007,11 +976,11 @@ async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() 
 }
 
 #[tokio::test]
-async fn stopped_upload_waits_for_a_delayed_admission_trailer() {
+async fn stopped_upload_waits_for_a_delayed_refusal() {
     timeout(DEADLINE, async {
         for relayed in [false, true] {
             let (socket, host, mut peer) = pair().await;
-            let client = run_h3(socket, host, request(), authorization(), async |conn| {
+            let client = run_session(socket, host, url(), authorization(), async |conn| {
                 let error = upload(conn, relayed).await.unwrap_err();
                 assert!(error.is::<quish_client::LoginExpired>(), "{error:#}");
                 assert!(conn.admission().is_expired());
@@ -1019,27 +988,15 @@ async fn stopped_upload_waits_for_a_delayed_admission_trailer() {
             });
             let server = async {
                 peer.login(None).await;
-                let mut stream = peer.channel().await;
-                stream
-                    .send_response(
-                        Response::builder()
-                            .header(quish_proto::HEADER_CAPABILITIES, "upload-end")
-                            .body(())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert!(stream.recv_data().await.unwrap().is_some());
-                // Drop the receive half to send STOP_SENDING even if h3-quinn
-                // has moved the underlying stream into a pending read.
-                let (mut stream, input) = stream.split();
-                drop(input);
-                // Don't release the refusal until the failed request writer has
-                // reset its half. The response cannot win the initial race.
+                // Dropping the receive half sends STOP_SENDING.
+                let Remote { mut send, recv, .. } = peer.channel().await;
+                drop(recv);
+                // Don't release the refusal until the failed writer has reset its
+                // half. The refusal cannot win the initial race.
                 while peer.transport.stats().frame_rx.reset_stream == 0 {
                     tokio::task::yield_now().await;
                 }
-                send_expiry(&mut stream).await;
+                send.reset(ResetCode::Expired.into());
                 peer.expect_clean_close().await;
             };
             let (result, ()) = tokio::join!(client, server);
@@ -1052,8 +1009,6 @@ async fn stopped_upload_waits_for_a_delayed_admission_trailer() {
 
 #[tokio::test]
 async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
-    use quish_proto::ChannelMessage;
-
     timeout(DEADLINE, async {
         for relayed in [false, true] {
             let (socket, host, mut peer) = pair().await;
@@ -1061,9 +1016,8 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                 let open = ChannelOpen::Exec {
                     command: "cat".into(),
                 };
-                let (mut abandoned, first, _) = conn.open_channel(&open).await?;
-                let (mut sibling, mut output, caps) = conn.open_channel(&open).await?;
-                assert!(caps.exec_stdin_eof);
+                let (mut abandoned, first) = conn.open_channel(&open).await?;
+                let (mut sibling, mut output) = conn.open_channel(&open).await?;
                 sibling.send(&ChannelMessage::StdinEof).await?;
                 assert_eq!(output.next().await?, Some(ChannelMessage::Data(vec![42])));
                 abandoned.cancel();
@@ -1074,13 +1028,13 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                 sibling.finish().await?;
                 assert_eq!(output.next().await?, Some(ChannelMessage::ExitStatus(37)));
                 assert!(output.next().await?.is_none());
-                let (mut last, mut response, _) = conn.open_channel(&open).await?;
+                let (mut last, mut response) = conn.open_channel(&open).await?;
                 last.finish().await?;
                 assert!(response.next().await?.is_none());
                 Ok(())
             }
             let client = async {
-                let driver = Driver::authenticate(socket, &host, request(), authorization(), None)
+                let driver = Driver::authenticate(socket, &host, url(), authorization(), None)
                     .await
                     .unwrap();
                 let direct = driver.channels();
@@ -1091,59 +1045,34 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                 } else {
                     operations(direct).await.unwrap();
                 }
-                driver.shutdown().await.unwrap();
+                driver.shutdown().unwrap();
             };
             let server = async {
                 peer.login(None).await;
-                let accept = async |peer: &mut Peer| {
-                    let mut stream = peer.channel().await;
-                    stream
-                        .send_response(
-                            Response::builder()
-                                .header(quish_proto::HEADER_CAPABILITIES, "exec-stdin-eof")
-                                .body(())
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    assert!(stream.recv_data().await.unwrap().is_some());
-                    stream
-                };
-                let mut first = accept(&mut peer).await;
-                let mut sibling = accept(&mut peer).await;
-                let frame = |msg| Bytes::from(quish_proto::encode(&msg).unwrap());
-                let mut decoder = quish_proto::FrameDecoder::default();
+                let mut first = peer.channel().await;
+                let mut sibling = peer.channel().await;
                 for msg in [
                     ChannelMessage::StdinEof,
                     ChannelMessage::Signal(quish_proto::Signal::Int),
                 ] {
-                    let body = loop {
-                        if let Some(body) = decoder.next_frame().unwrap() {
-                            break body;
-                        }
-                        decoder.feed(sibling.recv_data().await.unwrap().unwrap());
-                    };
+                    let body = sibling.frame().await.unwrap().unwrap();
                     assert_eq!(quish_proto::decode::<ChannelMessage>(&body).unwrap(), msg);
                     if matches!(msg, ChannelMessage::StdinEof) {
-                        sibling
-                            .send_data(frame(ChannelMessage::Data(vec![42])))
-                            .await
-                            .unwrap();
+                        sibling.reply(&ChannelMessage::Data(vec![42])).await;
+                        let cancelled = ResetCode::Cancelled as u32;
                         assert!(
-                            first.recv_data().await.is_err(),
+                            matches!(first.frame().await, Err(StreamError::Reset(Some(c)))
+                                if c == cancelled),
                             "cancellation must reset, not FIN"
                         );
                     }
                 }
-                assert!(sibling.recv_data().await.unwrap().is_none());
-                sibling
-                    .send_data(frame(ChannelMessage::ExitStatus(37)))
-                    .await
-                    .unwrap();
-                sibling.finish().await.unwrap();
-                let mut last = accept(&mut peer).await;
-                assert!(last.recv_data().await.unwrap().is_none());
-                last.finish().await.unwrap();
+                assert!(sibling.frame().await.unwrap().is_none());
+                sibling.reply(&ChannelMessage::ExitStatus(37)).await;
+                sibling.send.finish().unwrap();
+                let mut last = peer.channel().await;
+                assert!(last.frame().await.unwrap().is_none());
+                last.send.finish().unwrap();
                 peer.expect_clean_close().await;
             };
             tokio::join!(client, server);
@@ -1171,30 +1100,26 @@ fn remote_forwards<const N: usize>(
 }
 
 #[tokio::test]
-async fn failed_remote_listener_cancels_pending_data_connect_before_join() {
+async fn failed_remote_listener_cancels_pending_data_channel() {
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
     timeout(DEADLINE, async {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let forwards = remote_forwards([8000], &target);
         let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             forward::run(conn, forwards).await
         });
         let server = async {
             peer.login(None).await;
             let mut control = peer.channel().await;
-            control.send_response(Response::new(())).await.unwrap();
             let accepted = quish_proto::AcceptedSignal { conn_ref: 3 };
-            control
-                .send_data(Bytes::from(quish_proto::encode(&accepted).unwrap()))
-                .await
-                .unwrap();
+            control.reply(&accepted).await;
             let (mut tcp, _) = target.accept().await.unwrap();
-            // The data CONNECT is unanswered. A detached bridge would hold a
-            // request clone and this TCP socket while waiting indefinitely.
+            // The data channel is unanswered. A detached bridge would hold
+            // this TCP socket while waiting indefinitely.
             let _pending = peer.channel().await;
-            control.finish().await.unwrap();
+            control.send.finish().unwrap();
             assert_eq!(tcp.read(&mut [0]).await.unwrap(), 0);
             peer.expect_clean_close().await;
         };
@@ -1220,7 +1145,7 @@ async fn saturated_forward_releases_listener_before_bridges_drain() {
         let (full, saturated) = tokio::sync::oneshot::channel();
         let (released, drain) = tokio::sync::oneshot::channel();
         let (finished, drained) = tokio::sync::oneshot::channel();
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             let serving = forward::accept_loop(conn, listener, spec);
             tokio::pin!(serving);
             tokio::select! {
@@ -1240,17 +1165,15 @@ async fn saturated_forward_releases_listener_before_bridges_drain() {
             let mut active = Vec::new();
             for _ in 0..16 {
                 let tcp = TcpStream::connect(addr).await.unwrap();
-                let mut stream = peer.channel().await;
-                stream.send_response(Response::new(())).await.unwrap();
-                assert!(stream.recv_data().await.unwrap().is_some());
+                let stream = peer.channel().await;
                 active.push((tcp, stream));
             }
             full.send(()).unwrap();
             drain.await.unwrap();
             for (tcp, mut stream) in active {
                 drop(tcp);
-                stream.finish().await.unwrap();
-                while stream.recv_data().await.unwrap().is_some() {}
+                stream.send.finish().unwrap();
+                while stream.frame().await.unwrap().is_some() {}
             }
             finished.send(()).unwrap();
             peer.expect_clean_close().await;
@@ -1273,43 +1196,27 @@ async fn expired_forward_admission_drains_an_already_open_bridge() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let forwards = remote_forwards([8000], &target);
         let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             forward::run(conn, forwards).await
         });
         let server = async {
             peer.login(None).await;
             let mut control = peer.channel().await;
-            control.send_response(Response::new(())).await.unwrap();
-            let accepted = |conn_ref| {
-                Bytes::from(quish_proto::encode(&quish_proto::AcceptedSignal { conn_ref }).unwrap())
-            };
-            control.send_data(accepted(1)).await.unwrap();
+            let accepted = |conn_ref| quish_proto::AcceptedSignal { conn_ref };
+            control.reply(&accepted(1)).await;
             let (mut active, _) = target.accept().await.unwrap();
             let mut data = peer.channel().await;
-            data.send_response(Response::new(())).await.unwrap();
-            assert!(data.recv_data().await.unwrap().is_some());
 
-            control.send_data(accepted(2)).await.unwrap();
+            control.reply(&accepted(2)).await;
             let (mut rejected, _) = target.accept().await.unwrap();
             let mut denied = peer.channel().await;
-            denied
-                .send_response(
-                    Response::builder()
-                        .status(StatusCode::GONE)
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            denied.finish().await.unwrap();
+            denied.send.reset(ResetCode::Expired.into());
             assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
 
             // The first stream can still deliver data and finish normally.
             let payload = quish_proto::ChannelMessage::Data(b"tail".to_vec());
-            data.send_data(Bytes::from(quish_proto::encode(&payload).unwrap()))
-                .await
-                .unwrap();
-            data.finish().await.unwrap();
+            data.reply(&payload).await;
+            data.send.finish().unwrap();
             let mut received = Vec::new();
             active.read_to_end(&mut received).await.unwrap();
             assert_eq!(received, b"tail");
@@ -1324,7 +1231,7 @@ async fn expired_forward_admission_drains_an_already_open_bridge() {
 }
 
 #[tokio::test]
-async fn expired_listener_trailer_drains_a_sibling_bridge() {
+async fn expired_listener_drains_a_sibling_bridge() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1334,33 +1241,24 @@ async fn expired_listener_trailer_drains_a_sibling_bridge() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let forwards = remote_forwards([8000, 8001], &target);
         let (transport, host, mut peer) = pair().await;
-        let client = run_h3(transport, host, request(), authorization(), async |conn| {
+        let client = run_session(transport, host, url(), authorization(), async |conn| {
             forward::run(conn, forwards).await
         });
         let server = async {
             peer.login(None).await;
             let mut control = peer.channel().await;
             let mut denied = peer.channel().await;
-            control.send_response(Response::new(())).await.unwrap();
-            assert!(control.recv_data().await.unwrap().is_some());
             let accepted = quish_proto::AcceptedSignal { conn_ref: 1 };
-            control
-                .send_data(Bytes::from(quish_proto::encode(&accepted).unwrap()))
-                .await
-                .unwrap();
+            control.reply(&accepted).await;
             let (mut active, _) = target.accept().await.unwrap();
             let mut data = peer.channel().await;
-            data.send_response(Response::new(())).await.unwrap();
-            assert!(data.recv_data().await.unwrap().is_some());
 
-            refuse_after_connect(&mut denied).await;
+            denied.send.reset(ResetCode::Expired.into());
             // Wait for the first listener to release its port before sending the tail.
-            assert!(control.recv_data().await.is_err());
+            assert!(control.frame().await.is_err());
             let payload = quish_proto::ChannelMessage::Data(b"tail".to_vec());
-            data.send_data(Bytes::from(quish_proto::encode(&payload).unwrap()))
-                .await
-                .unwrap();
-            data.finish().await.unwrap();
+            data.reply(&payload).await;
+            data.send.finish().unwrap();
             let mut received = Vec::new();
             active.read_to_end(&mut received).await.unwrap();
             assert_eq!(received, b"tail");
@@ -1380,7 +1278,7 @@ async fn operation_error_takes_precedence_over_a_failing_driver() {
         for fail_operation in [false, true] {
             let (transport, host, mut peer) = pair().await;
             let server = peer.transport.clone();
-            let client = run_h3(transport, host, request(), authorization(), async |conn| {
+            let client = run_session(transport, host, url(), authorization(), async |conn| {
                 server.close(0x102u32.into(), b"server failure");
                 conn.closed().await;
                 if fail_operation {

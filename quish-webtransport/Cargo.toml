@@ -1,0 +1,25 @@
+[package]
+name = "quish-webtransport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "One WebTransport over HTTP/3 session per QUIC connection, for quish"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+http = "1.6.0"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "io-util", "macros"] }
+url = "2.5.9"
+web-transport-proto = "0.8.1"
+
+[dev-dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio = { version = "1.54.2", features = ["macros", "time", "rt-multi-thread"] }

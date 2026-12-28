@@ -77,10 +77,9 @@ impl FileConfig {
 
 /// Refuse a secret path that no request can match.
 pub fn check_path(path: &str) -> Result<()> {
-    let matches = path.starts_with('/')
-        && path
-            .parse::<http::uri::PathAndQuery>()
-            .is_ok_and(|parsed| parsed.as_str() == path && parsed.query().is_none());
+    // Requests arrive normalized, for example without `..`.
+    let matches = quish_webtransport::Url::parse(&format!("https://host{path}"))
+        .is_ok_and(|url| url.path() == path);
     anyhow::ensure!(
         matches,
         "path {path:?} must start with '/' and be a plain URL path"
@@ -140,7 +139,17 @@ mod tests {
         for path in ["/", "/quish", "/a/b-c_~", "/caf%C3%A9"] {
             check_path(path).unwrap();
         }
-        for path in ["", "quish", "/a?b", "/a#b", "/a b", "https://host/a", "*"] {
+        for path in [
+            "",
+            "quish",
+            "/a?b",
+            "/a#b",
+            "/a b",
+            "https://host/a",
+            "*",
+            "/a/../b",
+            "/é",
+        ] {
             assert!(check_path(path).is_err(), "{path}");
         }
     }

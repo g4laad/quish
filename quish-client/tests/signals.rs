@@ -10,8 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Server, accept_login, channel, private_home, requests, serve};
+use common::{Server, accept_login, channel, private_home, serve};
 use quish_proto::ChannelMessage;
+use quish_webtransport::Connection;
 use rustix::process::{Pid, Signal, kill_process};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -24,11 +25,11 @@ fn stalling_server() -> (Server, mpsc::Receiver<quinn::ConnectionError>) {
         let tx = tx.clone();
         async move {
             let connection = incoming.await?;
-            let mut requests = requests(connection.clone()).await?;
-            accept_login(&mut requests).await?;
-            let mut stream = channel(&mut requests).await?;
+            let http = Connection::new(connection.clone()).await?;
+            let _session = accept_login(&http).await?;
+            let mut stream = channel(&http).await?;
             let data = quish_proto::encode(&ChannelMessage::Data(b"partial".to_vec()))?;
-            stream.send_data(data.into()).await?;
+            stream.send.send(data.into()).await?;
             tx.send(connection.closed().await)?;
             Ok(())
         }
@@ -132,12 +133,12 @@ fn ended_command_closes_the_connection() {
 #[test]
 fn full_output_pipe_does_not_keep_the_client_running() {
     let server = serve(|_, incoming| async move {
-        let mut requests = requests(incoming.await?).await?;
-        accept_login(&mut requests).await?;
-        let mut stream = channel(&mut requests).await?;
+        let http = Connection::new(incoming.await?).await?;
+        let _session = accept_login(&http).await?;
+        let mut stream = channel(&http).await?;
         let data = quish_proto::encode(&ChannelMessage::Data(vec![0; 32 * 1024]))?;
         loop {
-            stream.send_data(data.clone().into()).await?;
+            stream.send.send(data.clone().into()).await?;
         }
     });
     let home = private_home();

@@ -1,4 +1,4 @@
-//! The worker: unprivileged, chrooted child. Terminates QUIC/H3/TLS and does all
+//! The worker: unprivileged, chrooted child. Terminates QUIC/TLS/HTTP/3 and does all
 //! untrusted parsing. It never holds the host key (signs via the monitor proxy)
 //! and never spawns sessions itself — it RPCs the monitor and pumps the returned
 //! fds. The monitor owns login identities and authorizes each channel.
@@ -24,7 +24,7 @@ use crate::ipc::{self, Grant, Request, Response};
 use crate::signproxy::ProxySigningKey;
 
 /// `--internal-worker` entry. Connects to the monitor, drops privileges, then
-/// serves QUIC/H3.
+/// serves QUIC and HTTP/3.
 pub fn run() -> Result<()> {
     let ctrl_path = ipc::env(ipc::ENV_CTRL_PATH)?;
     let sign_path = ipc::env(ipc::ENV_SIGN_PATH)?;
@@ -66,7 +66,7 @@ pub fn run() -> Result<()> {
         crate::privdrop::drop_to_worker(&chroot_dir, &worker_user)?;
         info!(user = %worker_user, "worker privilege-dropped");
 
-        // Cap the worker's blast radius: an exploit in the untrusted QUIC/TLS/H3
+        // Cap the worker's blast radius: an exploit in the untrusted QUIC/TLS/HTTP/3
         // parsing can now only call the ~50 syscalls the worker legitimately
         // makes; anything else kills the process. Enforcing by default; the
         // monitor sets QUISH_NO_SECCOMP=true only when the operator passes
@@ -108,7 +108,7 @@ pub fn run() -> Result<()> {
     })
 }
 
-/// A channel CONNECT succeeded but admission expired before the helper spawn.
+/// The channel was admitted, but the login expired before the helper spawn.
 #[derive(Debug)]
 pub(crate) struct Expired;
 
