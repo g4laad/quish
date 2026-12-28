@@ -1,3 +1,9 @@
+## Changes since 0.3.0
+
+0.3.1 works with 0.3.0, so clients and servers can be upgraded in any order. Everything below applies when you come from 0.2.0 or older.
+
+- **The server no longer keeps finished connections until its idle timeout.** This happened when an upload failed early or a command did not read all its input. Those connections counted towards the limit for the client's address. Upgrade the clients to fix it.
+
 ## Coordinated QUIC upgrade required
 
 Upgrade clients and servers together. Both endpoints must speak application protocol v4, which carries each login and its channels in one standard WebTransport session. Protocol v3 and older peers are incompatible: an older client reports that the server rejected its protocol version, and a new client says that the server may run an older version. End shared logins of the old client first with `quish control stop`; the new client cannot manage them. Classical-only peers fail during TLS setup before login. There is no downgrade, resumption or 0-RTT. This is **hybrid X25519MLKEM768 key exchange with classical host authentication**, not end-to-end post-quantum authentication.
