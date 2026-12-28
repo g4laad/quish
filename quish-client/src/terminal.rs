@@ -93,6 +93,11 @@ const SIGNAL_WATCH: Duration = Duration::from_secs(2);
 pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
     let (writer, recv) = interruptible(conn.open_channel(&open)).await?;
     let interactive = matches!(open, ChannelOpen::Shell { .. });
+    if !interactive {
+        // These go to the remote command, even if we were started ignoring them.
+        signals::catch(signals::INT)?;
+        signals::catch(signals::QUIT)?;
+    }
     let _raw = interactive.then(RawMode::enable);
 
     // Dropping the set aborts the receive task on local errors or cancellation.
@@ -107,7 +112,7 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         winch: interactive
             .then(|| signal(SignalKind::window_change()).context("SIGWINCH handler"))
             .transpose()?,
-        interrupts: (!interactive).then(Interrupts::new).transpose()?,
+        interrupts: !interactive,
     };
     tokio::select! {
         biased;
@@ -208,28 +213,14 @@ fn gather(
 }
 
 /// Ctrl-C and Ctrl-\ outside raw mode, where the terminal turns them into signals.
-struct Interrupts {
-    int: tokio::signal::unix::Signal,
-    quit: tokio::signal::unix::Signal,
-}
-
-impl Interrupts {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            int: signal(SignalKind::interrupt()).context("SIGINT handler")?,
-            quit: signal(SignalKind::quit()).context("SIGQUIT handler")?,
-        })
+/// Never resolves for a shell, which keeps the bytes in its stream.
+async fn interrupt(enabled: bool) -> Signal {
+    if !enabled {
+        return std::future::pending().await;
     }
-}
-
-/// Never resolves without handlers, so a shell keeps the bytes in its stream.
-async fn interrupt(interrupts: &mut Option<Interrupts>) -> Signal {
-    match interrupts {
-        Some(interrupts) => tokio::select! {
-            _ = interrupts.int.recv() => Signal::Int,
-            _ = interrupts.quit.recv() => Signal::Quit,
-        },
-        None => std::future::pending().await,
+    match signals::next(&[signals::INT, signals::QUIT]).await {
+        signals::QUIT => Signal::Quit,
+        _ => Signal::Int,
     }
 }
 
@@ -260,7 +251,7 @@ struct Input<'a> {
     stalled: &'a Notify,
     stdin: Option<Stdin>,
     winch: Option<tokio::signal::unix::Signal>,
-    interrupts: Option<Interrupts>,
+    interrupts: bool,
 }
 
 impl Input<'_> {
@@ -279,7 +270,7 @@ impl Input<'_> {
             } else {
                 tokio::select! {
                     biased;
-                    signal = interrupt(&mut self.interrupts) => {
+                    signal = interrupt(self.interrupts) => {
                         queued = Some((signal, Instant::now() + SIGNAL_GRACE));
                         continue;
                     }
@@ -300,7 +291,7 @@ impl Input<'_> {
                             self.stdin = None;
                             // PTYs have no directional EOF. Keep the stream open
                             // for resize and RESET after redirected stdin ends.
-                            if self.interrupts.is_none() {
+                            if !self.interrupts {
                                 continue;
                             }
                             ChannelMessage::StdinEof
@@ -316,7 +307,7 @@ impl Input<'_> {
                 tokio::select! {
                     biased;
                     sent = &mut send => break sent,
-                    signal = interrupt(&mut self.interrupts) => {
+                    signal = interrupt(self.interrupts) => {
                         queued.get_or_insert((signal, Instant::now() + SIGNAL_GRACE));
                     }
                     () = expired(due) => {
@@ -341,7 +332,7 @@ impl Input<'_> {
                 expired(queued).await;
                 signal
             }
-            None => interrupt(&mut self.interrupts).await,
+            None => interrupt(self.interrupts).await,
         };
         Err(hang_up(signal))
     }
