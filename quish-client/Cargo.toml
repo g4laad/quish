@@ -52,13 +52,13 @@ quish-auth = { version = "0.3.1", path = "../quish-auth", default-features = fal
 quish-proto = { version = "0.3.1", path = "../quish-proto" }
 quish-tls = { version = "0.1.0", path = "../quish-tls" }
 quish-webtransport = { version = "0.1.0", path = "../quish-webtransport" }
-rustix = { version = "1.1.6", features = ["termios", "stdio", "fs", "process", "net", "rand", "event"] }
+rustix = { version = "1.1.7", features = ["termios", "stdio", "fs", "process", "net", "rand", "event"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = "1.16.0"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "signal"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "signal"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
@@ -71,4 +71,4 @@ workspace = true
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["async-await"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
-rustix = { version = "1.1.6", features = ["pty"] }
+rustix = { version = "1.1.7", features = ["pty"] }

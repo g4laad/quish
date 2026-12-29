@@ -7,14 +7,14 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 base32 = "0.5.1"
 base64 = "0.23.1"
 ed25519-dalek = "3"
 getrandom = { version = "0.4.4", features = ["std"] }
 hmac = "0.13.0"
 jsonwebtoken = { version = "12", default-features = false }
-libc = "0.2.191"
+libc = "0.2.192"
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 pam-client = { version = "0.5.0", optional = true, default-features = false }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
@@ -23,9 +23,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
-ssh-key = { version = "0.7.0", features = ["alloc", "ed25519", "getrandom", "mldsa44-ed25519", "p384", "rand_core", "std"], default-features = false }
-thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["rt", "time", "macros"] }
+ssh-key = { version = "0.7.1", features = ["alloc", "ed25519", "getrandom", "mldsa44-ed25519", "p384", "rand_core", "std"], default-features = false }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["rt", "time", "macros"] }
 tracing = "0.1.45"
 zeroize = "1.9.2"
 
@@ -39,4 +39,4 @@ default = []
 pam = ["dep:pam-client"]
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["test-util", "macros", "rt"] }
+tokio = { version = "1.55.1", features = ["test-util", "macros", "rt"] }
