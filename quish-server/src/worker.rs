@@ -23,6 +23,23 @@ use crate::channel::{ForwardManager, Session};
 use crate::ipc::{self, Grant, Request, Response};
 use crate::signproxy::ProxySigningKey;
 
+/// Room for the first flight of as many clients as may connect at once: 512, with
+/// two packets each because of the post-quantum key share. The kernel charges
+/// about 2.3 KB per packet, but doubles this value. Packets that do not fit are
+/// lost, and clients resend them only after a second or more.
+const RECEIVE_BUFFER: usize = 2 << 20;
+
+/// Call this as root, or `net.core.rmem_max` limits the size.
+fn enlarge_receive_buffer(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use rustix::net::sockopt;
+    if sockopt::socket_recv_buffer_size(socket)? < 2 * RECEIVE_BUFFER {
+        // Root in a container may lack CAP_NET_ADMIN.
+        sockopt::set_socket_recv_buffer_size_force(socket, RECEIVE_BUFFER)
+            .or_else(|_| sockopt::set_socket_recv_buffer_size(socket, RECEIVE_BUFFER))?;
+    }
+    Ok(())
+}
+
 /// `--internal-worker` entry. Connects to the monitor, drops privileges, then
 /// serves QUIC and HTTP/3.
 pub fn run() -> Result<()> {
@@ -61,6 +78,7 @@ pub fn run() -> Result<()> {
         // Bind the UDP socket while still root so privileged ports (<1024) work;
         // quinn then adopts this already-bound socket after we drop privileges.
         let socket = std::net::UdpSocket::bind(listen).context("binding UDP socket")?;
+        enlarge_receive_buffer(&socket).context("enlarging the UDP receive buffer")?;
 
         // Irrevocably drop privileges.
         crate::privdrop::drop_to_worker(&chroot_dir, &worker_user)?;
