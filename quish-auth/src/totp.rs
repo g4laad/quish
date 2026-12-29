@@ -373,6 +373,7 @@ impl AuthBackend for TotpBackend {
 mod tests {
     use super::*;
     use crate::DevInsecureBackend;
+    use proptest::prelude::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use zeroize::Zeroizing;
 
@@ -641,6 +642,88 @@ mod tests {
             next,
             now
         )));
+    }
+
+    /// A guess after `wait` seconds.
+    #[derive(Clone, Debug)]
+    struct Guess {
+        wait: u64,
+        user: &'static str,
+        /// The code from two steps ago up to two steps ahead, or a wrong one.
+        step: Option<u64>,
+    }
+
+    fn guess() -> impl Strategy<Value = Guess> {
+        let wait = prop_oneof![
+            6 => Just(0),
+            4 => 0..40u64,
+            2 => 0..1000u64,
+            1 => Just(FAILURE_TTL.as_secs()),
+        ];
+        let user = prop::sample::select(vec!["alice", "ALICE", "bobby"]);
+        (wait, user, prop::option::of(0..=4u64)).prop_map(|(wait, user, step)| Guess {
+            wait,
+            user,
+            step,
+        })
+    }
+
+    /// What one secret has been used for, in seconds since the start.
+    #[derive(Default)]
+    struct Expected {
+        last_step: Option<u64>,
+        failures: u32,
+        failed_at: u64,
+    }
+
+    proptest! {
+        #[test]
+        fn codes_work_once_and_failures_pause_only_their_own_secret(
+            guesses in prop::collection::vec(guess(), 0..60),
+        ) {
+            // "alice" and "ALICE" share a secret.
+            let secret = |user: &str| Secret::sha1(user.to_ascii_lowercase().repeat(4).into());
+            let verifier = Verifier::new(move |user| Some(secret(user)));
+            let start = Instant::now();
+            let mut elapsed = 0;
+            let mut expected = <[Expected; 2]>::default();
+            for Guess { wait, user, step } in guesses {
+                elapsed += wait;
+                let current = (UNIX + elapsed) / STEP_SECS;
+                let valid = [current + 1, current, current - 1]
+                    .map(|step| (step, secret(user).code(step, DIGITS)));
+                let code = match step {
+                    Some(step) => secret(user).code(current - 2 + step, DIGITS),
+                    None => (0..).find(|code| valid.iter().all(|(_, v)| v != code)).unwrap(),
+                };
+                let used = &mut expected[usize::from(user == "bobby")];
+                if elapsed - used.failed_at >= FAILURE_TTL.as_secs() {
+                    used.failures = 0;
+                }
+                // 30 s after the fifth failure, then double, up to 15 min.
+                let paused = used.failures > 4
+                    && elapsed - used.failed_at < (30 << (used.failures - 5).min(5)).min(900);
+                let step = valid.iter().find(|(_, v)| *v == code).map(|(step, _)| *step);
+                let verdict = verifier.complete_at(
+                    &reply(user, code),
+                    UNIX + elapsed,
+                    start + Duration::from_secs(elapsed),
+                );
+                if !paused && step.is_some() && step > used.last_step {
+                    let user = user.into();
+                    prop_assert_eq!(verdict, Verdict::Allow { user, expires_at: None });
+                    used.last_step = step;
+                    used.failures = 0;
+                } else {
+                    prop_assert_eq!(verdict, Verdict::Deny);
+                    // Neither a replay nor a code during a pause is a guess.
+                    if !paused && step.is_none() {
+                        used.failures += 1;
+                        used.failed_at = elapsed;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

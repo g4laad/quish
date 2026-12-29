@@ -1539,6 +1539,7 @@ dependencies = [
  "p384",
  "pam-client",
  "postcard",
+ "proptest",
  "quish-proto",
  "serde",
  "serde_json",
