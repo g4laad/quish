@@ -784,6 +784,10 @@ see none of this. To ban sources that keep failing, match `peer=` on
 `RUST_LOG` replaces the default `quishd=info,quish_auth=info`, so keep both parts
 when you set it.
 
+## Security reports
+
+Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
