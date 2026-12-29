@@ -790,4 +790,8 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The packages also
+contain the licences of the libraries they include, in `*-third-party-licenses.txt`.
+
+Unless you state otherwise, any contribution you submit for inclusion in quish, as
+defined in the Apache-2.0 licence, is licensed under both, without additional terms.

@@ -4,10 +4,12 @@ version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "quish — SSH-like remote shell client over HTTP/3"
 
 # Packaging. Build the binary, then let it write its shell completions:
 #   dist/generate-completions.sh
+#   dist/generate-notices.sh
 #   cargo deb --no-build -p quish-client
 #   cargo generate-rpm -p quish-client
 # Asset paths are relative to this directory for cargo-deb, to the workspace root
@@ -21,6 +23,7 @@ priority = "optional"
 assets = [
     ["../target/release/quish", "usr/bin/", "755"],
     ["../LICENSE-*", "usr/share/doc/quish/", "644"],
+    ["../target/release/quish-third-party-licenses.txt", "usr/share/doc/quish/", "644"],
     ["../target/completions/quish.bash", "usr/share/bash-completion/completions/quish", "644"],
     ["../target/completions/quish.zsh", "usr/share/zsh/vendor-completions/_quish", "644"],
     ["../target/completions/quish.fish", "usr/share/fish/vendor_completions.d/quish.fish", "644"],
@@ -30,6 +33,7 @@ assets = [
 assets = [
     { source = "target/release/quish", dest = "/usr/bin/quish", mode = "755" },
     { source = "LICENSE-*", dest = "/usr/share/licenses/quish-client/", mode = "644" },
+    { source = "target/release/quish-third-party-licenses.txt", dest = "/usr/share/licenses/quish-client/", mode = "644" },
     { source = "target/completions/quish.bash", dest = "/usr/share/bash-completion/completions/quish", mode = "644" },
     { source = "target/completions/quish.zsh", dest = "/usr/share/zsh/site-functions/_quish", mode = "644" },
     { source = "target/completions/quish.fish", dest = "/usr/share/fish/vendor_completions.d/quish.fish", mode = "644" },

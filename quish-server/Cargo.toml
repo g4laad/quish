@@ -4,9 +4,11 @@ version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "quishd — SSH-like remote shell server over HTTP/3"
 
 # Packaging. Build the binary first (`--features pam`), then:
+#   dist/generate-notices.sh
 #   cargo deb --no-build -p quish-server
 #   cargo generate-rpm -p quish-server
 # cargo-deb resolves asset sources relative to this manifest dir; cargo-generate-rpm
@@ -22,6 +24,7 @@ maintainer-scripts = "../dist/deb-maintainer-scripts"
 assets = [
     ["../target/release/quishd", "usr/bin/", "755"],
     ["../LICENSE-*", "usr/share/doc/quish-server/", "644"],
+    ["../target/release/quishd-third-party-licenses.txt", "usr/share/doc/quish-server/", "644"],
     ["../dist/pam.d/quish", "etc/pam.d/quish", "644"],
     ["../dist/sysusers.d/quishd.conf", "usr/lib/sysusers.d/quishd.conf", "644"],
     ["../dist/server.toml", "etc/quish/server.toml", "644"],
@@ -41,6 +44,7 @@ start = false
 assets = [
     { source = "target/release/quishd", dest = "/usr/bin/quishd", mode = "755" },
     { source = "LICENSE-*", dest = "/usr/share/licenses/quish-server/", mode = "644" },
+    { source = "target/release/quishd-third-party-licenses.txt", dest = "/usr/share/licenses/quish-server/", mode = "644" },
     { source = "dist/systemd/quishd.service", dest = "/usr/lib/systemd/system/quishd.service", mode = "644" },
     { source = "dist/pam.d/quish", dest = "/etc/pam.d/quish", mode = "644", config = "noreplace" },
     { source = "dist/sysusers.d/quishd.conf", dest = "/usr/lib/sysusers.d/quishd.conf", mode = "644" },

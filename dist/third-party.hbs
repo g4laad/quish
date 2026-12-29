@@ -1,0 +1,16 @@
+This program contains the software listed below. Each licence text is followed by
+the software it applies to and where to get its source code.
+
+It also contains the Rust standard library, licensed MIT OR Apache-2.0:
+https://github.com/rust-lang/rust
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}: {{#if crate.repository}}{{{crate.repository}}}{{else}}https://crates.io/crates/{{{crate.name}}}{{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+{{/each}}

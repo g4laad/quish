@@ -98,15 +98,21 @@ jobs:
           cargo build --release -p quish-server --features pam
           cargo build --release -p quish-client
 
+      - name: Install packaging tools
+        run: |
+          cargo install --locked cargo-deb cargo-generate-rpm
+          cargo install --locked cargo-about --features cli
+
+      - name: Collect third-party licences
+        run: dist/generate-notices.sh
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quish-linux-x86_64
           path: |
             target/release/quishd
             target/release/quish
-
-      - name: Install packaging tools
-        run: cargo install --locked cargo-deb cargo-generate-rpm
+            target/release/*-third-party-licenses.txt
 
       # --no-build/--no-strip: binaries are already built above and stripped by
       # [profile.release] strip = true.
@@ -147,7 +153,7 @@ jobs:
       - name: Collect files and checksums
         run: |
           mkdir assets
-          cp artifacts/quish-linux-x86_64/* artifacts/quish-packages/*/* assets/
+          cp LICENSE-* artifacts/quish-linux-x86_64/* artifacts/quish-packages/*/* assets/
           cd assets
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .

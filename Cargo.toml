@@ -6,6 +6,7 @@ members = ["quish-proto", "quish-auth", "quish-server", "quish-client", "quish-t
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
+publish = false
 
 [profile.release]
 strip = true
