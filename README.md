@@ -786,4 +786,4 @@ when you set it.
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

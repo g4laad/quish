@@ -12,7 +12,8 @@ description = "quishd — SSH-like remote shell server over HTTP/3"
 # cargo-deb resolves asset sources relative to this manifest dir; cargo-generate-rpm
 # relative to the workspace root (where it's invoked) — hence the differing prefixes.
 [package.metadata.deb]
-maintainer = "quish project <quish@users.noreply.github.com>"
+maintainer = "g4laad <11516870+g4laad@users.noreply.github.com>"
+copyright = "2026, g4laad"
 name = "quish-server"
 section = "net"
 priority = "optional"
@@ -20,6 +21,7 @@ depends = "libpam0g, libc6, systemd"
 maintainer-scripts = "../dist/deb-maintainer-scripts"
 assets = [
     ["../target/release/quishd", "usr/bin/", "755"],
+    ["../LICENSE-*", "usr/share/doc/quish-server/", "644"],
     ["../dist/pam.d/quish", "etc/pam.d/quish", "644"],
     ["../dist/sysusers.d/quishd.conf", "usr/lib/sysusers.d/quishd.conf", "644"],
     ["../dist/server.toml", "etc/quish/server.toml", "644"],
@@ -38,6 +40,7 @@ start = false
 [package.metadata.generate-rpm]
 assets = [
     { source = "target/release/quishd", dest = "/usr/bin/quishd", mode = "755" },
+    { source = "LICENSE-*", dest = "/usr/share/licenses/quish-server/", mode = "644" },
     { source = "dist/systemd/quishd.service", dest = "/usr/lib/systemd/system/quishd.service", mode = "644" },
     { source = "dist/pam.d/quish", dest = "/etc/pam.d/quish", mode = "644", config = "noreplace" },
     { source = "dist/sysusers.d/quishd.conf", dest = "/usr/lib/sysusers.d/quishd.conf", mode = "644" },
