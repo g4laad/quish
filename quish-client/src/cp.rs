@@ -894,6 +894,7 @@ pub(crate) async fn upload_large(conn: &impl Connection) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[tokio::test]
     async fn cancelling_a_partial_download_removes_only_its_staging_file() {
@@ -1301,6 +1302,76 @@ mod tests {
         assert_eq!(mode("sub"), 0o700);
         assert_eq!(mode("") & 0o700, 0o700);
         assert_eq!(dst.read_dir().unwrap().count(), 3);
+    }
+
+    fn dir_entry() -> impl Strategy<Value = DirEntry> {
+        let name = prop_oneof![
+            4 => "[a-c]{1,3}".prop_map(String::into_bytes),
+            1 => prop::collection::vec(prop::sample::select(b"./\0a\xff".to_vec()), 0..4),
+            1 => prop::collection::vec(any::<u8>(), 0..6),
+        ];
+        let kinds = vec![EntryKind::File, EntryKind::Directory, EntryKind::Other];
+        (name, prop::sample::select(kinds), any::<u32>()).prop_map(|(name, kind, mode)| DirEntry {
+            name,
+            kind,
+            mode,
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn listings_yield_only_direct_children_or_nothing(
+            parent in prop::sample::select(vec!["", "sub", "sub/dir"]),
+            root in prop_oneof![
+                9 => any::<u32>().prop_map(|mode| DirEntry {
+                    name: b".".to_vec(),
+                    kind: EntryKind::Directory,
+                    mode,
+                }),
+                1 => dir_entry(),
+            ],
+            children in prop::collection::vec(dir_entry(), 0..6),
+        ) {
+            // One path component that stands for itself.
+            let is_child = |name: &[u8]| {
+                let name = OsStr::from_bytes(name);
+                let mut parts = Path::new(name).components();
+                parts.next() == Some(Component::Normal(name))
+                    && parts.next().is_none()
+                    && !name.as_bytes().contains(&0)
+            };
+            let valid = root.name == b"."
+                && root.kind == EntryKind::Directory
+                && children.iter().all(|child| {
+                    is_child(&child.name)
+                        && (child.kind == EntryKind::Other
+                            || std::str::from_utf8(&child.name).is_ok())
+                });
+            let listing = [vec![root.clone()], children.clone()].concat();
+            let Ok((mode, entries)) = check_listing(parent, listing) else {
+                prop_assert!(!valid, "refused a valid listing");
+                return Ok(());
+            };
+            prop_assert!(valid, "accepted an invalid listing");
+            prop_assert_eq!(mode, root.mode & 0o777);
+            let mut expected: Vec<_> = children
+                .iter()
+                .filter(|child| child.kind != EntryKind::Other)
+                .map(|child| {
+                    let name = Path::new(OsStr::from_bytes(&child.name));
+                    let is_dir = child.kind == EntryKind::Directory;
+                    (Path::new(parent).join(name), is_dir, child.mode & 0o777)
+                })
+                .collect();
+            prop_assert!(entries.is_sorted_by(|a, b| a.path >= b.path));
+            let mut entries: Vec<_> = entries
+                .into_iter()
+                .map(|entry| (PathBuf::from(entry.path), entry.is_dir, entry.mode))
+                .collect();
+            expected.sort();
+            entries.sort();
+            prop_assert_eq!(entries, expected);
+        }
     }
 
     #[tokio::test]
