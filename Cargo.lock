@@ -1565,6 +1565,7 @@ dependencies = [
  "http",
  "nix",
  "postcard",
+ "proptest",
  "qrcode",
  "quinn",
  "quish-auth",

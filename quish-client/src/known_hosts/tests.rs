@@ -4,6 +4,7 @@ use std::{
 };
 
 use clap::Parser;
+use proptest::prelude::*;
 use quish_proto::cert_fingerprint;
 use rustls::{client::WebPkiServerVerifier, pki_types::CertificateDer};
 
@@ -369,6 +370,229 @@ fn rotation_raises_the_floor_only_for_the_replacement_and_preserves_it() {
     );
     command(&path, &["rotate", HOST, &new, &old, "--window-secs", "300"]).unwrap();
     assert!(verify(&path, HOST, OLD, UnixTime::now().as_secs()).is_err());
+}
+
+const HOSTS: [&str; 2] = [HOST, "[::1]:4433"];
+const CERTS: [&[u8]; 3] = [OLD, NEW, b"third certificate"];
+
+/// Certificates are indices into `CERTS`.
+#[derive(Clone, Debug)]
+enum PinOp {
+    Add {
+        cert: usize,
+        minimum: Minimum,
+    },
+    Rotate {
+        old: usize,
+        new: usize,
+        minimum: Option<Minimum>,
+    },
+    Retire {
+        old: usize,
+        new: usize,
+    },
+    Cancel {
+        old: usize,
+        new: usize,
+    },
+    Remove,
+    /// Connect to a server with this certificate and signature, and log in.
+    Login {
+        cert: usize,
+        signature: Minimum,
+    },
+    /// Move the rotation's deadline into the past.
+    Expire,
+}
+
+fn pin_op() -> impl Strategy<Value = PinOp> {
+    let cert = || 0..CERTS.len();
+    let minimum = || prop::sample::select(vec![Minimum::Classical, Minimum::P384]);
+    prop_oneof![
+        2 => (cert(), minimum()).prop_map(|(cert, minimum)| PinOp::Add { cert, minimum }),
+        4 => (cert(), cert(), prop::option::of(minimum()))
+            .prop_map(|(old, new, minimum)| PinOp::Rotate { old, new, minimum }),
+        3 => (cert(), cert()).prop_map(|(old, new)| PinOp::Retire { old, new }),
+        2 => (cert(), cert()).prop_map(|(old, new)| PinOp::Cancel { old, new }),
+        1 => Just(PinOp::Remove),
+        4 => (cert(), minimum()).prop_map(|(cert, signature)| PinOp::Login { cert, signature }),
+        2 => Just(PinOp::Expire),
+    ]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Trusted {
+    pin: (usize, Minimum),
+    rotation: Option<Staged>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Staged {
+    pin: (usize, Minimum),
+    verified: bool,
+    expired: bool,
+}
+
+impl PinOp {
+    /// What one host may trust afterwards, or `None` if the step must fail.
+    fn expected(&self, before: Option<Trusted>) -> Option<Option<Trusted>> {
+        let single = |pin| {
+            Some(Trusted {
+                pin,
+                rotation: None,
+            })
+        };
+        let staged = |old, new| {
+            let trusted = before.clone()?;
+            let staged = trusted.rotation?;
+            (trusted.pin.0 == old && staged.pin.0 == new).then_some((trusted.pin, staged))
+        };
+        match *self {
+            Self::Add { cert, minimum } => before.is_none().then(|| single((cert, minimum))),
+            Self::Rotate { old, new, minimum } => {
+                let trusted = before.filter(|t| t.rotation.is_none() && t.pin.0 == old)?;
+                let minimum = minimum.unwrap_or(trusted.pin.1);
+                let lowered = trusted.pin.1 == Minimum::P384 && minimum == Minimum::Classical;
+                (new != old && !lowered).then(|| {
+                    let rotation = Some(Staged {
+                        pin: (new, minimum),
+                        verified: false,
+                        expired: false,
+                    });
+                    Some(Trusted {
+                        rotation,
+                        ..trusted
+                    })
+                })
+            }
+            Self::Retire { old, new } => {
+                let (_, staged) = staged(old, new)?;
+                staged.verified.then(|| single(staged.pin))
+            }
+            Self::Cancel { old, new } => {
+                let (pin, staged) = staged(old, new)?;
+                (!staged.expired).then(|| single(pin))
+            }
+            Self::Remove => before.is_none_or(|t| t.rotation.is_none()).then_some(None),
+            Self::Login { cert, signature } => {
+                let mut trusted = before?;
+                let minimum = match &mut trusted.rotation {
+                    Some(staged) if staged.pin.0 == cert => {
+                        staged.verified |=
+                            signature == Minimum::P384 || staged.pin.1 == Minimum::Classical;
+                        staged.pin.1
+                    }
+                    Some(staged) if staged.expired => return None,
+                    _ if trusted.pin.0 == cert => trusted.pin.1,
+                    _ => return None,
+                };
+                (signature == Minimum::P384 || minimum == Minimum::Classical)
+                    .then_some(Some(trusted))
+            }
+            Self::Expire => Some(before.map(|mut trusted| {
+                if let Some(staged) = &mut trusted.rotation {
+                    staged.expired = true;
+                }
+                trusted
+            })),
+        }
+    }
+
+    fn apply(&self, path: &Path, host: &str) -> Result<()> {
+        use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384};
+        let fp = |cert: usize| cert_fingerprint(CERTS[cert]);
+        let key = host.to_owned();
+        let action = match *self {
+            Self::Add { cert, minimum } => Action::Add {
+                host: key,
+                sha256: fp(cert),
+                minimum,
+            },
+            Self::Rotate { old, new, minimum } => Action::Rotate {
+                host: key,
+                old_sha256: fp(old),
+                new_sha256: fp(new),
+                window_secs: 300,
+                minimum,
+            },
+            Self::Retire { old, new } => Action::Retire {
+                host: key,
+                old_sha256: fp(old),
+                new_sha256: fp(new),
+            },
+            Self::Cancel { old, new } => Action::Cancel {
+                host: key,
+                old_sha256: fp(old),
+                new_sha256: fp(new),
+            },
+            Self::Remove => Action::Remove { host: key },
+            Self::Login { cert, signature } => {
+                let host = Host::new(path.to_owned(), host)?;
+                host.verify(CERTS[cert], UnixTime::now().as_secs(), || None)?;
+                host.verified_signature(match signature {
+                    Minimum::Classical => ECDSA_NISTP256_SHA256,
+                    Minimum::P384 => ECDSA_NISTP384_SHA384,
+                })?;
+                return match host.before_login()? {
+                    Some(login) => login.confirm(),
+                    None => Ok(()),
+                };
+            }
+            Self::Expire => {
+                return update(path, host, |pins| {
+                    let Some(mut pins) = pins else {
+                        return Ok(Change::Keep);
+                    };
+                    if let Some(rotation) = &mut pins.rotation {
+                        rotation.started_ns = 1_000_000_000;
+                        rotation.expires = 12;
+                    }
+                    Ok(Change::Write(pins))
+                });
+            }
+        };
+        action.apply(path)
+    }
+}
+
+/// What the file says about `host`.
+fn trusted(path: &Path, host: &str) -> Option<Trusted> {
+    let pin = |pin: Pin| {
+        let known = |cert: &&[u8]| cert_fingerprint(cert) == pin.digest;
+        (CERTS.iter().position(known).unwrap(), pin.minimum)
+    };
+    let (_, pins) = lookup(&read(path).unwrap(), host).unwrap()?;
+    Some(Trusted {
+        pin: pin(pins.current),
+        rotation: pins.rotation.map(|r| Staged {
+            pin: pin(r.replacement),
+            verified: r.verified,
+            expired: r.expires <= UnixTime::now().as_secs(),
+        }),
+    })
+}
+
+proptest! {
+    #[test]
+    fn pins_change_only_as_asked_and_only_for_the_named_host(
+        ops in prop::collection::vec((0..HOSTS.len(), pin_op()), 0..60),
+    ) {
+        let dir = private_dir();
+        let path = dir.path().join("known_hosts");
+        let others = format!("# local\nother:4433 {}\n", cert_fingerprint(OLD));
+        seed(&path, &others);
+        let mut expected = [None, None];
+        for (host, op) in ops {
+            let result = op.apply(&path, HOSTS[host]);
+            let next = op.expected(expected[host].clone());
+            prop_assert_eq!(result.is_ok(), next.is_some(), "{:?}: {:?}", op, result);
+            if let Some(next) = next {
+                expected[host] = next;
+            }
+            prop_assert_eq!(&HOSTS.map(|host| trusted(&path, host)), &expected, "{:?}", op);
+            prop_assert!(read(&path).unwrap().starts_with(&others));
+        }
+    }
 }
 
 #[test]
