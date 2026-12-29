@@ -138,24 +138,19 @@ impl Secret {
     }
 }
 
+const BASE32: base32::Encoding = base32::RFC4648_NOPAD.with_ignore_case();
+
 /// Decode a base32 (RFC 4648, no padding, case-insensitive) shared secret as
-/// enrolled in an authenticator app. `None` if it is not valid base32.
+/// enrolled in an authenticator app. `None` if it is not valid base32, which
+/// includes impossible lengths and nonzero trailing bits.
 pub fn decode_base32_secret(secret: &str) -> Option<Vec<u8>> {
-    let secret = secret.trim();
-    let alphabet = base32::Alphabet::Rfc4648 { padding: false };
-    // The crate has separate upper/lower alphabets; accept mixed case, too.
-    if secret.as_bytes().iter().any(u8::is_ascii_lowercase) {
-        let uppercase = zeroize::Zeroizing::new(secret.to_ascii_uppercase());
-        base32::decode(alphabet, &uppercase)
-    } else {
-        base32::decode(alphabet, secret)
-    }
+    BASE32.decode(secret.trim()).ok()
 }
 
 /// Base32-encode a raw secret (RFC 4648, no padding) — the enrollment form an
 /// authenticator app expects and [`decode_base32_secret`] reads back.
 pub fn encode_base32_secret(secret: &[u8]) -> String {
-    base32::encode(base32::Alphabet::Rfc4648 { padding: false }, secret)
+    BASE32.encode(secret)
 }
 
 /// One HOTP value (RFC 4226) for `counter` over `secret`.
@@ -472,6 +467,8 @@ mod tests {
             "sha256:sha1:MY",
             ":MY",
             "sha256:!",
+            "MZ",
+            "MZXW6Y",
         ] {
             assert!(Secret::parse(record).is_none());
         }
