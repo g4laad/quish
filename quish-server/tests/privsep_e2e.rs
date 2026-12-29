@@ -763,13 +763,23 @@ async fn lifecycle_worker_survives_running_out_of_descriptors() {
                     .await,
             );
         }
-        // The commands that did not fit end without an exit status.
-        let mut refused = 0;
-        for stream in &mut streams {
-            let ended = tokio::time::timeout(Duration::from_secs(1), stream.recv_data()).await;
-            refused += u32::from(ended.is_ok_and(|frame| !matches!(frame, Ok(Some(_)))));
+        // The commands that did not fit end without an exit status. Which ones,
+        // and when, depends on how fast each login helper starts.
+        while streams.len() > 2 {
+            let mut open = Vec::new();
+            for mut stream in streams {
+                match tokio::time::timeout(Duration::from_millis(50), stream.recv_data()).await {
+                    Err(_) => open.push(stream),
+                    Ok(frame) => assert!(!matches!(frame, Ok(Some(_))), "{frame:?}"),
+                }
+            }
+            streams = open;
         }
-        assert_eq!(refused, 2);
+        // The other two run.
+        assert_eq!(streams.len(), 2);
+        while lifecycle::fd_count(pid) != idle + 6 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         drop(streams);
         client.close();
         while lifecycle::fd_count(pid) > idle {
