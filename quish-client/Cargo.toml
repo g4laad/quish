@@ -17,13 +17,17 @@ description = "quish — SSH-like remote shell client over HTTP/3"
 [package.metadata.deb]
 maintainer = "g4laad <11516870+g4laad@users.noreply.github.com>"
 copyright = "2026, g4laad"
-name = "quish"
+# Up to 0.4.0 this package was named `quish`. Declaring all three lets dpkg and apt
+# replace the old package, which owns the same files.
+conflicts = "quish"
+replaces = "quish"
+provides = "quish"
 section = "net"
 priority = "optional"
 assets = [
     ["../target/release/quish", "usr/bin/", "755"],
-    ["../LICENSE-*", "usr/share/doc/quish/", "644"],
-    ["../target/release/quish-third-party-licenses.txt", "usr/share/doc/quish/", "644"],
+    ["../LICENSE-*", "usr/share/doc/quish-client/", "644"],
+    ["../target/release/quish-third-party-licenses.txt", "usr/share/doc/quish-client/", "644"],
     ["../target/completions/quish.bash", "usr/share/bash-completion/completions/quish", "644"],
     ["../target/completions/quish.zsh", "usr/share/zsh/vendor-completions/_quish", "644"],
     ["../target/completions/quish.fish", "usr/share/fish/vendor_completions.d/quish.fish", "644"],

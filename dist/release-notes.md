@@ -1,3 +1,7 @@
+## Changes since 0.4.0
+
+- **The client's Debian package is now called `quish-client`**, like the RPM. It was `quish`. Installing the new package removes the old one; the command is still `quish`. Update scripts that install or check for the `quish` package.
+
 ## Changes since 0.3.1
 
 This version works with 0.3.0 and 0.3.1, so clients and servers can be upgraded in any order.
