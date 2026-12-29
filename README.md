@@ -144,6 +144,8 @@ cargo build --release                       # no PAM; production supports public
 cargo build --release --features pam -p quish-server   # + PAM (needs clang + libpam-dev)
 ```
 
+Building needs Rust 1.95 or newer.
+
 Both binaries and their packages build AWS-LC from source. Install a C compiler,
 Make and CMake (`build-essential cmake` on Debian/Ubuntu, `gcc gcc-c++ make cmake`
 on Fedora). `--features pam` additionally needs `clang`/`libclang-dev` and

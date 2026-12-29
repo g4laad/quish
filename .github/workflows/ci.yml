@@ -39,6 +39,19 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # The oldest supported Rust still builds the locked dependencies.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.95" # rust-version in Cargo.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --workspace --all-features
+
   e2e:
     runs-on: ubuntu-latest
     steps:
@@ -117,7 +130,7 @@ jobs:
   # to match before tagging.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, check, e2e, privsep-e2e, audit, dependencies, fuzz]
+    needs: [build, check, msrv, e2e, privsep-e2e, audit, dependencies, fuzz]
     runs-on: ubuntu-latest
     permissions:
       contents: write

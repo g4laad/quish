@@ -5,7 +5,7 @@ members = ["quish-proto", "quish-auth", "quish-server", "quish-client", "quish-t
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [profile.release]
 strip = true
