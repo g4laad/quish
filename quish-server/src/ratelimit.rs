@@ -289,6 +289,10 @@ impl Drop for ConnGuard {
 mod tests {
     use super::*;
 
+    use std::collections::HashSet;
+
+    use proptest::prelude::*;
+
     fn ip() -> IpAddr {
         "10.0.0.1".parse().unwrap()
     }
@@ -383,6 +387,94 @@ mod tests {
         assert!(bucket.allow(later));
         assert!(!bucket.allow(later));
         assert!(bucket.allow(now + refill * 2));
+    }
+
+    proptest! {
+        #[test]
+        fn bucket_gains_a_token_each_interval_up_to_its_capacity(
+            capacity in 1..8u32,
+            refill in (1..1000u64).prop_map(Duration::from_millis),
+            // Thousandths of a refill interval between requests.
+            gaps in prop::collection::vec(prop_oneof![4 => 0..1500u32, 1 => 0..20_000u32], 0..100),
+        ) {
+            let mut bucket = TokenBucket::new(capacity, refill);
+            let start = bucket.last;
+            let mut elapsed = Duration::ZERO;
+            let mut intervals = 0;
+            let mut tokens = u128::from(capacity);
+            for gap in gaps {
+                elapsed += refill * gap / 1000;
+                // Counted from the start, so no partial interval is ever lost.
+                let total = elapsed.as_nanos() / refill.as_nanos();
+                tokens = (tokens + total - intervals).min(capacity.into());
+                intervals = total;
+                prop_assert_eq!(bucket.allow(start + elapsed), tokens > 0);
+                tokens = tokens.saturating_sub(1);
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Attempt {
+        Failure { ip: usize, name: Option<usize> },
+        Success { ip: usize, name: Option<usize> },
+    }
+
+    /// More names than one source can have tracked.
+    const NAMES: usize = TRACKED_NAMES + 4;
+
+    fn attempt() -> impl Strategy<Value = Attempt> {
+        // The name after the last short one is too long to track.
+        let name = || prop::option::weighted(0.9, 0..=NAMES);
+        prop_oneof![
+            3 => (0..2usize, name()).prop_map(|(ip, name)| Attempt::Failure { ip, name }),
+            1 => (0..2usize, name()).prop_map(|(ip, name)| Attempt::Success { ip, name }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn success_forgives_only_failures_of_its_own_name_and_source(
+            attempts in prop::collection::vec(attempt(), 0..100),
+        ) {
+            let ips: [IpAddr; 2] = [ip(), "10.0.0.2".parse().unwrap()];
+            let mut names: Vec<_> = (0..NAMES).map(|n| format!("user{n}")).collect();
+            names.push("x".repeat(TRACKED_NAME_LEN + 1));
+            let name_of = |name: Option<usize>| name.map(|n| names[n].as_str());
+
+            let rl = RateLimiter::default();
+            // Failures not yet forgiven, and every short name that failed.
+            let mut failures = [const { Vec::new() }; 2];
+            let mut failed_names = [HashSet::new(), HashSet::new()];
+            for attempt in attempts {
+                match attempt {
+                    Attempt::Failure { ip, name } => {
+                        rl.record_failure(ips[ip], name_of(name));
+                        failures[ip].push(name);
+                        failed_names[ip].extend(name.filter(|&n| n < NAMES));
+                    }
+                    Attempt::Success { ip, name } => {
+                        rl.record_success(ips[ip], name_of(name));
+                        if name.is_some_and(|n| n < NAMES) {
+                            failures[ip].retain(|&failed| failed != name);
+                        }
+                    }
+                }
+                for ip in 0..2 {
+                    let fails = rl
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .get(&ips[ip])
+                        .map_or(0, |entry| entry.fails as usize);
+                    prop_assert!(fails >= failures[ip].len(), "forgave another's failures");
+                    if failed_names[ip].len() <= TRACKED_NAMES {
+                        prop_assert_eq!(fails, failures[ip].len());
+                    }
+                    prop_assert_eq!(rl.backoff(ips[ip]).is_zero(), fails == 0);
+                }
+            }
+        }
     }
 
     #[test]
