@@ -9,6 +9,8 @@ This version works with 0.3.0 and 0.3.1, so clients and servers can be upgraded 
 - **Building from source needs Rust 1.95 or newer.**
 - **Shell completions.** The packages install them for bash, zsh and fish. Otherwise, run `quish completions <shell>`.
 - **Downloads can be verified.** Each release now has a `SHA256SUMS` file and a signed record of the workflow run that produced it. See **Build → Verify a download** in the README.
+- **Licences are included.** The packages contain the MIT and Apache-2.0 texts and the licences of the libraries they include. The standalone programs have them as separate files.
+- **Report vulnerabilities privately**, as described in `SECURITY.md`.
 
 ## Changes since 0.3.0
 

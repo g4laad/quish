@@ -1,6 +1,6 @@
 [package]
 name = "quish-client"
-version = "0.3.1"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -55,8 +55,8 @@ nix = { version = "0.32.0", default-features = false, features = ["user"] }
 postcard = { version = "1.2.0", features = ["use-std"], default-features = false }
 qrcode = { version = "0.15.0", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "bloom", "log"] }
-quish-auth = { version = "0.3.1", path = "../quish-auth", default-features = false }
-quish-proto = { version = "0.3.1", path = "../quish-proto" }
+quish-auth = { version = "0.4.0", path = "../quish-auth", default-features = false }
+quish-proto = { version = "0.4.0", path = "../quish-proto" }
 quish-tls = { version = "0.1.0", path = "../quish-tls" }
 quish-webtransport = { version = "0.1.0", path = "../quish-webtransport" }
 rustix = { version = "1.1.7", features = ["termios", "stdio", "fs", "process", "net", "rand", "event"] }

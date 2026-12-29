@@ -153,7 +153,7 @@ on Fedora). `--features pam` additionally needs `clang`/`libclang-dev` and
 
 ### Verify a download
 
-Releases after 0.3.1 include `SHA256SUMS` and a signed record of the workflow run
+Releases from 0.4.0 on include `SHA256SUMS` and a signed record of the workflow run
 that produced them. In the download directory:
 
 ```sh
@@ -464,7 +464,7 @@ account that runs `quish` if that is not set.
 
 ### Shell completions
 
-The `.deb` and `.rpm` packages after 0.3.1 install completions for bash, zsh and
+The `.deb` and `.rpm` packages from 0.4.0 on install completions for bash, zsh and
 fish. Without a package, write the script to a place that your shell reads:
 
 ```sh
@@ -549,7 +549,7 @@ quish cp ./project user@host:project/           # upload a folder (recursive)
 quish cp user@host:project ./backup/            # download a folder (recursive)
 ```
 
-Downloading a folder needs a client and a server newer than 0.3.1.
+Downloading a folder needs a client and a server of version 0.4.0 or newer.
 
 With a destination directory, the source `.` copies the contents of that folder into
 the existing directory. A local source `..` arrives under the folder's real name; for a
