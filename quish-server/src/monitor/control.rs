@@ -523,11 +523,13 @@ impl State {
 mod tests {
     use super::*;
 
+    use std::collections::HashSet;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
+    use proptest::prelude::*;
     use quish_auth::{AuthBackend, Registry};
     use rustix::io::Errno;
     use rustix::process::{WaitId, WaitIdOptions};
@@ -1189,6 +1191,64 @@ mod tests {
         assert!((1..=5).all(|id| st.is_closed(id)));
         assert!(!st.is_closed(6));
         assert_eq!(st.closed.len(), 1);
+    }
+
+    #[derive(Clone, Debug)]
+    enum LoginOp {
+        Allow { conn_id: u64, uid: u32 },
+        Close { conn_id: u64 },
+    }
+
+    fn login_op() -> impl Strategy<Value = LoginOp> {
+        prop_oneof![
+            (0..8u64, 1000..1003u32).prop_map(|(conn_id, uid)| LoginOp::Allow { conn_id, uid }),
+            (0..8u64).prop_map(|conn_id| LoginOp::Close { conn_id }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn grants_resolve_only_to_their_live_login(
+            ops in prop::collection::vec(login_op(), 0..40),
+        ) {
+            let mut st = State::default();
+            let mut live = HashMap::new();
+            let mut revoked = Vec::new();
+            let mut closed = HashSet::new();
+            for op in ops {
+                match op {
+                    // The control loop drops verdicts for closed connections.
+                    LoginOp::Allow { conn_id, .. } if closed.contains(&conn_id) => {}
+                    LoginOp::Allow { conn_id, uid } => {
+                        let user = Account { name: format!("u{uid}"), uid };
+                        let verdict = Verdict::Allow { user, expires_at: None };
+                        match st.finish_auth(conn_id, PEER, verdict, LIFETIME) {
+                            Response::Authenticated { grant, .. } => {
+                                prop_assert!(live.insert(conn_id, (grant, uid)).is_none());
+                            }
+                            _ => prop_assert!(live.contains_key(&conn_id)),
+                        }
+                    }
+                    LoginOp::Close { conn_id } => {
+                        st.close(conn_id);
+                        closed.insert(conn_id);
+                        revoked.extend(live.remove(&conn_id).map(|(grant, _)| grant));
+                    }
+                }
+                for (&conn_id, &(grant, uid)) in &live {
+                    prop_assert!(st.login(grant).is_ok_and(|login| login.user.uid == uid));
+                    // Knowing the connection is not enough.
+                    let forged = Grant::issue(conn_id).unwrap();
+                    prop_assert!(st.login(forged).is_err());
+                }
+                for &grant in &revoked {
+                    prop_assert!(st.login(grant).is_err());
+                }
+                for conn_id in 0..8 {
+                    prop_assert_eq!(st.is_closed(conn_id), closed.contains(&conn_id));
+                }
+            }
+        }
     }
 
     #[tokio::test]
