@@ -1251,6 +1251,256 @@ mod tests {
         }
     }
 
+    const CONNECTIONS: u64 = 4;
+
+    /// The password selects the outcome of a login; "hold" waits for its gate.
+    struct Scripted {
+        gates: Arc<[Gate; CONNECTIONS as usize]>,
+        rounds: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl AuthBackend for Scripted {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+        fn supports(&self, creds: &quish_auth::Credentials) -> bool {
+            matches!(creds, quish_auth::Credentials::Password { .. })
+        }
+        async fn authenticate(&self, conn: &ConnInfo, creds: &quish_auth::Credentials) -> Verdict {
+            let quish_auth::Credentials::Password { username, password } = creds else {
+                return Verdict::Deny;
+            };
+            let mut user = username.clone();
+            if let Some(reply) = &conn.challenge {
+                user = reply.state.pending_user.clone().unwrap();
+            } else {
+                match password.as_str() {
+                    "accept" => {}
+                    "hold" => {
+                        let gate = &self.gates[usize::from(conn.channel_binding[0])];
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                    "challenge" => {
+                        let round = self
+                            .rounds
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Verdict::Challenge {
+                            state: quish_auth::ChallengeState {
+                                token: format!("round-{round}"),
+                                pending_user: Some(user),
+                                factor: quish_auth::FirstFactor::Password,
+                                expires_at: None,
+                            },
+                            prompts: Vec::new(),
+                        };
+                    }
+                    _ => return Verdict::Deny,
+                }
+            }
+            Verdict::Allow {
+                user,
+                expires_at: None,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum LoopOp {
+        Login {
+            conn_id: u64,
+            user: &'static str,
+            password: &'static str,
+        },
+        /// Answer with the connection's latest token, or with any token issued.
+        Answer {
+            conn_id: u64,
+            token: Option<prop::sample::Index>,
+        },
+        /// Let a held login finish.
+        Release {
+            conn_id: u64,
+        },
+        Close {
+            conn_id: u64,
+        },
+    }
+
+    fn loop_op() -> impl Strategy<Value = LoopOp> {
+        let user = prop::sample::select(vec!["alice", "bob", "retry"]);
+        let password = prop::sample::select(vec!["accept", "deny", "challenge", "hold"]);
+        prop_oneof![
+            4 => (0..CONNECTIONS, user, password).prop_map(|(conn_id, user, password)| {
+                LoopOp::Login { conn_id, user, password }
+            }),
+            3 => (0..CONNECTIONS, any::<Option<prop::sample::Index>>())
+                .prop_map(|(conn_id, token)| LoopOp::Answer { conn_id, token }),
+            2 => (0..CONNECTIONS).prop_map(|conn_id| LoopOp::Release { conn_id }),
+            1 => (0..CONNECTIONS).prop_map(|conn_id| LoopOp::Close { conn_id }),
+        ]
+    }
+
+    /// What the monitor must believe about a connection.
+    enum Phase {
+        Idle,
+        Challenged { token: String, user: &'static str },
+        Held,
+        LoggedIn(Grant),
+        Closed,
+    }
+
+    #[track_caller]
+    fn accepted(response: Response, user: &str) -> Phase {
+        let Response::Authenticated {
+            grant,
+            account_header,
+            ..
+        } = response
+        else {
+            panic!("login of {user} refused: {response:?}");
+        };
+        assert_eq!(account_header, quish_proto::account_header(user));
+        Phase::LoggedIn(grant)
+    }
+
+    #[track_caller]
+    fn refused(response: Response) {
+        assert!(matches!(response, Response::Denied), "{response:?}");
+    }
+
+    async fn check_logins(ops: Vec<LoopOp>) {
+        let gates = Arc::new(std::array::from_fn(|_| Gate::default()));
+        let registry = test_registry(vec![Box::new(Scripted {
+            gates: gates.clone(),
+            rounds: Default::default(),
+        })]);
+        run_sessions([], registry, async |client, []| {
+            let login = |conn_id, user: &str, password: &str, answer: Option<String>| {
+                let mut channel_binding = [0; 32];
+                channel_binding[0] = conn_id as u8;
+                let request = Request::Authenticate {
+                    conn_id,
+                    authorization: Some(quish_auth::basic_header(user, password)),
+                    peer: "127.0.0.1:1".into(),
+                    channel_binding,
+                    challenge_answer: answer.map(|token| quish_proto::ChallengeAnswer {
+                        token,
+                        responses: Vec::new(),
+                    }),
+                };
+                Box::pin(call(&client, request))
+            };
+            let mut phases = [const { Phase::Idle }; CONNECTIONS as usize];
+            let mut tokens = Vec::<(u64, String)>::new();
+            let mut held = HashMap::new();
+            let mut revoked = Vec::new();
+            // Finish every held login, including those of closed connections.
+            let finish = (0..CONNECTIONS).map(|conn_id| LoopOp::Release { conn_id });
+            for op in ops.into_iter().chain(finish) {
+                match op {
+                    LoopOp::Login {
+                        conn_id,
+                        user,
+                        password,
+                    } => {
+                        let phase = &mut phases[conn_id as usize];
+                        let mut attempt = login(conn_id, user, password, None);
+                        match (&*phase, password) {
+                            (Phase::Idle, "accept") => *phase = accepted(attempt.await, user),
+                            (Phase::Idle, "challenge") => {
+                                let response = attempt.await;
+                                let Response::Challenge { challenge } = response else {
+                                    panic!("no challenge: {response:?}");
+                                };
+                                let token = challenge.token;
+                                tokens.push((conn_id, token.clone()));
+                                *phase = Phase::Challenged { token, user };
+                            }
+                            (Phase::Idle, "hold") => {
+                                tokio::select! {
+                                    response = &mut attempt => panic!("not held: {response:?}"),
+                                    () = gates[conn_id as usize].entered.notified() => {}
+                                }
+                                held.insert(conn_id, (attempt, user));
+                                *phase = Phase::Held;
+                            }
+                            // Starting over spends the pending challenge.
+                            (Phase::Challenged { .. }, _) => {
+                                refused(attempt.await);
+                                *phase = Phase::Idle;
+                            }
+                            _ => refused(attempt.await),
+                        }
+                    }
+                    LoopOp::Answer { conn_id, token } => {
+                        let answer = match token {
+                            Some(any) if !tokens.is_empty() => any.get(&tokens).1.clone(),
+                            _ => tokens
+                                .iter()
+                                .rfind(|(owner, _)| *owner == conn_id)
+                                .map_or_else(|| "never issued".into(), |(_, t)| t.clone()),
+                        };
+                        let phase = &mut phases[conn_id as usize];
+                        // The account comes from the first round, not the answer.
+                        let response = login(conn_id, "late", "accept", Some(answer.clone())).await;
+                        match &*phase {
+                            Phase::Challenged { token, user } if *token == answer => {
+                                *phase = accepted(response, user);
+                            }
+                            Phase::Challenged { .. } => {
+                                refused(response);
+                                *phase = Phase::Idle;
+                            }
+                            _ => refused(response),
+                        }
+                    }
+                    LoopOp::Release { conn_id } => {
+                        if let Some((attempt, user)) = held.remove(&conn_id) {
+                            gates[conn_id as usize].release.notify_one();
+                            let phase = &mut phases[conn_id as usize];
+                            match phase {
+                                Phase::Held => *phase = accepted(attempt.await, user),
+                                _ => refused(attempt.await),
+                            }
+                        }
+                    }
+                    LoopOp::Close { conn_id } => {
+                        client.close(conn_id).await;
+                        let phase = &mut phases[conn_id as usize];
+                        if let Phase::LoggedIn(grant) = std::mem::replace(phase, Phase::Closed) {
+                            revoked.push(grant);
+                        }
+                    }
+                }
+                for (conn_id, phase) in (0..).zip(&phases) {
+                    if let Phase::LoggedIn(grant) = phase {
+                        assert_eq!(client.admit(*grant).await.unwrap(), Admission::Allowed);
+                    }
+                    let forged = Grant::issue(conn_id).unwrap();
+                    assert_eq!(client.admit(forged).await.unwrap(), Admission::Denied);
+                }
+                for &grant in &revoked {
+                    assert_eq!(client.admit(grant).await.unwrap(), Admission::Denied);
+                }
+            }
+        })
+        .await;
+    }
+
+    proptest! {
+        #[test]
+        fn control_loop_logs_in_only_as_the_login_rules_allow(
+            ops in prop::collection::vec(loop_op(), 0..40),
+        ) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_logins(ops));
+        }
+    }
+
     #[tokio::test]
     async fn replaced_account_cannot_spawn_under_an_existing_grant() {
         let mut st = State::default();
