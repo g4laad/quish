@@ -687,12 +687,19 @@ cargo test --locked --release -p quish-server --test e2e -- --ignored --nocaptur
 dist/test/run-privsep-e2e.sh
 getconf CLK_TCK
 dist/test/measure-mux.py --samples 5 --rtt-ms 40
+dist/test/measure-load.sh   # builds both versions itself; optional baseline revision
 ```
 
 The multiplexing probe compares separate cold, warm and direct commands on
 loopback and through a delayed UDP relay. It checks server login and connection
 IDs, reports median idle master RSS and descriptor count, and times `control
 exit` through process termination. It needs Linux and Python 3.9 or later.
+
+The load comparison starts sandboxed production servers of the last release and the
+working tree in Podman, and connects many clients at once and at a steady rate,
+without logging in. Its trials alternate between the versions. Small differences are
+noise: repeat a result before trusting it, and discard runs with a large
+`longest_stall`. `lost_packets` counts UDP packets that overflowed a receive buffer.
 
 The Podman image runs production key logins without PAM, then the PAM suite
 with privilege separation and enforcing seccomp (including shell, exec, `cp`
