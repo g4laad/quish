@@ -201,8 +201,11 @@ mod lifecycle;
 mod mux;
 #[path = "common/network.rs"]
 mod network;
+#[path = "common/oidc.rs"]
+mod oidc;
 #[path = "common/slow_link.rs"]
 mod slow_link;
+use oidc::{OIDC_AUD, OIDC_ISS, OIDC_KID, mint_jwt, oidc_now, oidc_setup_with, token_for};
 
 #[tokio::test]
 #[ignore]
@@ -2038,65 +2041,8 @@ fn cp_honors_host_block_path() {
 
 // ---- OIDC bearer (plan 027) ------------------------------------------------
 
-/// The fixed issuer/audience/kid the test IdP mints under; the server config
-/// (written by [`oidc_setup`]) must echo them, and every minted claim set too.
-const OIDC_ISS: &str = "https://issuer.example";
-const OIDC_AUD: &str = "quish";
-const OIDC_KID: &str = "k1";
-
-/// base64url without padding, the encoding the OIDC backend (and JWTs) expect.
-fn oidc_b64url(bytes: &[u8]) -> String {
-    use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
-    BASE64_URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// Seconds since the Unix epoch, for `iat`/`exp` claims.
-fn oidc_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-/// A hand-minted compact EdDSA JWT. Deliberately hand-rolled — no `jsonwebtoken`
-/// signer (the server's custom EdDSA provider deliberately has none): build the
-/// header + claims JSON, base64url each, sign the `header.payload` bytes with
-/// `ed25519-dalek`, then append base64url(sig). Mirrors the minting technique in
-/// `quish-auth/src/oidc.rs`'s test module.
-fn mint_jwt(signing: &ed25519_dalek::SigningKey, kid: &str, claims: &serde_json::Value) -> String {
-    use ed25519_dalek::Signer;
-    let header = serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": kid});
-    let h = oidc_b64url(&serde_json::to_vec(&header).unwrap());
-    let p = oidc_b64url(&serde_json::to_vec(claims).unwrap());
-    let signing_input = format!("{h}.{p}");
-    let sig = signing.sign(signing_input.as_bytes());
-    format!("{h}.{p}.{}", oidc_b64url(&sig.to_bytes()))
-}
-
-/// Provision a one-key OKP JWKS file plus a server TOML config carrying a
-/// matching `[oidc]` table, and return `(config_path, signing_key)`. The server
-/// re-reads the JWKS on every attempt, so the file must outlive the daemon — it
-/// lives in a fresh temp dir that persists for the test.
 fn oidc_setup() -> (PathBuf, ed25519_dalek::SigningKey) {
-    let dir = fresh_temp_dir("quishd-oidc");
-    let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-    let pubkey = signing.verifying_key().to_bytes();
-    let jwks = format!(
-        r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","use":"sig","alg":"EdDSA","kid":"{OIDC_KID}","x":"{}"}}]}}"#,
-        oidc_b64url(&pubkey)
-    );
-    let jwks_path = dir.join("jwks.json");
-    std::fs::write(&jwks_path, jwks).unwrap();
-    let cfg_path = dir.join("server.toml");
-    std::fs::write(
-        &cfg_path,
-        format!(
-            "[oidc]\nissuer = \"{OIDC_ISS}\"\naudience = \"{OIDC_AUD}\"\njwks_file = \"{}\"\n",
-            jwks_path.display()
-        ),
-    )
-    .unwrap();
-    (cfg_path, signing)
+    oidc_setup_with("")
 }
 
 /// Like [`run_client`] but supplies `QUISH_OIDC_TOKEN` (the bearer) in place of a
@@ -2278,6 +2224,37 @@ fn oidc_bad_token_fails_uniformly() {
             "{label}: failure was not floored (elapsed {elapsed:?})"
         );
     }
+}
+
+/// With a map, the name that the identity provider sends does not matter. Without
+/// one it does, and the operator hears about it.
+#[test]
+#[ignore]
+fn oidc_map_decides_the_account() {
+    let user = std::env::var("USER").expect("USER env set");
+    let warnings = |server: &DevServer| {
+        let log = server.log.lock().unwrap();
+        log.iter().filter(|l| l.contains("[oidc.users]")).count()
+    };
+
+    let (cfg, signing) = oidc_setup_with(&format!("[oidc.users]\n\"idp|1\" = \"{user}\"\n"));
+    let server = DevServer::start_with_args(&user, &["--config", cfg.to_str().unwrap()]);
+    let target = format!("{user}@{}", server.addr);
+    let mapped = token_for(&signing, "idp|1", "someone-else");
+    let (out, _) = run_client_oidc(&server, &[&target, "echo", "hi"], &mapped);
+    assert_eq!(out.stdout, b"hi\n", "{out:?}");
+
+    let unmapped = token_for(&signing, "idp|2", &user);
+    let (out, elapsed) = run_client_oidc(&server, &[&target, "echo", "hi"], &unmapped);
+    let (baseline, _) = run_client_oidc(&server, &[&target, "echo", "hi"], "not.a.token");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert_eq!(out.stderr, baseline.stderr);
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(warnings(&server), 0);
+
+    let (cfg, _) = oidc_setup();
+    let server = DevServer::start_with_args(&user, &["--config", cfg.to_str().unwrap()]);
+    assert_eq!(warnings(&server), 1);
 }
 
 /// Neither legacy nor tagged public-key proofs should be routed as OIDC tokens.

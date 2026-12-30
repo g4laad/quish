@@ -400,17 +400,32 @@ algorithm = "EdDSA"                     # only supported profile (default)
 issuer = "https://issuer.example"        # required `iss` claim value
 audience = "quish"                       # required `aud` claim value
 jwks_file = "/etc/quish/jwks.json"       # static JWKS, re-read every attempt
-# user_claim = "preferred_username"      # claim mapped to the local user (default)
 # max_token_age_secs = 300               # reject tokens older than this by `iat`
+
+[oidc.users]                             # `sub` claim = local account
+"auth0|5f7c8ec7c33c6c004bbafe82" = "alice"
 ```
 
-A validated token maps the `user_claim` (default `preferred_username`) verbatim to
-the local login user. Every failure — bad signature, wrong `iss`/`aud`, expired,
-stale `iat`, unknown user — returns the same generic, constant-time-floored `401`
-as any other bad credential.
+`[oidc.users]` decides which account a validated token logs in to. Tokens with any
+other `sub` are refused. Several entries may name the same account. The `sub` must
+match exactly; to see yours:
+
+```sh
+jq -Rr 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | .sub' <<<"$QUISH_OIDC_TOKEN"
+```
+
+**Always set this table; 0.5.0 will require it.** Without it, the claim named by
+`user_claim` (default `preferred_username`) is the local account name. Many
+identity providers let people change that name, and with it the account they reach.
+`quishd` then warns at startup and refuses every account with UID 0. With the
+table, `user_claim` is ignored and root can log in if you map it.
+
+Every failure — bad signature, wrong `iss`/`aud`, expired, stale `iat`, unknown
+user — returns the same generic, constant-time-floored `401` as any other bad
+credential.
 
 No issuer or verification key ships enabled. Inventory the single configured
-issuer, audience, claim mapping and every pinned JWKS `kid` and public `x`
+issuer, audience, account map and every pinned JWKS `kid` and public `x`
 against the issuer's trusted records before enabling it. Only public OKP
 Ed25519 keys are supported; if present, `alg`, `use` and `key_ops` must be
 `EdDSA`, `sig` and `["verify"]`. Use unique key IDs during rotation, test the
@@ -422,9 +437,8 @@ It cannot meet `require_composite_users` or coexist with `pubkey_totp`.
 
 **Replay caveat:** an OIDC token is not channel-bound; keep lifetimes short. A
 captured token is replayable until it expires, so mint narrow, short-lived tokens
-and prefer a small `max_token_age_secs`. Pair OIDC with `allow_users` (see
-[Hardening](#hardening)) so an entire IdP tenant cannot log in by default — scope
-logins to the accounts you actually intend to grant.
+and prefer a small `max_token_age_secs`. The account map keeps the rest of an IdP
+tenant out; without it, use `allow_users` (see [Hardening](#hardening)).
 
 ### Root logins
 
@@ -433,7 +447,8 @@ methods work for `root@host` (covered by the privsep e2e suite). Note that most
 distros ship the root *password* locked (`root:!` in `/etc/shadow`), which
 makes password auth fail for root — an environment policy, not a quish
 restriction. For root logins prefer pubkey auth: put the public key in
-`/root/.config/quish/authorized_keys`. In a build
+`/root/.config/quish/authorized_keys`. OIDC logs in as root only through an
+[account map](#oidc-bearer-experimental). In a build
 without PAM, a locked root account cannot use keys either: run
 `usermod -p '*' root` to unlock it without setting a password.
 

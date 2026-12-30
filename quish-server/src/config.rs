@@ -1,6 +1,7 @@
 //! Optional TOML config file (see `dist/server.toml`). Every field is optional;
 //! precedence is CLI flag → config file → built-in default.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -100,7 +101,9 @@ pub struct OidcConfig {
     pub audience: String,
     /// Path to a static JWKS document (JSON), re-read on each attempt.
     pub jwks_file: PathBuf,
-    /// Claim mapped verbatim to the local username. Defaults to
+    /// Local account for each `sub` claim. If set, only these can log in.
+    pub users: Option<HashMap<String, String>>,
+    /// Without `users`: claim mapped verbatim to the local username. Defaults to
     /// `preferred_username`.
     pub user_claim: Option<String>,
     /// Max accepted token age (seconds), checked against the required `iat`.
@@ -114,7 +117,14 @@ impl OidcConfig {
             self.algorithm.as_deref().unwrap_or("EdDSA") == "EdDSA",
             "only EdDSA (Ed25519) is supported for oidc.algorithm"
         );
+        if self.users.is_none() {
+            tracing::warn!(
+                "[oidc] trusts user names from the identity provider, which people may be able \
+                 to change; add an [oidc.users] map, which 0.5.0 will require"
+            );
+        }
         let config = quish_auth::oidc::OidcConfig {
+            users: self.users,
             issuer: self.issuer,
             audience: self.audience,
             jwks_file: self.jwks_file,
@@ -152,6 +162,21 @@ mod tests {
         ] {
             assert!(check_path(path).is_err(), "{path}");
         }
+    }
+
+    /// The commented example must work once it is uncommented.
+    #[test]
+    fn shipped_oidc_example_parses() {
+        let text = include_str!("../../dist/server.toml");
+        let (_, example) = text.split_once("# [oidc]\n").unwrap();
+        let example: String = example
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap().to_owned() + "\n")
+            .collect();
+        let config: FileConfig = toml::from_str(&format!("[oidc]\n{example}")).unwrap();
+        let users = config.oidc.unwrap().users.unwrap();
+        assert_eq!(users["auth0|5f7c8ec7c33c6c004bbafe82"], "alice");
+        assert!(toml::from_str::<FileConfig>(&format!("[oidc]\nuser = 1\n{example}")).is_err());
     }
 
     /// The packaged service starts from this file alone, without flags.

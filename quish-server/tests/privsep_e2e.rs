@@ -551,6 +551,28 @@ fn socket_dir_is_root_only_privsep() {
 mod lifecycle;
 #[path = "common/network.rs"]
 mod network;
+#[path = "common/oidc.rs"]
+mod oidc;
+
+#[test]
+#[ignore]
+fn oidc_reaches_root_only_through_the_map_privsep() {
+    let whoami = |map: &str, name: &str| {
+        let (config, signing) = oidc::oidc_setup_with(map);
+        let server = PrivsepServer::start_with_args(&["--config", config.to_str().unwrap()]);
+        let output = Command::new(quish_client())
+            .args([&format!("{name}@{}", server.addr), "id -un"])
+            .env("HOME", server.client_home())
+            .env("QUISH_OIDC_TOKEN", oidc::token_for(&signing, "idp|1", name))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let user = test_user();
+    assert_eq!(whoami("", &user), format!("{user}\n"));
+    assert_eq!(whoami("", "root"), "");
+    assert_eq!(whoami("[oidc.users]\n'idp|1' = 'root'", "root"), "root\n");
+}
 
 #[tokio::test]
 #[ignore]

@@ -4,8 +4,9 @@
 //! [`crate::parse_authorization`]) against an operator-provisioned **static JWKS
 //! file** read from disk on every attempt. There is deliberately **no network
 //! I/O**: the monitor never fetches keys or reaches an IdP (a JWKS fetcher
-//! process is a recorded follow-up, out of this slice). A validated token maps a
-//! configured claim verbatim to the local username.
+//! process is a recorded follow-up, out of this slice). The operator's map from
+//! `sub` to account decides who a validated token logs in. Without a map, a
+//! configured claim is the local username, verbatim.
 //!
 //! ## Crypto backend
 //!
@@ -117,6 +118,9 @@ pub struct OidcConfig {
     pub audience: String,
     /// Path to a static JWKS document (JSON), re-read on each attempt.
     pub jwks_file: PathBuf,
+    /// Local account for each `sub` claim. If set, no other token logs in and
+    /// `user_claim` is ignored: only `sub` is stable and unique for an issuer.
+    pub users: Option<HashMap<String, String>>,
     /// Claim whose value becomes the local username (verbatim). Default
     /// [`DEFAULT_USER_CLAIM`].
     pub user_claim: String,
@@ -150,6 +154,15 @@ impl OidcConfig {
             !self.user_claim.trim().is_empty(),
             "OIDC user_claim is blank"
         );
+        if let Some(users) = &self.users {
+            ensure!(!users.is_empty(), "the OIDC users map is empty");
+            ensure!(
+                users
+                    .iter()
+                    .all(|(sub, user)| !sub.trim().is_empty() && !user.trim().is_empty()),
+                "the OIDC users map has a blank sub or account"
+            );
+        }
         ensure!(
             self.max_token_age_secs > 0,
             "OIDC max_token_age_secs is zero"
@@ -251,6 +264,10 @@ impl OidcBackend {
         }
 
         let expires_at = UNIX_EPOCH.checked_add(Duration::from_secs(exp))?;
+        if let Some(users) = &self.cfg.users {
+            let user = users.get(claims.get("sub")?.as_str()?)?;
+            return Some((user.clone(), expires_at));
+        }
         let serde_json::Value::String(user) = claims.get_mut(&self.cfg.user_claim)?.take() else {
             return None;
         };
@@ -346,6 +363,7 @@ mod tests {
             issuer: "https://issuer.example".into(),
             audience: "quish".into(),
             jwks_file: idp.jwks_path.clone(),
+            users: None,
             user_claim: DEFAULT_USER_CLAIM.into(),
             max_token_age_secs: DEFAULT_MAX_TOKEN_AGE_SECS,
         }
@@ -417,6 +435,74 @@ mod tests {
                 expires_at: Some(expiry(&claims)),
             }
         );
+    }
+
+    fn mapped(idp: &TestIdp, users: &[(&str, &str)]) -> OidcConfig {
+        let users = users.iter().map(|&(sub, user)| (sub.into(), user.into()));
+        OidcConfig {
+            users: Some(users.collect()),
+            ..cfg_for(idp)
+        }
+    }
+
+    #[tokio::test]
+    async fn map_decides_by_exact_sub_and_ignores_the_name_claim() {
+        let idp = idp("k1");
+        let login = async |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut claims = valid_claims();
+            claims["preferred_username"] = "root".into();
+            change(&mut claims);
+            let token = mint(&idp.signing, Some("k1"), &claims);
+            match verdict(mapped(&idp, &[("abc", "bob"), ("ab", "eve")]), &token).await {
+                Verdict::Allow { user, .. } => Some(user),
+                _ => None,
+            }
+        };
+        assert_eq!(login(&|_| {}).await.as_deref(), Some("bob"));
+        let nameless = login(&|claims| {
+            claims.as_object_mut().unwrap().remove("preferred_username");
+        });
+        assert_eq!(nameless.await.as_deref(), Some("bob"));
+        for sub in [
+            serde_json::json!("other"),
+            serde_json::json!("bob"),
+            serde_json::json!("ABC"),
+            serde_json::json!(" abc"),
+            serde_json::json!(""),
+            serde_json::json!(["abc"]),
+            serde_json::json!(null),
+        ] {
+            let refused = login(&|claims| claims["sub"] = sub.clone()).await;
+            assert_eq!(refused, None, "{sub}");
+        }
+        let missing = login(&|claims| {
+            claims.as_object_mut().unwrap().remove("sub");
+        });
+        assert_eq!(missing.await, None);
+    }
+
+    #[tokio::test]
+    async fn denied_user_stays_denied_when_mapped() {
+        let idp = idp("k1");
+        let registry = crate::Registry::new(
+            vec![Box::new(OidcBackend::new(mapped(&idp, &[("abc", "bob")])))],
+            Duration::ZERO,
+            crate::UserPolicy {
+                deny_users: vec!["bob".into()],
+                ..Default::default()
+            },
+        );
+        let token = crate::bearer_header(&mint(&idp.signing, Some("k1"), &valid_claims()));
+        assert_eq!(registry.verdict(Some(&token), &conn()).await, Verdict::Deny);
+    }
+
+    #[test]
+    fn empty_or_blank_map_is_refused() {
+        let idp = idp("k1");
+        assert!(mapped(&idp, &[("abc", "bob")]).validate().is_ok());
+        for users in [&[][..], &[(" ", "bob")], &[("abc", "")]] {
+            assert!(mapped(&idp, users).validate().is_err(), "{users:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

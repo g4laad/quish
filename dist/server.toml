@@ -93,8 +93,12 @@ admission_lifetime_secs = 3600
 # OIDC bearer auth (experimental). Accept a short-lived JWT (a `Bearer` value
 # containing a `.`, sent by the client via QUISH_OIDC_TOKEN) validated against a
 # static, operator-provisioned JWKS file — NO network I/O, the monitor never
-# reaches an IdP. A validated token maps `user_claim` verbatim to the local user;
-# every failure is the same floored 401 as a bad credential. Pin public Ed25519
+# reaches an IdP. [oidc.users] maps each token's `sub` to a local account, and no
+# other token can log in. Without that table, quishd trusts the name in `user_claim`,
+# which people may be able to change at the IdP, and always refuses root; it warns at
+# startup, and 0.5.0 will require the table. If set, `user_claim` is ignored. See the
+# README for how to find a `sub`.
+# Every failure is the same floored 401 as a bad credential. Pin public Ed25519
 # keys only; verify issuer, audience and each kid/x independently. Requires iat.
 # Tokens are not channel-bound: keep lifetimes short and pair with `allow_users`
 # above so a whole IdP tenant can't log in by default. Uncomment the table to
@@ -106,3 +110,5 @@ admission_lifetime_secs = 3600
 # jwks_file = "/etc/quish/jwks.json"       # static JWKS document, re-read per attempt
 # user_claim = "preferred_username"        # claim mapped to the local user (default)
 # max_token_age_secs = 300                 # reject tokens older than this by `iat` (default 300)
+# [oidc.users]                             # `sub` claim = local account
+# "auth0|5f7c8ec7c33c6c004bbafe82" = "alice"
