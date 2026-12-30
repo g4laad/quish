@@ -26,7 +26,7 @@ mod transport;
 mod upload;
 mod worker;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
@@ -47,7 +47,7 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// UDP address to listen on. [default: [::]:4433]
+    /// UDP address to listen on. [default: [::]:4433, or 127.0.0.1:4433 in dev mode]
     #[arg(long)]
     listen: Option<SocketAddr>,
 
@@ -56,7 +56,7 @@ struct Args {
     path: Option<String>,
 
     /// Dev mode: accept any password for this user, single process, no privilege
-    /// drop — root-free local e2e.
+    /// drop — root-free local e2e. Refuses to run as root.
     #[arg(long, value_name = "USER")]
     dev_insecure_user: Option<String>,
 
@@ -181,7 +181,7 @@ fn main() -> anyhow::Result<()> {
         Some(p) => config::FileConfig::load(p)?,
         None => config::FileConfig::default(),
     };
-    let dev_user = args.dev_insecure_user.take();
+    let dev_user = args.dev_insecure_user.clone();
     let dev_totp_secret = args.dev_insecure_totp_secret.take();
     let settings = Settings::merge(args, file)?;
     if let Some(user) = dev_user {
@@ -243,11 +243,17 @@ impl Settings {
                 flags
             }
         };
+        // Dev mode accepts any password, so exposing it takes an explicit address.
+        let default_ip: IpAddr = if args.dev_insecure_user.is_some() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::UNSPECIFIED.into()
+        };
         Ok(Self {
             listen: args
                 .listen
                 .or(file.listen)
-                .unwrap_or_else(|| (std::net::Ipv6Addr::UNSPECIFIED, 4433).into()),
+                .unwrap_or_else(|| (default_ip, 4433).into()),
             path,
             privsep_dir: args
                 .privsep_dir
@@ -295,6 +301,10 @@ fn run_dev(
     dev_totp_secret: Option<String>,
     settings: Settings,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !nix::unistd::geteuid().is_root(),
+        "dev mode accepts any password, so it refuses to run as root; run it as a normal user"
+    );
     anyhow::ensure!(
         !settings.totp,
         "totp requires PAM in production; use --dev-insecure-totp-secret in dev mode"
@@ -377,6 +387,17 @@ mod tests {
         assert_eq!(merged.policy.allow_users, ["alice"]);
         assert_eq!(merged.admission_lifetime, Duration::from_secs(3600));
         assert_eq!(merged.listen, "[::]:4433".parse().unwrap());
+    }
+
+    #[test]
+    fn dev_mode_listens_beyond_this_machine_only_on_request() {
+        let listen = |flags: &[&str], file| {
+            let dev = [&["--dev-insecure-user", "alice"], flags].concat();
+            settings(&dev, file).unwrap().listen.to_string()
+        };
+        assert_eq!(listen(&[], ""), "127.0.0.1:4433");
+        assert_eq!(listen(&[], "listen = '[::]:443'"), "[::]:443");
+        assert_eq!(listen(&["--listen", "0.0.0.0:1"], ""), "0.0.0.0:1");
     }
 
     #[test]

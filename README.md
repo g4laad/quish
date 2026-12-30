@@ -163,10 +163,11 @@ gh attestation verify quishd --repo g4laad/quish   # likewise for each package
 
 ## Run
 
-**Dev mode** (single process, no root, any password for one user — for local e2e):
+**Dev mode** (single process, any password for one user — for local e2e). It listens
+only on `127.0.0.1` unless you set an address, and refuses to run as root:
 
 ```sh
-quishd --listen 127.0.0.1:4433 --dev-insecure-user "$USER"
+quishd --dev-insecure-user "$USER"
 QUISH_PASSWORD=x quish "$USER@127.0.0.1:4433" 'echo hi'   # exec
 quish "$USER@127.0.0.1:4433"                              # interactive shell
 ```

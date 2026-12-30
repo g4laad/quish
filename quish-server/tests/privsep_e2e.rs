@@ -242,6 +242,26 @@ fn run_client(server: &PrivsepServer, args: &[&str], password: Option<&str>) -> 
 
 #[test]
 #[ignore]
+fn dev_mode_refuses_to_run_as_root() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quishd"))
+        .args(["--dev-insecure-user", "root", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A server that starts anyway would run until killed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refuses to run as root"));
+}
+
+#[test]
+#[ignore]
 fn exec_runs_command_and_returns_output_privsep() {
     let user = test_user();
     let pw = test_password();
