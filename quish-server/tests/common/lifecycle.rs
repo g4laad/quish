@@ -1034,7 +1034,10 @@ async fn nohup_job_outlives_its_command_or_shell() {
                     cols: 80,
                     rows: 24,
                 }).await;
-                let input = format!("cd /tmp; {command}\nexit\n").into_bytes();
+                // GNU `nohup` gives up if it cannot tell a terminal what it redirects,
+                // and this one closes right away.
+                let command = command.replace(" &", " </dev/null >/dev/null 2>&1 &");
+                let input = format!("{command}\nexit\n").into_bytes();
                 stream.send_data(encode(&ChannelMessage::Data(input)).unwrap().into()).await.unwrap();
                 stream
             } else {
