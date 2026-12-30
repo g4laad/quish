@@ -175,7 +175,8 @@ cargo build --release                       # no PAM; production supports public
 cargo build --release --features pam -p quish-server   # + PAM (needs clang + libpam-dev)
 ```
 
-Building needs Rust 1.95 or newer.
+Building needs Rust 1.95 or newer. x86-64 and 64-bit ARM with glibc are supported and
+tested; there are packages for both.
 
 Both binaries and their packages build AWS-LC from source. Install a C compiler,
 Make and CMake (`build-essential cmake` on Debian/Ubuntu, `gcc gcc-c++ make cmake`
@@ -191,6 +192,9 @@ that produced them. In the download directory:
 sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify quishd --repo g4laad/quish   # likewise for each package
 ```
+
+The programs without a package are `quish` and `quishd` for x86-64, and `quish-aarch64`
+and `quishd-aarch64` for ARM.
 
 ## Run
 

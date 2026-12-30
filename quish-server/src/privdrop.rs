@@ -100,7 +100,8 @@ pub fn drop_to_worker(chroot_dir: &str, username: &str) -> Result<()> {
 /// pubkey), taking the union over the worker process and all its
 /// `spawn_blocking` threads, counting only syscalls made AFTER the filter
 /// installs (so privileged setup like `chroot`/`setuid`/`prctl` is excluded).
-/// x86-64 only — the aarch64 numbers are untested.
+/// `dist/test/run-privsep-e2e.sh` covers all of these on x86-64 and ARM64 with
+/// the filter enforcing.
 ///
 /// Entries are the observed syscalls plus a small margin of same-family
 /// siblings (batched/vectored I/O, `clone`/`exit_group`, `rt_sigreturn`,
@@ -148,6 +149,8 @@ const WORKER_SYSCALLS: &[libc::c_long] = &[
     // tokio reactor: epoll + eventfd wakeups + futex.
     libc::SYS_epoll_create1,
     libc::SYS_epoll_ctl,
+    // Other architectures only have `epoll_pwait`.
+    #[cfg(target_arch = "x86_64")]
     libc::SYS_epoll_wait,
     libc::SYS_epoll_pwait,
     libc::SYS_eventfd2,

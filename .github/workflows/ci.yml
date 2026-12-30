@@ -12,7 +12,10 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -53,7 +56,10 @@ jobs:
       - run: cargo check --locked --workspace --all-features
 
   e2e:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -69,9 +75,13 @@ jobs:
 
   # Real privilege-separated path (root monitor + chrooted worker + PAM + PTY)
   # exercised in a rootful podman container. Rootful is the reliable path for
-  # chroot/setuid, so run under sudo.
+  # chroot/setuid, so run under sudo. The system calls that the worker may make
+  # differ between architectures, so an emulator would not do.
   privsep-e2e:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and run privsep e2e
@@ -80,7 +90,12 @@ jobs:
   # Pinned: cargo-generate-rpm misreads the output of newer versions of `ldd`, and
   # then the RPM cannot be installed. An old glibc also keeps the programs portable.
   build:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -108,7 +123,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: quish-linux-x86_64
+          name: quish-linux-${{ matrix.arch }}
           path: |
             target/release/quishd
             target/release/quish
@@ -126,10 +141,13 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: quish-packages
+          name: quish-packages-${{ matrix.arch }}
           path: |
             target/debian/*.deb
             target/generate-rpm/*.rpm
+
+      - name: Install the packages and log in
+        run: sudo bash dist/test/packages.sh target/debian target/generate-rpm
 
   # On a v* tag, attach the build job's binaries + packages to a GitHub Release.
   # Package versions come from Cargo.toml, not the tag — bump the crate versions
@@ -148,12 +166,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
-      # quish-packages keeps target/{debian,generate-rpm}/ subdirs, so glob one
-      # level deeper to match files, not the directories.
+      # quish-packages-* keep target/{debian,generate-rpm}/ subdirs, so glob one
+      # level deeper to match files, not the directories. The x86-64 programs keep
+      # their plain names, which links and instructions use. The licence files are the
+      # same for both.
       - name: Collect files and checksums
         run: |
           mkdir assets
-          cp LICENSE-* artifacts/quish-linux-x86_64/* artifacts/quish-packages/*/* assets/
+          cp LICENSE-* artifacts/quish-linux-x86_64/* artifacts/quish-packages-*/*/* assets/
+          for program in quish quishd; do
+            cp "artifacts/quish-linux-aarch64/$program" "assets/$program-aarch64"
+          done
           cd assets
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .
