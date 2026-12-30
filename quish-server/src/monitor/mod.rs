@@ -14,16 +14,18 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use base64::prelude::{BASE64_STANDARD, Engine};
+use quish_auth::AccountRegistry;
 use rustix::process;
 use tokio_seqpacket::UnixSeqpacketListener;
 use tracing::info;
 
 use crate::ipc;
 use control::serve_control;
-use identity::{build_registry, host_identity};
+use identity::{HostIdentity, build_registry, host_identity};
 pub(crate) use identity::{generate_identity, provision};
 pub(crate) use login::run_login_helper;
 pub(crate) use sessions::{spawn_local, supervise_child};
@@ -47,14 +49,53 @@ pub struct Config {
     pub oidc: Option<quish_auth::oidc::OidcConfig>,
 }
 
-/// Run the monitor: load the host key, wire up sockets, launch the worker,
-/// and serve RPCs until it exits.
-pub fn run(cfg: Config) -> Result<()> {
+/// A configuration that passed every check a start makes before it opens the port.
+pub struct Prepared {
+    cfg: Config,
+    identity: HostIdentity,
+    registry: Arc<AccountRegistry>,
+}
+
+/// Check the configuration and load what the monitor needs. `--check-config` runs
+/// only this, so it must not change or create anything, nor contact a running
+/// server.
+pub fn prepare(mut cfg: Config) -> Result<Prepared> {
+    anyhow::ensure!(
+        nix::unistd::geteuid().is_root(),
+        "quishd must run as root: it reads the host key and starts sessions as other users"
+    );
     let identity = host_identity(&cfg.host_key)?;
+    crate::privdrop::worker_account(&cfg.worker_user)?;
+    #[cfg(feature = "pam")]
+    if !["/etc/pam.d/quish", "/usr/lib/pam.d/quish"]
+        .iter()
+        .any(|policy| Path::new(policy).exists())
+    {
+        tracing::warn!(
+            "no PAM policy /etc/pam.d/quish; PAM uses its policy for other services, which \
+             often refuses every login"
+        );
+    }
+    let policy = std::mem::take(&mut cfg.policy);
+    let registry = build_registry(cfg.totp, cfg.pubkey_totp, policy, cfg.oidc.take())?;
+    Ok(Prepared {
+        cfg,
+        identity,
+        registry,
+    })
+}
+
+/// Run the monitor: wire up sockets, launch the worker, and serve RPCs until it
+/// exits.
+pub fn run(prepared: Prepared) -> Result<()> {
+    let Prepared {
+        cfg,
+        identity,
+        registry,
+    } = prepared;
     let scheme = identity.signer.scheme();
     let fingerprint = quish_proto::cert_fingerprint(&identity.cert);
     info!(%fingerprint, ?scheme, "host certificate SHA-256");
-    let registry = build_registry(cfg.totp, cfg.pubkey_totp, cfg.policy, cfg.oidc)?;
     crate::nofile::raise();
 
     // Root-only socket dir: a sibling of the chroot dir so it isn't exposed inside

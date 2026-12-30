@@ -88,6 +88,11 @@ struct Args {
     #[arg(long, value_name = "PATH", exclusive = true)]
     provision_host_key: Option<PathBuf>,
 
+    /// Check the settings as a start would, then exit. Needs root. Opens no port and
+    /// leaves a running server alone.
+    #[arg(long, conflicts_with = "dev_insecure_user")]
+    check_config: bool,
+
     /// Existing PKCS#8 DER host key with a sibling .crt (required outside dev mode).
     #[arg(long, value_name = "PATH")]
     host_key: Option<PathBuf>,
@@ -181,13 +186,14 @@ fn main() -> anyhow::Result<()> {
         Some(p) => config::FileConfig::load(p)?,
         None => config::FileConfig::default(),
     };
+    let check_config = args.check_config;
     let dev_user = args.dev_insecure_user.clone();
     let dev_totp_secret = args.dev_insecure_totp_secret.take();
     let settings = Settings::merge(args, file)?;
     if let Some(user) = dev_user {
         return run_dev(user, dev_totp_secret, settings);
     }
-    monitor::run(monitor::Config {
+    let prepared = monitor::prepare(monitor::Config {
         listen: settings.listen,
         path: settings.path,
         chroot_dir: settings.privsep_dir,
@@ -202,7 +208,12 @@ fn main() -> anyhow::Result<()> {
         pubkey_totp: settings.pubkey_totp,
         policy: settings.policy,
         oidc: settings.oidc,
-    })
+    })?;
+    if check_config {
+        println!("configuration OK");
+        return Ok(());
+    }
+    monitor::run(prepared)
 }
 
 /// Effective configuration: CLI flag, then config file, then built-in default.
@@ -398,6 +409,14 @@ mod tests {
         assert_eq!(listen(&[], ""), "127.0.0.1:4433");
         assert_eq!(listen(&[], "listen = '[::]:443'"), "[::]:443");
         assert_eq!(listen(&["--listen", "0.0.0.0:1"], ""), "0.0.0.0:1");
+    }
+
+    #[test]
+    fn only_a_production_start_can_be_checked() {
+        let parse = |flags: &[&str]| Args::try_parse_from([&["quishd"], flags].concat());
+        assert!(parse(&["--check-config", "--host-key", "k", "--totp"]).is_ok());
+        assert!(parse(&["--check-config", "--dev-insecure-user", "alice"]).is_err());
+        assert!(parse(&["--check-config", "--provision-host-key", "k"]).is_err());
     }
 
     #[test]

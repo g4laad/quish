@@ -278,6 +278,21 @@ async fn sessions_survive_a_change_of_the_client_address() {
     network::roam(server.addr, &server.fingerprint, "testuser", "anything").await;
 }
 
+#[test]
+#[ignore]
+fn production_and_its_check_explain_that_they_need_root() {
+    for extra in [&[][..], &["--check-config"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_quishd"))
+            .args(["--host-key", "/nonexistent"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("must run as root"), "{error}");
+    }
+}
+
 fn test_user() -> &'static str {
     "testuser"
 }

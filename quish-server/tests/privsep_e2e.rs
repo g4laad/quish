@@ -571,6 +571,109 @@ fn socket_dir_is_root_only_privsep() {
     drop(server);
 }
 
+/// What a start with a configuration file says before it opens the port.
+struct Startup {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+}
+
+impl Startup {
+    /// Provisions a host key and writes a configuration that ends with `extra`.
+    fn new(extra: &str) -> Self {
+        let dir = private_dir();
+        let key = dir.path().join("host.der");
+        let output = Command::new(env!("CARGO_BIN_EXE_quishd"))
+            .arg("--provision-host-key")
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let config = dir.path().join("server.toml");
+        let text = format!(
+            "listen = '127.0.0.1:0'\nprivsep_dir = '/run/quishd'\nhost_key = '{}'\n{extra}\n",
+            key.display()
+        );
+        std::fs::write(&config, text).unwrap();
+        Self { dir, config }
+    }
+
+    fn check(&self) -> Output {
+        self.quishd(&["--check-config"])
+    }
+
+    fn quishd(&self, args: &[&str]) -> Output {
+        // A start that should fail but works would otherwise run for good.
+        Command::new("timeout")
+            .args(["10", env!("CARGO_BIN_EXE_quishd"), "--config"])
+            .arg(&self.config)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// The check and a real start must both fail, for the same reason.
+    fn assert_refused(&self, reason: &str) {
+        let check = self.check();
+        let start = self.quishd(&[]);
+        for output in [&check, &start] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+        }
+        assert_eq!(check.stderr, start.stderr);
+        let error = String::from_utf8(check.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+#[ignore]
+fn check_config_refuses_what_a_start_refuses_privsep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let good = Startup::new("");
+    let output = good.check();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.ends_with("configuration OK\n"), "{stdout}");
+
+    Startup::new("no_such_key = 1").assert_refused("no_such_key");
+    Startup::new("privsep_user = 'nosuchuser'").assert_refused("no such user: nosuchuser");
+    Startup::new("privsep_user = 'root'").assert_refused("as root user");
+    Startup::new("require_composite_users = ['nosuchuser']").assert_refused("no such user");
+    let key = good.dir.path().join("host.der");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    good.assert_refused("ownership or permissions");
+    std::fs::remove_file(key).unwrap();
+    good.assert_refused("reading host key");
+}
+
+#[test]
+#[ignore]
+fn check_config_leaves_a_running_server_alone_privsep() {
+    let server = PrivsepServer::start();
+    let (mut shell, _stdin) = spawn_interactive_client(&server, &test_user(), &test_password());
+    let run = || {
+        let mut names: Vec<_> = std::fs::read_dir("/run")
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = run();
+    let startup = Startup::new("");
+    let listen = format!("--listen={}", server.addr);
+    let output = startup.quishd(&["--check-config", &listen]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(run(), before);
+    assert_eq!(std::fs::read_dir(&startup.dir).unwrap().count(), 3);
+    assert!(shell.try_wait().unwrap().is_none(), "the shell ended");
+    let target = format!("{}@{}", test_user(), server.addr);
+    let output = run_client(&server, &[&target, "true"], Some(&test_password()));
+    assert!(output.status.success(), "{output:?}");
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+}
+
 #[path = "common/lifecycle.rs"]
 mod lifecycle;
 #[path = "common/network.rs"]

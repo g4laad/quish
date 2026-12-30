@@ -203,8 +203,20 @@ backup or provision under a different basename and authorize it separately.
 
 Instead of flags you can use a TOML config (`quishd --config /etc/quish/server.toml`,
 see `dist/server.toml`); any CLI flag overrides the file. The packaged systemd
-service loads that path: edit it and restart `quishd`. Privileged ports (`<1024`)
-work — the worker binds while still root, then drops privileges.
+service loads that path. Privileged ports (`<1024`) work — the worker binds while
+still root, then drops privileges.
+
+**Check your changes before a restart:**
+
+```sh
+sudo quishd --config /etc/quish/server.toml --check-config
+```
+
+This prints `configuration OK`, or the error that would stop a start, with status 1.
+Warnings do not change the status. It accepts the same flags as a start, opens no
+port, changes nothing and leaves a running server alone. It cannot promise that a
+start works: another program may use the port, for example, and it does not try the
+PAM modules.
 
 ## Client auth
 
@@ -660,7 +672,10 @@ and a `sysusers.d` entry for the `quish` account.
 
 **Upgrading a package does not restart `quishd`**, because a restart ends every
 session. The previous version keeps running until you run `systemctl restart quishd`,
-so do that soon after a security fix.
+so do that soon after a security fix. If `quishd` is enabled or running, the package
+checks `/etc/quish/server.toml` with the new version and prints a warning if it would
+not start. If a drop-in replaces `ExecStart`, run
+[`--check-config`](#run) with those flags yourself.
 
 ### Cryptography rollout
 

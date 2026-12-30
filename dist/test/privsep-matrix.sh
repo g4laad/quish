@@ -8,7 +8,7 @@ opts=(--ignored --nocapture --test-threads=1)
 
 echo 'Production without PAM (public keys only)'
 "${test_cmd[@]}" -- "${opts[@]}" composite_minimum_privsep pubkey_auth_as_root_privsep preauth_baseline \
-  account_with_a_missing_shell locked_account
+  account_with_a_missing_shell locked_account check_config_refuses
 
 echo 'Production with PAM'
 "${test_cmd[@]}" --features pam -- "${opts[@]}"

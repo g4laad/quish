@@ -1,5 +1,8 @@
-# quish server configuration. The packaged systemd unit loads this file; restart
-# quishd after a change. Otherwise pass `quishd --config /etc/quish/server.toml`.
+# quish server configuration. The packaged systemd unit loads this file. After a
+# change, check it, then restart quishd:
+#   sudo quishd --config /etc/quish/server.toml --check-config
+#   sudo systemctl restart quishd     # ends every session
+# Without the unit, pass `quishd --config /etc/quish/server.toml`.
 # CLI flags override these values. Production requires host_key or --host-key.
 
 # UDP address to listen on. Privileged ports (<1024) are supported: the worker

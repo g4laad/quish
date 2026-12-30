@@ -55,14 +55,20 @@ fn drop_to_session(user: &str, uid: Uid, gid: Gid) -> Result<()> {
     Ok(())
 }
 
+/// The account that the worker runs as, which must not be root.
+pub(crate) fn worker_account(name: &str) -> Result<User> {
+    let user = lookup_user(name).context("privsep_user")?;
+    if user.uid.is_root() {
+        bail!("refusing to run worker as root user {name}");
+    }
+    Ok(user)
+}
+
 /// Worker privilege drop: chroot into `chroot_dir`, then irrevocably drop to
 /// `username` (fixed unprivileged account) and set `no_new_privs`. Must run while
 /// still root, after all root-only setup (binding, socket connect) is done.
 pub fn drop_to_worker(chroot_dir: &str, username: &str) -> Result<()> {
-    let user = lookup_user(username)?;
-    if user.uid.is_root() {
-        bail!("refusing to run worker as root user {username}");
-    }
+    let user = worker_account(username)?;
 
     chroot(chroot_dir).with_context(|| format!("chroot {chroot_dir}"))?;
     chdir("/").context("chdir / after chroot")?;
