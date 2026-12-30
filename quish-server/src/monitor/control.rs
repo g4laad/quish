@@ -281,8 +281,19 @@ async fn control_loop(
                 };
                 reply(&sock, id, response).await?;
             }
-            Request::SpawnShell { grant, term } => {
-                let operation = Operation::Session(Program::Shell { term });
+            Request::SpawnShell {
+                grant,
+                command,
+                term,
+                cols,
+                rows,
+            } => {
+                let operation = Operation::Session(Program::Terminal {
+                    command,
+                    term,
+                    cols,
+                    rows,
+                });
                 st.look_up(&sock, id, grant, operation).await?;
             }
             Request::SpawnExec { grant, command } => {
@@ -530,8 +541,8 @@ impl State {
         }
         let session_id = self.next_session_id();
         let kind = match program {
-            Program::Shell { .. } => "shell",
-            Program::Exec { .. } => "command",
+            Program::Terminal { command: None, .. } => "shell",
+            Program::Terminal { .. } | Program::Exec { .. } => "command",
         };
         let exit = record_session(session_id, grant.conn_id, user.name, kind, login.exit);
         let session = Session {
@@ -903,15 +914,21 @@ mod tests {
         let (monitor, _worker) = UnixSeqpacket::pair().unwrap();
         tokio::task::LocalSet::new()
             .run_until(async {
-                for code in [Some(37), None] {
+                let command = || "deploy --token s3cret".to_owned();
+                let exec = Program::Exec { command: command() };
+                let terminal = Program::Terminal {
+                    command: Some(command()),
+                    term: "xterm".into(),
+                    cols: 80,
+                    rows: 24,
+                };
+                for (program, code) in [(exec, Some(37)), (terminal, None)] {
                     let (start, _streams) = oneshot::channel();
                     let (finish, exit) = oneshot::channel();
                     let pending = Pending {
                         id: 1,
                         grant,
-                        program: Program::Exec {
-                            command: "deploy --token s3cret".into(),
-                        },
+                        program,
                         login: Opening {
                             opened: oneshot::channel().1,
                             start,

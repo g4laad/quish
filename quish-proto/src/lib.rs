@@ -176,7 +176,8 @@ pub const MAX_FRAME_LEN: usize = 64 * 1024;
 /// Width of the big-endian length prefix that precedes every frame body.
 pub const LEN_PREFIX: usize = 4;
 
-/// First frame the client sends on a freshly opened channel stream.
+/// First frame the client sends on a freshly opened channel stream. Postcard
+/// numbers the variants by position, so add new ones at the end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum ChannelOpen {
     /// Interactive session on a PTY of the given terminal type and size.
@@ -223,6 +224,22 @@ pub enum ChannelOpen {
     /// before the terminal `ExitStatus`. The first entry is the directory itself,
     /// named `.`; the others have no particular order.
     ListDir { path: String },
+    /// Like `Exec`, but on a PTY, and then the channel works like `Shell`. Only for
+    /// servers with [`Capabilities::exec_terminal`].
+    ExecTerminal {
+        command: String,
+        term: String,
+        cols: u16,
+        rows: u16,
+    },
+}
+
+impl ChannelOpen {
+    /// Whether the channel is a terminal: it carries `Data` and `Resize`, and
+    /// interrupts are input.
+    pub fn has_terminal(&self) -> bool {
+        matches!(self, Self::Shell { .. } | Self::ExecTerminal { .. })
+    }
 }
 
 /// Exit status of [`ChannelOpen::ReadFile`] if the path is a directory (`EISDIR`).
@@ -269,7 +286,7 @@ pub enum ChannelMessage {
     Data(Vec<u8>),
     /// stderr bytes (server→client, exec channels only).
     DataErr(Vec<u8>),
-    /// Terminal resize (client→server, shell channels only).
+    /// Terminal resize (client→server, only if the channel has a terminal).
     Resize { cols: u16, rows: u16 },
     /// Process exit code; last frame server→client, closes the channel.
     ExitStatus(i32),
@@ -674,6 +691,71 @@ mod tests {
         let msg = AcceptedSignal { conn_ref: 7 };
         let got: AcceptedSignal = decode(&encode(&msg).unwrap()[LEN_PREFIX..]).unwrap();
         assert_eq!(got, msg);
+    }
+
+    /// Released versions exchange exactly these bytes.
+    #[test]
+    fn channel_open_encoding_is_stable() {
+        let path = || "p".to_owned();
+        for (open, expected) in [
+            (
+                ChannelOpen::Shell {
+                    term: "vt".into(),
+                    cols: 300,
+                    rows: 24,
+                },
+                &b"\x00\x02vt\xac\x02\x18"[..],
+            ),
+            (
+                ChannelOpen::Exec {
+                    command: "id".into(),
+                },
+                b"\x01\x02id",
+            ),
+            (
+                ChannelOpen::Forward {
+                    host: "h".into(),
+                    port: 80,
+                },
+                b"\x02\x01h\x50",
+            ),
+            (ChannelOpen::ReadFile { path: path() }, b"\x03\x01p"),
+            (
+                ChannelOpen::WriteFile {
+                    path: path(),
+                    mode: 0o644,
+                },
+                b"\x04\x01p\xa4\x03",
+            ),
+            (
+                ChannelOpen::MkDir {
+                    path: path(),
+                    mode: 0o755,
+                },
+                b"\x05\x01p\xed\x03",
+            ),
+            (
+                ChannelOpen::RemoteForwardListen {
+                    bind: "h".into(),
+                    port: 8080,
+                },
+                b"\x06\x01h\x90\x3f",
+            ),
+            (ChannelOpen::RemoteForwardData { conn_ref: 42 }, b"\x07\x2a"),
+            (ChannelOpen::ListDir { path: path() }, b"\x08\x01p"),
+            (
+                ChannelOpen::ExecTerminal {
+                    command: "id".into(),
+                    term: "vt".into(),
+                    cols: 300,
+                    rows: 24,
+                },
+                b"\x09\x02id\x02vt\xac\x02\x18",
+            ),
+        ] {
+            assert_eq!(&encode(&open).unwrap()[LEN_PREFIX..], expected);
+            assert_eq!(decode::<ChannelOpen>(expected).unwrap(), open);
+        }
     }
 
     #[test]

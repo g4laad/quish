@@ -21,6 +21,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use quish_auth::totp::{self, Algorithm as TotpAlgorithm};
+use quish_client::Connection;
 use quish_proto::{ChannelMessage, ChannelOpen};
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
@@ -63,8 +64,14 @@ struct ConnectArgs {
     #[arg(short = 'R', long = "remote-forward")]
     remote_forward: Vec<String>,
 
+    /// Give the command a terminal, for programs such as `sudo` and `vim`. Its error
+    /// output arrives mixed with its output. Needs a terminal here, too, and quishd
+    /// 0.5.0 or newer. A shell on a terminal always has one.
+    #[arg(short, long)]
+    terminal: bool,
+
     /// Run no shell or command: only forward ports until interrupted.
-    #[arg(short = 'N', long, conflicts_with = "command")]
+    #[arg(short = 'N', long, conflicts_with_all = ["command", "terminal"])]
     no_command: bool,
 
     /// Command to run (empty = interactive shell). Forwards run alongside it.
@@ -529,6 +536,8 @@ fn cli() -> Result<()> {
     let mut remote_forward = resolved.remote_forward;
     local_forward.extend(args.connect.local_forward);
     remote_forward.extend(args.connect.remote_forward);
+    // A malformed spec must fail before any network I/O.
+    let forwards = Forwards::parse(&local_forward, &remote_forward)?;
 
     // Output that belongs to the result was written before `run` returned.
     let code = block_on(
@@ -537,9 +546,9 @@ fn cli() -> Result<()> {
             source,
             options,
             args.connect.command,
+            args.connect.terminal,
             args.connect.no_command,
-            local_forward,
-            remote_forward,
+            forwards,
         ),
         Duration::ZERO,
     )?;
@@ -554,24 +563,34 @@ async fn run(
     source: mux::Source,
     options: mux::Options,
     command: Vec<String>,
+    terminal: bool,
     no_command: bool,
-    local_forwards: Vec<String>,
-    remote_forwards: Vec<String>,
+    forwards: Forwards,
 ) -> Result<i32> {
-    // A malformed spec must fail before any network I/O.
-    let forwards = Forwards::parse(&local_forwards, &remote_forwards)?;
-
     anyhow::ensure!(
         !no_command || !forwards.is_empty(),
         "-N needs a forward: pass -L or -R, or configure one for this host"
     );
 
+    let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if terminal && !on_terminal && !command.is_empty() {
+        terminal::notice(format_args!(
+            "standard input is not a terminal, so the command gets none either"
+        ));
+    }
+
     mux::run(&target, &source, options, async |conn| {
         if no_command {
             return forward::run(conn, forwards).await;
         }
-        let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
-        let session = terminal::run_channel(conn, program(&command, on_terminal));
+        let open = program(&command, terminal, on_terminal);
+        // Without a terminal, the command could hang at a question for a password,
+        // or show it.
+        anyhow::ensure!(
+            !matches!(open, ChannelOpen::ExecTerminal { .. }) || conn.capabilities().exec_terminal,
+            "the server cannot give commands a terminal; it needs quishd 0.5.0 or newer"
+        );
+        let session = terminal::run_channel(conn, open);
         if forwards.is_empty() {
             return session.await;
         }
@@ -582,21 +601,27 @@ async fn run(
 
 /// The command, or else a login shell. Like OpenSSH, only stdin decides whether
 /// the shell gets a terminal. A terminal has no end of input, so a shell that
-/// reads a pipe or file runs as a command instead.
-fn program(command: &[String], on_terminal: bool) -> ChannelOpen {
-    if !command.is_empty() {
+/// reads a pipe or file runs as a command instead. A command only gets a terminal
+/// if the user also asks for it with `terminal`.
+fn program(command: &[String], terminal: bool, on_terminal: bool) -> ChannelOpen {
+    let shell = command.is_empty();
+    if !on_terminal || !(shell || terminal) {
         return ChannelOpen::Exec {
-            command: command.join(" "),
-        };
-    }
-    if !on_terminal {
-        return ChannelOpen::Exec {
-            command: r#"exec "$SHELL" -l"#.into(),
+            command: if shell {
+                r#"exec "$SHELL" -l"#.into()
+            } else {
+                command.join(" ")
+            },
         };
     }
     let (cols, rows) = terminal::winsize();
-    ChannelOpen::Shell {
-        term: std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
+    let term = std::env::var("TERM").unwrap_or_else(|_| "xterm".into());
+    if shell {
+        return ChannelOpen::Shell { term, cols, rows };
+    }
+    ChannelOpen::ExecTerminal {
+        command: command.join(" "),
+        term,
         cols,
         rows,
     }
@@ -817,16 +842,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_shell_on_a_terminal_gets_a_terminal() {
+    fn commands_get_a_terminal_only_on_request_and_shells_whenever_there_is_one() {
         let command = ["echo".to_owned(), "a  b".to_owned()];
-        for on_terminal in [true, false] {
+        for (terminal, on_terminal) in [(false, true), (false, false), (true, false)] {
             assert!(matches!(
-                program(&command, on_terminal),
+                program(&command, terminal, on_terminal),
                 ChannelOpen::Exec { command } if command == "echo a  b"
             ));
         }
-        assert!(matches!(program(&[], true), ChannelOpen::Shell { .. }));
-        assert!(matches!(program(&[], false), ChannelOpen::Exec { .. }));
+        assert!(matches!(
+            program(&command, true, true),
+            ChannelOpen::ExecTerminal { command, .. } if command == "echo a  b"
+        ));
+        for terminal in [true, false] {
+            let shell = |on_terminal| program(&[], terminal, on_terminal);
+            assert!(matches!(shell(true), ChannelOpen::Shell { .. }));
+            assert!(matches!(shell(false), ChannelOpen::Exec { .. }));
+        }
+    }
+
+    #[test]
+    fn terminal_flag_excludes_no_command_and_stays_out_of_the_command() {
+        let parse = |args: &[&str]| Args::try_parse_from([&["quish"], args].concat());
+        let error = parse(&["-t", "-N", "host"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let args = parse(&["-t", "host", "ls", "-t"]).unwrap().connect;
+        assert!(args.terminal);
+        assert_eq!(args.command, ["ls", "-t"]);
+        assert!(!parse(&["host", "ls", "-t"]).unwrap().connect.terminal);
     }
 
     #[test]

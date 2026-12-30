@@ -153,14 +153,22 @@ pub(crate) async fn supervise_child(
 
 /// What a login session runs.
 pub(super) enum Program {
-    Shell { term: String },
-    Exec { command: String },
+    /// A command on a PTY, or else a login shell.
+    Terminal {
+        command: Option<String>,
+        term: String,
+        cols: u16,
+        rows: u16,
+    },
+    Exec {
+        command: String,
+    },
 }
 
 /// Both ends of a login session's standard streams.
 pub(super) struct Streams {
     pub child: [OwnedFd; 3],
-    /// PTY slave path for a shell to acquire as its controlling terminal.
+    /// PTY slave path for the program to acquire as its controlling terminal.
     pub tty: Option<String>,
     /// PTY master, or the stdin, stdout and stderr pipe ends, for the worker.
     pub worker: Vec<OwnedFd>,
@@ -169,14 +177,19 @@ pub(super) struct Streams {
 impl Program {
     pub(super) fn configure<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
         match self {
-            Self::Shell { term } => cmd.env(ipc::ENV_SESS_TERM, term),
+            Self::Terminal { command, term, .. } => {
+                if let Some(command) = command {
+                    cmd.env(ipc::ENV_SESS_COMMAND, command);
+                }
+                cmd.env(ipc::ENV_SESS_TERM, term)
+            }
             Self::Exec { command } => cmd.env(ipc::ENV_SESS_COMMAND, command),
         }
     }
 
     pub(super) fn streams(&self, uid: u32) -> Result<Streams> {
         match self {
-            Self::Shell { .. } => {
+            &Self::Terminal { cols, rows, .. } => {
                 let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC)
                     .context("posix_openpt")?;
                 grantpt(&master).context("grantpt")?;
@@ -192,6 +205,8 @@ impl Program {
                 // It belongs to whoever opened the master. Programs such as
                 // screen and pinentry reopen it by name as the user.
                 fchown(&slave, Some(uid), None).context("chown pts")?;
+                // Before the program starts: it may read the size only once.
+                crate::channel::resize(&slave, cols, rows).context("size pts")?;
                 Ok(Streams {
                     child: [slave.try_clone()?, slave.try_clone()?, slave],
                     tty: Some(path),
@@ -226,7 +241,18 @@ pub(crate) fn spawn_local(request: Request) -> Result<Spawned> {
         user.shell = shell.into();
     }
     let program = match request {
-        Request::SpawnShell { term, .. } => Program::Shell { term },
+        Request::SpawnShell {
+            command,
+            term,
+            cols,
+            rows,
+            ..
+        } => Program::Terminal {
+            command,
+            term,
+            cols,
+            rows,
+        },
         Request::SpawnExec { command, .. } => Program::Exec { command },
         other => {
             let (child, fds) = match other {

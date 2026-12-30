@@ -119,7 +119,7 @@ pub(crate) const DEFAULT_MAX_AUTH_FAILS: u32 = 6;
 
 /// What this program can do, whatever its settings allow.
 const CAPABILITIES: Capabilities = Capabilities {
-    exec_terminal: false,
+    exec_terminal: true,
 };
 
 /// CLOCK_MONOTONIC pauses during suspend. Keep the verified absolute expiry

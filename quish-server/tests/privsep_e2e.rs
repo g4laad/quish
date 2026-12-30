@@ -358,18 +358,28 @@ fn no_seccomp_flag_still_serves_privsep() {
 }
 
 /// Spawn the real `quish` client in INTERACTIVE (shell) mode against `server`.
-/// Only a terminal on stdin gets a remote PTY, so return the other end of one to
-/// type into. Waits for the prompt: raw mode is then set.
+/// Only a terminal on stdin gets a remote PTY. Waits for the prompt.
 fn spawn_interactive_client(
     server: &PrivsepServer,
     user: &str,
+    password: &str,
+) -> (Child, std::fs::File) {
+    // No command => shell channel.
+    spawn_on_terminal(server, &[&format!("{user}@{}", server.addr)], password)
+}
+
+/// Run the real `quish` client on a new terminal. Returns the end of it to type
+/// into, once there is output: raw mode is then set.
+fn spawn_on_terminal(
+    server: &PrivsepServer,
+    args: &[&str],
     password: &str,
 ) -> (Child, std::fs::File) {
     let quish = quish_client();
     let home = server.client_home();
     let pty = nix::pty::openpty(None, None).unwrap();
     let mut child = Command::new(&quish)
-        .arg(format!("{user}@{}", server.addr)) // no command => shell channel
+        .args(args)
         .env("HOME", &home)
         .env("QUISH_PASSWORD", password)
         .stdin(pty.slave)
@@ -378,8 +388,64 @@ fn spawn_interactive_client(
         .spawn()
         .expect("spawn interactive quish client");
     let stdout = child.stdout.as_mut().unwrap();
-    stdout.read_exact(&mut [0]).expect("no shell prompt");
+    stdout.read_exact(&mut [0]).expect("no output");
     (child, pty.master.into())
+}
+
+/// `-t` serves programs that insist on a terminal, such as `sudo`: they open it by
+/// name and turn its echo off while someone types a password.
+#[test]
+#[ignore]
+fn command_with_a_terminal_reads_a_password_without_showing_it_privsep() {
+    let server = PrivsepServer::start();
+    let target = format!("{}@{}", test_user(), server.addr);
+    let ask = "exec </dev/tty || exit 9; stty -echo; printf Password:; read -r secret; \
+               stty echo; echo; echo length-${#secret}; id -un; exit 7";
+
+    let out = run_client(&server, &[&target, ask], Some(&test_password()));
+    assert!(!out.status.success(), "found a terminal: {out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let once = "open_session\nclose_session\n";
+    assert_eq!(server.pam_events(), once);
+
+    let (mut child, mut keyboard) =
+        spawn_on_terminal(&server, &["-t", &target, ask], &test_password());
+    keyboard.write_all(b"typed-s3cret\n").unwrap();
+    // The first letter showed that it was running.
+    let mut output = String::new();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_to_string(&mut output).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(7), "{output}");
+    let expected = format!("assword:\r\nlength-12\r\n{}\r\n", test_user());
+    assert_eq!(output, expected);
+    assert_eq!(server.pam_events(), once.repeat(2));
+}
+
+#[tokio::test]
+#[ignore]
+async fn losing_the_client_ends_a_command_with_a_terminal_privsep() {
+    lifecycle::bounded(async {
+        let server = PrivsepServer::start();
+        let target = format!("{}@{}", test_user(), server.addr);
+        // It ignores the hangup of its terminal.
+        let command = "trap '' HUP; echo; echo $$; exec sleep 60";
+        let args = ["-t", &target, command];
+        let (mut child, _keyboard) = spawn_on_terminal(&server, &args, &test_password());
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        // The rest of the first, empty line.
+        lines.next().unwrap().unwrap();
+        let pid = lines.next().unwrap().unwrap().trim().parse().unwrap();
+        assert_eq!(server.pam_events(), "open_session\n");
+        let client = nix::unistd::Pid::from_raw(child.id() as i32);
+        nix::sys::signal::kill(client, nix::sys::signal::Signal::SIGHUP).unwrap();
+        lifecycle::reaped(pid).await;
+        assert_eq!(child.wait().unwrap().code(), Some(129));
+        while server.pam_events() == "open_session\n" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.pam_events(), "open_session\nclose_session\n");
+    })
+    .await;
 }
 
 /// Without a terminal, a login shell runs what it reads and ends.

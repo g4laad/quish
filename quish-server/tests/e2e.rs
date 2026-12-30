@@ -811,11 +811,12 @@ fn exec_propagates_nonzero_exit_code() {
 }
 
 /// Run the client without a command, in a home without startup files.
-fn run_shell(stdin: Stdio, input: &[u8]) -> Output {
+fn run_shell(args: &[&str], stdin: Stdio, input: &[u8]) -> Output {
     let home = tempfile::tempdir().unwrap();
     let server = DevServer::start_with_home("testuser", home.path());
     server.seed_pin(home.path());
     let mut child = Command::new(Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"))
+        .args(args)
         .arg(format!("testuser@{}", server.addr))
         .env("HOME", home.path())
         .env("QUISH_PASSWORD", "anything")
@@ -833,12 +834,12 @@ fn run_shell(stdin: Stdio, input: &[u8]) -> Output {
 #[test]
 #[ignore]
 fn piped_shell_runs_its_input_and_ends() {
-    let out = run_shell(Stdio::piped(), b"echo out; echo err >&2; exit 7\n");
+    let out = run_shell(&[], Stdio::piped(), b"echo out; echo err >&2; exit 7\n");
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     assert_eq!(out.stdout, b"out\n");
     assert!(out.stderr.starts_with(b"err\n"), "{out:?}");
 
-    let out = run_shell(Stdio::null(), b"");
+    let out = run_shell(&[], Stdio::null(), b"");
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
 
     // More than the stream may buffer.
@@ -849,20 +850,128 @@ fn piped_shell_runs_its_input_and_ends() {
         input.push(b'\n');
     }
     input.extend_from_slice(b"END\n");
-    let out = run_shell(Stdio::piped(), &input);
+    let out = run_shell(&[], Stdio::piped(), &input);
     assert_eq!(out.stdout.trim_ascii(), b"3000000", "{:?}", out.stderr);
 }
 
 #[test]
 #[ignore]
 fn shell_on_a_terminal_gets_a_terminal() {
+    // Without a command, `-t` changes nothing.
+    for args in [&[][..], &["-t"]] {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut master = std::fs::File::from(pty.master);
+        // Still in line mode, but the shell reads the same bytes once it has started.
+        let input = b"tty\nshopt -q login_shell && echo login-$((40 + 2))\nexit 3\n";
+        master.write_all(input).unwrap();
+        let out = run_shell(args, pty.slave.into(), b"");
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert!(shown.contains("/dev/pts/"), "{shown}");
+        assert!(shown.contains("login-42"), "{shown}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("not a terminal"));
+    }
+}
+
+/// Run a command with `-t` on a terminal of its own, from its size to its status.
+/// `client` lacks only these arguments.
+async fn drive_terminal_command(mut client: tokio::process::Command, target: &str) {
+    use nix::sys::signal::{Signal, kill};
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let size = |cols, rows| rustix::termios::Winsize {
+        ws_col: cols,
+        ws_row: rows,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     let pty = nix::pty::openpty(None, None).unwrap();
-    let mut master = std::fs::File::from(pty.master);
-    // Still in line mode, but the shell reads the same bytes once it has started.
-    master.write_all(b"tty\nexit 3\n").unwrap();
-    let out = run_shell(pty.slave.into(), b"");
+    rustix::termios::tcsetwinsize(&pty.slave, size(123, 45)).unwrap();
+    let original = tcgetattr(&pty.slave).unwrap();
+    // The size is right from the start, not only after a while.
+    let command = "stty size; echo $(tty); echo $TERM; echo error >&2; \
+                   trap 'stty size' WINCH; trap 'echo interrupted; exit 37' INT; \
+                   echo ready; while :; do sleep 0.05; done";
+    let mut child = client
+        .args(["-t", target, command])
+        .env("TERM", "vt220")
+        .stdin(pty.slave.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut line = async || {
+        let line = lines.next_line().await.unwrap().expect("command ended");
+        line.trim_end().to_owned()
+    };
+    assert_eq!(line().await, "45 123");
+    let tty = line().await;
+    assert!(tty.starts_with("/dev/pts/"), "{tty}");
+    for expected in ["vt220", "error", "ready"] {
+        assert_eq!(line().await, expected);
+    }
+    let raw = tcgetattr(&pty.slave).unwrap();
+    assert!(
+        !raw.local_flags
+            .intersects(LocalFlags::ICANON | LocalFlags::ISIG)
+    );
+
+    rustix::termios::tcsetwinsize(&pty.slave, size(99, 33)).unwrap();
+    // The kernel only tells processes whose controlling terminal this is.
+    let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+    kill(pid, Signal::SIGWINCH).unwrap();
+    assert_eq!(line().await, "33 99");
+
+    std::fs::File::from(pty.master.try_clone().unwrap())
+        .write_all(b"\x03")
+        .unwrap();
+    // The remote terminal shows the key.
+    assert_eq!(line().await, "^Cinterrupted");
+    assert_eq!(child.wait().await.unwrap().code(), Some(37));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .await
+        .unwrap();
+    assert_eq!(stderr, "quish: remote session exited with status 37\n");
+    assert_eq!(tcgetattr(&pty.slave).unwrap(), original);
+}
+
+#[tokio::test]
+#[ignore]
+async fn command_with_a_terminal_gets_its_size_keys_and_status() {
+    let server = DevServer::start("testuser");
+    let home = tempfile::tempdir().unwrap();
+    server.seed_pin(home.path());
+    let mut client = tokio::process::Command::new(
+        Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"),
+    );
+    client
+        .env("HOME", home.path())
+        .env("QUISH_PASSWORD", "anything");
+    let target = format!("testuser@{}", server.addr);
+    lifecycle::bounded(drive_terminal_command(client, &target)).await;
+}
+
+/// `-t` has no terminal to pass on here. As with `ssh`, that is only a warning.
+#[test]
+#[ignore]
+fn terminal_flag_with_piped_input_warns_and_runs_the_command_without_one() {
+    let server = DevServer::start("testuser");
+    let target = format!("testuser@{}", server.addr);
+    let args = ["-t", &target, "tty; echo error >&2; exit 3"];
+    let out = run_client(&server, &args, Some("anything"));
     assert_eq!(out.status.code(), Some(3), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("/dev/pts/"));
+    assert_eq!(out.stdout, b"not a tty\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let warning = "quish: standard input is not a terminal, so the command gets none either\n";
+    assert!(stderr.starts_with(&format!("{warning}error\n")), "{stderr}");
 }
 
 /// Like [`run_client`] but returns the live [`Child`] so the test can signal it
@@ -1110,25 +1219,31 @@ async fn interrupt_reaches_the_command_while_local_output_is_blocked() {
 /// A signal that ends the client must not leave the terminal in raw mode.
 #[tokio::test]
 #[ignore]
-async fn killed_shell_restores_the_terminal() {
+async fn killed_shell_or_command_restores_the_terminal() {
     use nix::sys::signal::{Signal, kill};
     use nix::sys::termios::{LocalFlags, tcgetattr};
     let server = DevServer::start("testuser");
     let home = tempfile::tempdir().unwrap();
     server.seed_pin(home.path());
-    for signal in [
+    let target = format!("testuser@{}", server.addr);
+    let shell = &[target.as_str()][..];
+    let command = &["-t", &target, "echo; exec sleep 60"][..];
+    for (signal, args) in [
         Signal::SIGHUP,
         Signal::SIGINT,
         Signal::SIGQUIT,
         Signal::SIGTERM,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|signal| [(signal, shell), (signal, command)])
+    {
         let pty = nix::pty::openpty(None, None).unwrap();
         let original = tcgetattr(&pty.slave).unwrap();
         assert!(original.local_flags.contains(LocalFlags::ICANON));
         let mut child = tokio::process::Command::new(
             Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"),
         )
-        .arg(format!("testuser@{}", server.addr))
+        .args(args)
         .env("HOME", home.path())
         .env("QUISH_PASSWORD", "anything")
         .stdin(pty.slave.try_clone().unwrap())
@@ -1138,7 +1253,7 @@ async fn killed_shell_restores_the_terminal() {
         .spawn()
         .unwrap();
         lifecycle::bounded(async {
-            // The first shell output means that raw mode and handlers are set.
+            // The first output means that raw mode and handlers are set.
             use tokio::io::AsyncReadExt;
             let stdout = child.stdout.as_mut().unwrap();
             assert_ne!(stdout.read(&mut [0; 64]).await.unwrap(), 0);
@@ -1147,9 +1262,13 @@ async fn killed_shell_restores_the_terminal() {
             let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
             kill(pid, signal).unwrap();
             let output = child.wait_with_output().await.unwrap();
-            assert_eq!(output.status.code(), Some(1), "{signal}: {output:?}");
+            let command = args.len() > 1;
+            let code = if command { 128 + signal as i32 } else { 1 };
+            assert_eq!(output.status.code(), Some(code), "{signal}: {output:?}");
             let message = String::from_utf8_lossy(&output.stderr);
-            assert!(message.contains(signal.as_str()), "{message}");
+            // As at a prompt, Ctrl-C of a command needs no explanation.
+            let silent = command && signal == Signal::SIGINT;
+            assert_eq!(message.contains(signal.as_str()), !silent, "{message}");
             assert_eq!(tcgetattr(&pty.slave).unwrap(), original, "{signal}");
         })
         .await;

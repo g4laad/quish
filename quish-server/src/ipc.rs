@@ -61,8 +61,8 @@ pub const ENV_SESS_HOME: &str = "QUISH_SESS_HOME";
 pub const ENV_SESS_SHELL: &str = "QUISH_SESS_SHELL";
 pub const ENV_SESS_TERM: &str = "QUISH_SESS_TERM";
 pub const ENV_SESS_COMMAND: &str = "QUISH_SESS_COMMAND";
-/// Present (= slave pts path) only for shell channels: the helper reopens it
-/// after `setsid` to acquire the controlling terminal.
+/// Present (= slave pts path) only for channels with a terminal: the helper
+/// reopens it after `setsid` to acquire the controlling terminal.
 pub const ENV_SESS_TTY: &str = "QUISH_SESS_TTY";
 /// Present (= file path) only for transfer channels: the helper open()s this
 /// path AFTER dropping to the target user, refuses non-regular files, then
@@ -221,8 +221,15 @@ pub enum Request {
     },
     /// Check membership for every channel, including forwards without a helper.
     Admit { grant: Grant },
-    /// Open a PTY shell for the authenticated user (response passes the master fd).
-    SpawnShell { grant: Grant, term: String },
+    /// Open a PTY for the authenticated user (response passes the master fd) and run
+    /// `command` on it, or else a shell.
+    SpawnShell {
+        grant: Grant,
+        command: Option<String>,
+        term: String,
+        cols: u16,
+        rows: u16,
+    },
     /// Run a command for the authenticated user (response passes stdin/out/err fds).
     SpawnExec { grant: Grant, command: String },
     /// Defer the reply until exit; signals and cancellation remain available.

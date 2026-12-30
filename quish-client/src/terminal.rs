@@ -1,5 +1,5 @@
 //! Client channel pump: forward local stdin ⇄ remote channel frames, with raw
-//! terminal mode + resize for interactive shells.
+//! terminal mode + resize if the channel has a terminal.
 //!
 //! Cancel-safety: neither channel frame reads nor `std::io::stdin` reads are
 //! `select!`ed directly — each has a dedicated reader feeding an mpsc the pump
@@ -86,19 +86,19 @@ const SIGNAL_GRACE: Duration = Duration::from_secs(1);
 const SIGNAL_WATCH: Duration = Duration::from_secs(2);
 
 /// Send the opening frame, then pump the channel through `ExitStatus` and
-/// clean FIN. Only shell channels enable raw mode and SIGWINCH resize.
+/// clean FIN. Only channels with a terminal enable raw mode and SIGWINCH resize.
 ///
 /// Input and output run side by side. The remote command may stop reading until
 /// we drain its output, and our own output may block while a signal is due.
 pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
     let (writer, recv) = interruptible(conn.open_channel(&open)).await?;
-    let interactive = matches!(open, ChannelOpen::Shell { .. });
-    if !interactive {
+    let on_terminal = open.has_terminal();
+    if !on_terminal {
         // These go to the remote command, even if we were started ignoring them.
         signals::catch(signals::INT)?;
         signals::catch(signals::QUIT)?;
     }
-    let _raw = interactive.then(RawMode::enable);
+    let _raw = on_terminal.then(RawMode::enable);
 
     // Dropping the set aborts the receive task on local errors or cancellation.
     let mut readers = tokio::task::JoinSet::new();
@@ -109,10 +109,10 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         writer,
         stalled: &stalled,
         stdin: Some(spawn_stdin(std::io::stdin())),
-        winch: interactive
+        winch: on_terminal
             .then(|| signal(SignalKind::window_change()).context("SIGWINCH handler"))
             .transpose()?,
-        interrupts: !interactive,
+        interrupts: !on_terminal,
     };
     tokio::select! {
         biased;
@@ -122,10 +122,17 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
         code = input.pump() => code,
         // Dying by default would skip `RawMode`'s drop and leave the terminal
         // unusable. In raw mode even Ctrl-C arrives as input, not as a signal.
-        ended = signals::ended_by(&signals::ALL), if interactive => bail!("{}", ended?),
+        ended = signals::ended_by(&signals::ALL), if on_terminal => {
+            let ended = ended?;
+            match open {
+                ChannelOpen::Shell { .. } => bail!("{ended}"),
+                // As without a terminal, the status names the signal.
+                _ => Err(anyhow::Error::msg(ended)),
+            }
+        }
         // Dying by default would leave the command running until the server
         // misses us. `Input` forwards the other signals.
-        ended = signals::ended_by(&[signals::HUP, signals::TERM]), if !interactive => {
+        ended = signals::ended_by(&[signals::HUP, signals::TERM]), if !on_terminal => {
             Err(anyhow::Error::msg(ended?))
         }
     }
@@ -213,7 +220,7 @@ fn gather(
 }
 
 /// Ctrl-C and Ctrl-\ outside raw mode, where the terminal turns them into signals.
-/// Never resolves for a shell, which keeps the bytes in its stream.
+/// Never resolves in raw mode, which keeps the bytes in the input.
 async fn interrupt(enabled: bool) -> Signal {
     if !enabled {
         return std::future::pending().await;

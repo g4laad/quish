@@ -37,7 +37,8 @@ impl Limits {
             .then(|| self.listeners.try_acquire())
             .transpose()
             .context("remote listener limit reached")?;
-        let bulk = (!matches!(open, ChannelOpen::Shell { .. } | ChannelOpen::Exec { .. }))
+        let interactive = open.has_terminal() || matches!(open, ChannelOpen::Exec { .. });
+        let bulk = (!interactive)
             .then(|| self.bulk.try_acquire())
             .transpose()
             .context("bulk channel limit reached")?;
@@ -161,8 +162,14 @@ mod tests {
         let exec = ChannelOpen::Exec {
             command: "true".into(),
         };
-        for _ in 0..4 {
-            held.push(limits.admit(&exec).await.unwrap());
+        let terminal = ChannelOpen::ExecTerminal {
+            command: "true".into(),
+            term: "xterm".into(),
+            cols: 80,
+            rows: 24,
+        };
+        for open in [&exec, &terminal, &exec, &terminal] {
+            held.push(limits.admit(open).await.unwrap());
         }
         assert!(futures_util::poll!(Box::pin(limits.admit(&exec))).is_pending());
         held.pop();

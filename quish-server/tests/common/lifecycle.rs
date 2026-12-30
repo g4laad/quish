@@ -831,6 +831,43 @@ pub(super) fn assert_source_error(
     assert_eq!(mode(), before);
 }
 
+fn on_terminal(command: String, term: &str) -> ChannelOpen {
+    ChannelOpen::ExecTerminal {
+        command,
+        term: term.into(),
+        cols: 80,
+        rows: 24,
+    }
+}
+
+/// The monitor receives the command and the terminal type in one message.
+#[tokio::test]
+#[ignore]
+async fn over_long_command_with_its_terminal_type_is_refused_before_it_starts() {
+    bounded(async {
+        let server = lifecycle_server();
+        let mut client = server.lifecycle_client().await;
+        let ran = std::env::temp_dir().join(format!("quish-over-long-{}", server.addr.port()));
+        let command = |len: usize| format!("{:len$}", format!("touch {};", ran.display()));
+        const HALF: usize = 31 * 1024;
+        for (command, term) in [
+            (command(HALF), "t".repeat(HALF)),
+            (command(2 * HALF), "xterm".into()),
+            (command(0), "t".repeat(2 * HALF)),
+        ] {
+            let mut stream = client.open(on_terminal(command, &term)).await;
+            assert!(!matches!(stream.recv_data().await, Ok(Some(_))));
+        }
+        client.sibling().await;
+        assert!(!ran.exists(), "a refused command ran");
+        // Without the padding it does run.
+        let mut stream = client.open(on_terminal(command(0), "xterm")).await;
+        while stream.recv_data().await.unwrap().is_some() {}
+        std::fs::remove_file(ran).unwrap();
+    })
+    .await;
+}
+
 async fn reject_channel(mut stream: Channel) {
     let mut response = quish_proto::FrameDecoder::default();
     while let Ok(Some(chunk)) = stream.recv_data().await {
@@ -1031,7 +1068,8 @@ async fn disconnect_kills_background_jobs() {
             let job = format!(
                 "/bin/bash -c 'trap \"\" HUP TERM; exec 3<>/dev/tcp/127.0.0.1/{port}; printf R >&3; exec sleep 293' &"
             );
-            let _stream = if round % 2 == 0 {
+            let command = format!("{job} cat");
+            let _stream = if round % 3 == 0 {
                 let mut shell = client.open(ChannelOpen::Shell {
                     term: "xterm".into(),
                     cols: 80,
@@ -1041,7 +1079,11 @@ async fn disconnect_kills_background_jobs() {
                 shell.send_data(encode(&ChannelMessage::Data(input)).unwrap().into()).await.unwrap();
                 shell
             } else {
-                client.open(ChannelOpen::Exec { command: format!("{job} cat") }).await
+                client.open(if round % 3 == 1 {
+                    ChannelOpen::Exec { command }
+                } else {
+                    on_terminal(command, "xterm")
+                }).await
             };
             let (mut job, _) = listener.accept().await.unwrap();
             assert_eq!(job.read_u8().await.unwrap(), b'R');

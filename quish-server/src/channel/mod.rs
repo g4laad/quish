@@ -22,6 +22,7 @@ use bytes::Bytes;
 pub(crate) use forward::ForwardManager;
 use quish_proto::{ChannelMessage, ChannelOpen, DataFrame, FrameDecoder, ResetCode, Signal};
 use quish_webtransport::{RecvStream, SendStream, Stream};
+pub(crate) use shell::resize;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -29,13 +30,13 @@ use tokio::io::Interest;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::warn;
 
-/// Max byte length of a client-supplied command/term forwarded to the monitor.
+/// Max byte length of a client-supplied command and term forwarded to the monitor.
 /// Kept well below ipc::IPC_CAP so the wrapped Request (enum tag + conn_id +
 /// length varints) can never overflow the monitor's recv buffer — an overflow
 /// would truncate the SEQPACKET message and fail decode.
 const MAX_SPAWN_ARG_LEN: usize = 60 * 1024;
 
-/// Whether a client-supplied spawn arg (command/term) length is within cap.
+/// Whether the length of client-supplied spawn args (command/term) is within cap.
 fn spawn_arg_ok(len: usize) -> bool {
     len <= MAX_SPAWN_ARG_LEN
 }
@@ -103,19 +104,21 @@ pub(crate) async fn serve(
     if deadline.expired() {
         return expired(send);
     }
-    let arg = match &open {
-        ChannelOpen::Shell { term, .. } => term,
-        ChannelOpen::Exec { command } => command,
-        ChannelOpen::Forward { host, .. } => host,
-        ChannelOpen::RemoteForwardListen { bind, .. } => bind,
-        ChannelOpen::RemoteForwardData { .. } => "",
+    let arg_len = match &open {
+        ChannelOpen::Shell { term, .. } => term.len(),
+        ChannelOpen::Exec { command } => command.len(),
+        // Both travel in one request.
+        ChannelOpen::ExecTerminal { command, term, .. } => command.len() + term.len(),
+        ChannelOpen::Forward { host, .. } => host.len(),
+        ChannelOpen::RemoteForwardListen { bind, .. } => bind.len(),
+        ChannelOpen::RemoteForwardData { .. } => 0,
         ChannelOpen::ReadFile { path }
         | ChannelOpen::ListDir { path }
         | ChannelOpen::WriteFile { path, .. }
-        | ChannelOpen::MkDir { path, .. } => path,
+        | ChannelOpen::MkDir { path, .. } => path.len(),
     };
-    if !spawn_arg_ok(arg.len()) {
-        warn!(%conn_id, len = arg.len(), "rejecting over-length channel argument");
+    if !spawn_arg_ok(arg_len) {
+        warn!(%conn_id, len = arg_len, "rejecting over-length channel argument");
         return Ok(());
     }
     if matches!(
@@ -135,7 +138,29 @@ pub(crate) async fn serve(
     let mut send = send;
     let code = match open {
         ChannelOpen::Shell { term, cols, rows } => {
-            shell::run(resources, &mut send, reader, term, cols, rows).await
+            let request = Request::SpawnShell {
+                grant,
+                command: None,
+                term,
+                cols,
+                rows,
+            };
+            shell::run(resources, &mut send, reader, request).await
+        }
+        ChannelOpen::ExecTerminal {
+            command,
+            term,
+            cols,
+            rows,
+        } => {
+            let request = Request::SpawnShell {
+                grant,
+                command: Some(command),
+                term,
+                cols,
+                rows,
+            };
+            shell::run(resources, &mut send, reader, request).await
         }
         ChannelOpen::Exec { command } => exec::run(resources, &mut send, reader, command).await,
         ChannelOpen::Forward { host, port } => {

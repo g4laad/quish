@@ -98,11 +98,10 @@ If a host name has several addresses, the client tries them in order until a
 server answers, for at most 30 seconds altogether. It never tries another address
 after a server showed a certificate that is not trusted.
 
-For remote commands, Ctrl-C and Ctrl-\\ still forward SIGINT and SIGQUIT after
-piped input ends. If a signal cannot
-be sent, the client disconnects instead, which ends the remote command, and
-exits with 130 or 131. This happens when input that the command does not read
-holds the signal up for about one second.
+For remote commands without a terminal, Ctrl-C and Ctrl-\\ still forward SIGINT and
+SIGQUIT after piped input ends. If a signal cannot be sent, the client disconnects
+instead, which ends the remote command, and exits with 130 or 131. This happens when
+input that the command does not read holds the signal up for about one second.
 Remote output stays on stdout and stderr. A nonzero remote exit also prints
 its status on stderr and returns that code. Client errors return 1, and
 Ctrl-C while connecting or at a prompt returns 130. SIGHUP and SIGTERM end the
@@ -203,6 +202,22 @@ echo uptime | quish "$USER@127.0.0.1:4433"                # shell that reads a p
 If the input is not a terminal, the shell gets none either: it runs what it reads,
 without prompt or echo, and `quish` returns its status. Accounts with `rbash` cannot
 do this; pass them the command as an argument.
+
+**Give a command a terminal** with `-t` if it asks for a password or fills the screen:
+
+```sh
+quish -t user@host sudo systemctl restart nginx
+quish -t user@host vim /etc/hosts
+```
+
+It works like a shell on a terminal: the command gets each key, including Ctrl-C, and
+the size of your window. Its error output arrives mixed with its output, so leave `-t`
+out if you save or pipe the output. `quish` never guesses that a command needs a
+terminal, and `-t` without a command changes nothing.
+
+If the input of `quish` is not a terminal, it warns and runs the command without one.
+There are no `-tt` and `-T`. The server must be version 0.5.0 or newer; with an older one,
+`quish -t` fails without running the command.
 
 **Privilege-separated** (as root; authenticates against real accounts via PAM):
 

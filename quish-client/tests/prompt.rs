@@ -9,10 +9,14 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use common::{Server, challenge, private_home, serve};
+use common::{Server, accept_login, challenge, channel, private_home, serve};
 use quish_webtransport::Connection;
 
 use rustix::{
@@ -31,20 +35,25 @@ fn server(question: &'static str) -> Server {
     })
 }
 
-/// Type each answer once its question appears. Return the exit code and what was
-/// on the screen at the last question.
-fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> (Option<i32>, String) {
+/// A new terminal: the end that a person uses, and the one for programs.
+fn terminal() -> (File, File) {
     let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     grantpt(&controller).unwrap();
     unlockpt(&controller).unwrap();
     let name = ptsname(&controller, Vec::new()).unwrap();
-    let mut controller = File::from(controller);
     let terminal = File::options()
         .read(true)
         .write(true)
         .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
         .open(std::ffi::OsStr::from_bytes(name.as_bytes()))
         .unwrap();
+    (controller.into(), terminal)
+}
+
+/// Type each answer once its question appears. Return the exit code and what was
+/// on the screen at the last question.
+fn converse(home: &Path, args: &[&str], answers: &[(&str, &[u8])]) -> (Option<i32>, String) {
+    let (mut controller, terminal) = terminal();
     let mut child = Command::new("setsid")
         .arg("--ctty")
         .arg(env!("CARGO_BIN_EXE_quish"))
@@ -125,6 +134,46 @@ fn ctrl_c_at_a_prompt_ends_every_mode_with_130() {
     }
     let args = ["cp", "-P", &port, "/dev/null", "u@127.0.0.1:x"];
     assert_eq!(converse(home.path(), &args, &[interrupt]).0, Some(130));
+}
+
+/// Running the command without a terminal instead could show a password.
+#[test]
+fn a_server_without_terminals_for_commands_never_gets_the_command() {
+    let opened = Arc::new(AtomicBool::new(false));
+    let seen = opened.clone();
+    let server = serve(move |_, incoming| {
+        let opened = seen.clone();
+        async move {
+            let http = Connection::new(incoming.await?).await?;
+            // Like version 0.4, it announces no capabilities.
+            let _session = accept_login(&http).await?;
+            let _channel = channel(&http).await?;
+            opened.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    });
+    let home = private_home();
+    server.pin(home.path());
+    let target = format!("u@{}", server.addr);
+    for mode in ["no", "auto"] {
+        let (_controller, terminal) = terminal();
+        let output = Command::new(env!("CARGO_BIN_EXE_quish"))
+            .args(["--control-master", mode, "-t", &target, "true"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env("QUISH_PASSWORD", "x")
+            .stdin(terminal)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "quish: the server cannot give commands a terminal; \
+             it needs quishd 0.5.0 or newer\n"
+        );
+    }
+    assert!(!opened.load(Ordering::Relaxed));
 }
 
 /// The server gives up on every connection that waits for a password. The client

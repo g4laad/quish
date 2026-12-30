@@ -236,7 +236,9 @@ async fn bridge(
                     match open {
                         // A short-lived command can stop accepting stdin before
                         // its status and FIN reach the reader.
-                        ChannelOpen::Shell { .. } | ChannelOpen::Exec { .. } => {}
+                        ChannelOpen::Shell { .. }
+                        | ChannelOpen::Exec { .. }
+                        | ChannelOpen::ExecTerminal { .. } => {}
                         // STOP_SENDING can precede the reset that reports expiry.
                         // Drain local input until the reply or client cancellation.
                         ChannelOpen::WriteFile { .. } => {

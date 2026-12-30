@@ -682,6 +682,7 @@ async fn shared_pty_exec_and_forwards_survive_a_stalled_copy() {
         drop(TcpListener::bind(("127.0.0.1", free)).unwrap());
 
         exec_after_eof(home).await;
+        drive_terminal_command(foreground(home), "work").await;
 
         let source_open = || server.has_open(&source);
         assert!(source_open(), "download did not stay backpressured");

@@ -691,8 +691,14 @@ mod tests {
             for _ in 0..ipc::SPAWN_LIMIT {
                 let client = client.clone();
                 stuck.spawn(async move {
-                    let term = "xterm".into();
-                    client.spawn::<1>(Request::SpawnShell { grant, term }).await
+                    let shell = Request::SpawnShell {
+                        grant,
+                        command: None,
+                        term: "xterm".into(),
+                        cols: 80,
+                        rows: 24,
+                    };
+                    client.spawn::<1>(shell).await
                 });
                 receive(&monitor).await;
             }

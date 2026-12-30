@@ -317,13 +317,17 @@ pub mod local {
                             open,
                             ChannelOpen::Shell { .. }
                                 | ChannelOpen::Exec { .. }
+                                | ChannelOpen::ExecTerminal { .. }
                                 | ChannelOpen::WriteFile { .. }
                                 | ChannelOpen::Forward { .. }
                                 | ChannelOpen::RemoteForwardData { .. }
                         )
                 }
                 Some(2..=127) => match (open, decode::<ChannelMessage>(body)?) {
-                    (ChannelOpen::Shell { .. }, ChannelMessage::Resize { .. })
+                    (
+                        ChannelOpen::Shell { .. } | ChannelOpen::ExecTerminal { .. },
+                        ChannelMessage::Resize { .. },
+                    )
                     | (ChannelOpen::Exec { .. }, ChannelMessage::Signal(_)) => true,
                     (ChannelOpen::Exec { .. }, ChannelMessage::StdinEof)
                     | (
@@ -506,6 +510,12 @@ pub mod local {
                 cols: 80,
                 rows: 24,
             };
+            let terminal = ChannelOpen::ExecTerminal {
+                command: "vi".into(),
+                term: "xterm".into(),
+                cols: 80,
+                rows: 24,
+            };
             let upload = ChannelOpen::WriteFile {
                 path: "out".into(),
                 mode: 0o600,
@@ -515,16 +525,19 @@ pub mod local {
                 port: 8080,
             };
             for (msg, allowed) in [
-                (ChannelMessage::Signal(Signal::Int), &exec),
-                (ChannelMessage::StdinEof, &exec),
-                (ChannelMessage::Resize { cols: 90, rows: 32 }, &shell),
-                (ChannelMessage::UploadEnd { bytes: 42 }, &upload),
+                (ChannelMessage::Signal(Signal::Int), &[&exec][..]),
+                (ChannelMessage::StdinEof, &[&exec]),
+                (
+                    ChannelMessage::Resize { cols: 90, rows: 32 },
+                    &[&shell, &terminal],
+                ),
+                (ChannelMessage::UploadEnd { bytes: 42 }, &[&upload]),
             ] {
                 let frame = encode(&msg).unwrap();
-                for open in [&exec, &shell, &upload, &listener] {
+                for open in [&exec, &shell, &terminal, &upload, &listener] {
                     assert_eq!(
                         validate(open, &frame[LEN_PREFIX..]).is_ok(),
-                        open == allowed
+                        allowed.contains(&open)
                     );
                 }
             }
@@ -533,6 +546,7 @@ pub mod local {
             for open in [
                 &exec,
                 &shell,
+                &terminal,
                 &upload,
                 &ChannelOpen::Forward {
                     host: "127.0.0.1".into(),
