@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use nix::unistd::{Pid, Uid, User};
+use nix::unistd::{Pid, User};
 use quish_auth::{Account, AccountRegistry, ChallengeResponse, ConnInfo, Verdict};
 use rustix::process;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -18,6 +18,7 @@ use tracing::{Instrument, info, warn};
 
 use super::attempts::{Attempts, Event};
 use super::login::{self, Opening, Start};
+use super::lookups::{self, Lookups};
 use super::sessions::{
     Program, observe_exit, spawn_list, spawn_mkdir, spawn_transfer, spawn_transfer_write,
     supervise_child,
@@ -50,6 +51,22 @@ struct Pending {
     grant: Grant,
     program: Program,
     login: Opening,
+}
+
+/// Starts a file helper, which needs no login session.
+type SpawnFile = Box<dyn FnOnce(&User) -> Result<(Child, Vec<OwnedFd>)>>;
+
+/// What to start once the account is known.
+enum Operation {
+    Session(Program),
+    File(SpawnFile),
+}
+
+/// A spawn request waiting for its account lookup.
+struct Waiting {
+    id: u64,
+    grant: Grant,
+    operation: Operation,
 }
 
 /// Run a supervisor to completion even if nobody waits for its result.
@@ -97,6 +114,7 @@ struct State {
     /// only still-live connections can leave gaps in this history.
     closed: BTreeMap<u64, u64>,
     sessions: HashMap<u64, Session>,
+    lookups: Lookups<Waiting>,
     challenges: crate::transport::ChallengeStore,
     next_session: u64,
 }
@@ -154,6 +172,17 @@ async fn control_loop(
                     _ => Response::Failed,
                 };
                 reply(&sock, id, response).await?;
+                continue;
+            }
+            event = st.lookups.next() => {
+                match event? {
+                    lookups::Event::Finished { request, user } => {
+                        st.begin(&sock, request, user, &mut opening).await?;
+                    }
+                    lookups::Event::Stuck { request } => {
+                        reply(&sock, request.id, Response::Failed).await?;
+                    }
+                }
                 continue;
             }
             Some(result) = opening.join_next() => {
@@ -230,30 +259,28 @@ async fn control_loop(
                 reply(&sock, id, response).await?;
             }
             Request::SpawnShell { grant, term } => {
-                let program = Program::Shell { term };
-                st.open(&sock, id, grant, program, &mut opening).await?;
+                let operation = Operation::Session(Program::Shell { term });
+                st.look_up(&sock, id, grant, operation).await?;
             }
             Request::SpawnExec { grant, command } => {
-                let program = Program::Exec { command };
-                st.open(&sock, id, grant, program, &mut opening).await?;
+                let operation = Operation::Session(Program::Exec { command });
+                st.look_up(&sock, id, grant, operation).await?;
             }
             Request::SpawnTransfer { grant, path } => {
-                st.spawn(&sock, id, grant, |user| spawn_transfer(user, &path))
-                    .await?;
+                let spawn = Box::new(move |user: &User| spawn_transfer(user, &path));
+                st.look_up(&sock, id, grant, Operation::File(spawn)).await?;
             }
             Request::SpawnList { grant, path } => {
-                st.spawn(&sock, id, grant, |user| spawn_list(user, &path))
-                    .await?;
+                let spawn = Box::new(move |user: &User| spawn_list(user, &path));
+                st.look_up(&sock, id, grant, Operation::File(spawn)).await?;
             }
             Request::SpawnTransferWrite { grant, path, mode } => {
-                st.spawn(&sock, id, grant, |user| {
-                    spawn_transfer_write(user, &path, mode)
-                })
-                .await?;
+                let spawn = Box::new(move |user: &User| spawn_transfer_write(user, &path, mode));
+                st.look_up(&sock, id, grant, Operation::File(spawn)).await?;
             }
             Request::SpawnMkdir { grant, path, mode } => {
-                st.spawn(&sock, id, grant, |user| spawn_mkdir(user, &path, mode))
-                    .await?;
+                let spawn = Box::new(move |user: &User| spawn_mkdir(user, &path, mode));
+                st.look_up(&sock, id, grant, Operation::File(spawn)).await?;
             }
             Request::Status { session_id } => {
                 if let Some(exit) = st.sessions.get_mut(&session_id).and_then(|s| s.exit.take()) {
@@ -322,12 +349,59 @@ impl State {
     }
 
     /// Resolve the login's account again: it can outlive its passwd entry.
-    fn account(&self, grant: Grant) -> Result<User, Response> {
-        let login = self.login(grant)?;
-        let user = crate::privdrop::session_user(&login.user.name, Uid::from_raw(login.user.uid))
-            .map_err(|_| Response::Denied)?;
-        // The lookup may have blocked past the admission deadline.
+    async fn look_up(
+        &mut self,
+        sock: &UnixSeqpacket,
+        id: u64,
+        grant: Grant,
+        operation: Operation,
+    ) -> Result<()> {
+        let account = match self.login(grant) {
+            Ok(login) => login.user.clone(),
+            Err(denial) => return reply(sock, id, denial).await,
+        };
+        if !self.lookups.has_capacity(account.uid) {
+            return reply(sock, id, Response::Failed).await;
+        }
+        let waiting = Waiting {
+            id,
+            grant,
+            operation,
+        };
+        self.lookups.start(account, waiting);
+        Ok(())
+    }
+
+    /// The account lookup has finished.
+    async fn begin(
+        &mut self,
+        sock: &UnixSeqpacket,
+        waiting: Waiting,
+        user: Result<User>,
+        opening: &mut JoinSet<(Pending, bool)>,
+    ) -> Result<()> {
+        let Waiting {
+            id,
+            grant,
+            operation,
+        } = waiting;
+        let user = match self.admit(grant, user) {
+            Ok(user) => user,
+            Err(denial) => return reply(sock, id, denial).await,
+        };
+        match operation {
+            Operation::Session(program) => {
+                self.open(sock, id, grant, &user, program, opening).await
+            }
+            Operation::File(spawn) => self.spawn(sock, id, grant, &user, spawn).await,
+        }
+    }
+
+    /// Whether a looked-up account may start another session.
+    fn admit(&self, grant: Grant, user: Result<User>) -> Result<User, Response> {
+        // The login may have ended or expired during the lookup.
         self.login(grant)?;
+        let user = user.map_err(|_| Response::Denied)?;
         let uid = user.uid.as_raw();
         if self.sessions.values().filter(|s| s.uid == uid).count() >= ipc::USER_SESSION_LIMIT {
             warn!(user = %user.name, "too many sessions; refusing another");
@@ -342,13 +416,10 @@ impl State {
         sock: &UnixSeqpacket,
         id: u64,
         grant: Grant,
+        user: &User,
         spawn: impl FnOnce(&User) -> Result<(Child, Vec<OwnedFd>)>,
     ) -> Result<()> {
-        let user = match self.account(grant) {
-            Ok(user) => user,
-            Err(denial) => return reply(sock, id, denial).await,
-        };
-        let (child, fds) = match spawn(&user) {
+        let (child, fds) = match spawn(user) {
             Ok(result) => result,
             Err(e) => {
                 warn!(error = %e, "session spawn failed");
@@ -374,20 +445,17 @@ impl State {
         sock: &UnixSeqpacket,
         id: u64,
         grant: Grant,
+        user: &User,
         program: Program,
         opening: &mut JoinSet<(Pending, bool)>,
     ) -> Result<()> {
-        let user = match self.account(grant) {
-            Ok(user) => user,
-            Err(denial) => return reply(sock, id, denial).await,
-        };
         if opening.len() >= ipc::SPAWN_LIMIT {
             return reply(sock, id, Response::Failed).await;
         }
         let current = &self.logins[&grant.conn_id];
         let mut closed = current.open.subscribe();
         let peer = current.peer;
-        let login = match login::open(&user, &program, peer) {
+        let login = match login::open(user, &program, peer) {
             Ok(login) => login,
             Err(e) => {
                 warn!(error = %e, "session spawn failed");
@@ -550,6 +618,23 @@ mod tests {
         }
     }
 
+    fn current_user() -> User {
+        User::from_uid(nix::unistd::geteuid()).unwrap().unwrap()
+    }
+
+    fn log_in(st: &mut State, conn_id: u64, user: Account, lifetime: Duration) -> Grant {
+        let verdict = Verdict::Allow {
+            user,
+            expires_at: None,
+        };
+        let Response::Authenticated { grant, .. } =
+            st.finish_auth(conn_id, PEER, verdict, lifetime)
+        else {
+            panic!("login denied");
+        };
+        grant
+    }
+
     fn test_uid(name: &str) -> Result<Option<u32>> {
         Ok(match name {
             "alice" | "verified" => Some(1000),
@@ -622,7 +707,9 @@ mod tests {
             });
             let grant = login.grant;
             local
-                .run_until(st.spawn(&monitor, 0, grant, |_| Ok((child, Vec::new()))))
+                .run_until(st.spawn(&monitor, 0, grant, &current_user(), |_| {
+                    Ok((child, Vec::new()))
+                }))
                 .await
                 .unwrap();
             let ipc::Recv::Msg((0, Response::Spawned { session_id }), _) =
@@ -1507,42 +1594,193 @@ mod tests {
         let mut user = current_account();
         // Model the UID that owned this same login name before replacement.
         user.uid ^= 1;
-        let verdict = Verdict::Allow {
-            user,
-            expires_at: None,
-        };
-        let Response::Authenticated { grant, .. } = st.finish_auth(1, PEER, verdict, LIFETIME)
-        else {
-            panic!("login denied");
-        };
+        let grant = log_in(&mut st, 1, user, LIFETIME);
+        run_state(st, async |client| {
+            for request in [
+                download(grant),
+                Request::SpawnExec {
+                    grant,
+                    command: "true".into(),
+                },
+            ] {
+                assert!(matches!(call(&client, request).await, Response::Denied));
+            }
+        })
+        .await;
+    }
+
+    fn download(grant: Grant) -> Request {
+        Request::SpawnTransfer {
+            grant,
+            path: "file".into(),
+        }
+    }
+
+    async fn run_state(st: State, client: impl AsyncFnOnce(Arc<MonitorClient>)) {
         let (monitor, worker) = UnixSeqpacket::pair().unwrap();
-        st.spawn(&monitor, 1, grant, |_| {
-            panic!("spawned as replacement account")
+        let registry = test_registry(vec![Box::new(quish_auth::DevInsecureBackend::new(
+            "retry".into(),
+        ))]);
+        let local = tokio::task::LocalSet::new();
+        let serve = local.run_until(control_loop(monitor, registry, st, LIFETIME));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                async { serve.await.unwrap() },
+                client(Arc::new(MonitorClient::new(worker)))
+            );
         })
         .await
-        .unwrap();
-        assert!(matches!(
-            ipc::ctrl_recv::<ipc::Packet<Response>>(&worker).await.unwrap(),
-            ipc::Recv::Msg((1, Response::Denied), fds) if fds.is_empty()
-        ));
+        .expect("monitor stalled");
+        local.await;
+    }
+
+    /// An account whose lookups block until the returned sender is dropped, and
+    /// the number of its lookups that have started.
+    fn stall(
+        st: &mut State,
+        limit: Duration,
+    ) -> (Account, std::sync::mpsc::Sender<()>, watch::Receiver<u32>) {
+        let slow = Account {
+            name: "slow".into(),
+            uid: current_account().uid ^ 1,
+        };
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let (started, starts) = watch::channel(0);
+        let resolve = move |name: &str, uid| {
+            if name != "slow" {
+                return crate::privdrop::session_user(name, uid);
+            }
+            started.send_modify(|count| *count += 1);
+            let _ = wait.lock().unwrap().recv();
+            Ok(User {
+                uid,
+                ..current_user()
+            })
+        };
+        st.lookups = Lookups::new(Arc::new(resolve), limit);
+        (slow, release, starts)
+    }
+
+    #[tokio::test]
+    async fn stalled_lookup_delays_only_its_own_account() {
+        let mut st = State::default();
+        let (slow, release, mut starts) = stall(&mut st, LIFETIME);
+        let slow = log_in(&mut st, 1, slow, LIFETIME);
+        let other = log_in(&mut st, 2, current_account(), LIFETIME);
+        run_state(st, async |client| {
+            let blocked = call(&client, download(slow));
+            let others = async {
+                starts.wait_for(|&count| count == 1).await.unwrap();
+                let Response::Spawned { session_id } = call(&client, download(other)).await else {
+                    panic!("another account was refused");
+                };
+                let exit = call(&client, Request::Status { session_id }).await;
+                assert!(matches!(exit, Response::Exited(_)));
+                let login = Request::Authenticate {
+                    conn_id: 3,
+                    authorization: Some(quish_auth::basic_header("retry", "x")),
+                    peer: "127.0.0.1:1".into(),
+                    channel_binding: [0; 32],
+                    challenge_answer: None,
+                };
+                let login = call(&client, login).await;
+                assert!(matches!(login, Response::Authenticated { .. }));
+                let close = call(&client, Request::Close { conn_id: 2 }).await;
+                assert!(matches!(close, Response::Closed));
+                drop(release);
+            };
+            let (blocked, ()) = tokio::join!(blocked, others);
+            assert!(matches!(blocked, Response::Spawned { .. }));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stuck_lookup_fails_and_refuses_its_account_until_it_returns() {
+        let mut st = State::default();
+        let (slow, release, starts) = stall(&mut st, Duration::from_millis(50));
+        let slow = log_in(&mut st, 1, slow, LIFETIME);
+        run_state(st, async |client| {
+            for _ in 0..3 {
+                let refused = call(&client, download(slow)).await;
+                assert!(matches!(refused, Response::Failed));
+            }
+            assert_eq!(*starts.borrow(), 1, "a retry blocked another thread");
+            drop(release);
+            while !matches!(
+                call(&client, download(slow)).await,
+                Response::Spawned { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn login_that_ends_during_a_lookup_starts_nothing() {
+        let lifetime = Duration::from_millis(200);
+        for close in [true, false] {
+            let mut st = State::default();
+            let (slow, release, mut starts) = stall(&mut st, LIFETIME);
+            let slow = log_in(&mut st, 1, slow, if close { LIFETIME } else { lifetime });
+            run_state(st, async |client| {
+                let end = async {
+                    starts.wait_for(|&count| count == 1).await.unwrap();
+                    if close {
+                        client.close(1).await;
+                    } else {
+                        tokio::time::sleep(lifetime).await;
+                    }
+                    drop(release);
+                };
+                let (response, ()) = tokio::join!(call(&client, download(slow)), end);
+                if close {
+                    assert!(matches!(response, Response::Denied));
+                } else {
+                    assert!(matches!(response, Response::Expired));
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_finishing_together_cannot_exceed_the_session_limit() {
+        let mut st = State::default();
+        let (slow, release, mut starts) = stall(&mut st, LIFETIME);
+        let uid = slow.uid;
+        let slow = log_in(&mut st, 1, slow, LIFETIME);
+        for id in 1..ipc::USER_SESSION_LIMIT as u64 {
+            let session = Session {
+                conn_id: 9,
+                uid,
+                signals: mpsc::channel(1).0,
+                exit: None,
+            };
+            st.sessions.insert(1000 + id, session);
+        }
+        run_state(st, async |client| {
+            let release = async {
+                starts.wait_for(|&count| count == 2).await.unwrap();
+                drop(release);
+            };
+            let (a, b, ()) = tokio::join!(
+                call(&client, download(slow)),
+                call(&client, download(slow)),
+                release
+            );
+            let started = [a, b].map(|r| matches!(r, Response::Spawned { .. }));
+            assert_eq!(started.iter().filter(|&&started| started).count(), 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn one_account_cannot_exceed_its_session_limit_across_connections() {
         let mut st = State::default();
-        let mut grants = Vec::new();
-        for conn_id in [1, 2] {
-            let verdict = Verdict::Allow {
-                user: current_account(),
-                expires_at: None,
-            };
-            let Response::Authenticated { grant, .. } =
-                st.finish_auth(conn_id, PEER, verdict, LIFETIME)
-            else {
-                panic!("login denied");
-            };
-            grants.push(grant);
-        }
+        let [_, grant] = [1, 2].map(|id| log_in(&mut st, id, current_account(), LIFETIME));
         let live = |conn_id, uid| Session {
             conn_id,
             uid,
@@ -1554,11 +1792,12 @@ mod tests {
             st.sessions.insert(id, live(1, uid));
         }
         st.sessions.insert(1000, live(3, uid ^ 1));
-        assert!(st.account(grants[1]).is_ok());
+        assert!(st.admit(grant, Ok(current_user())).is_ok());
         st.sessions.insert(1001, live(1, uid));
-        assert!(matches!(st.account(grants[1]), Err(Response::Failed)));
+        let refused = st.admit(grant, Ok(current_user()));
+        assert!(matches!(refused, Err(Response::Failed)));
         st.close(1);
-        assert!(st.account(grants[1]).is_ok());
+        assert!(st.admit(grant, Ok(current_user())).is_ok());
     }
 
     #[tokio::test]

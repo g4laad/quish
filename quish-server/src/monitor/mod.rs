@@ -6,6 +6,7 @@ mod attempts;
 mod control;
 mod identity;
 mod login;
+mod lookups;
 mod sessions;
 mod signing;
 
@@ -131,6 +132,9 @@ pub fn run(cfg: Config) -> Result<()> {
     });
 
     let _ = std::fs::remove_dir_all(&sock_dir);
+    // The sessions have ended. Dropping the runtime would also wait for logins and
+    // account lookups that block, maybe for good, and delay the service's restart.
+    rt.shutdown_background();
     result
 }
 

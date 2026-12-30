@@ -2148,6 +2148,61 @@ impl Drop for LoginShell {
     }
 }
 
+/// Make account lookups block for good until dropped, like a dead directory server.
+struct StalledAccounts;
+
+impl StalledAccounts {
+    const FILE: &str = "/etc/passwd";
+    const SAVED: &str = "/etc/passwd.quish-test";
+
+    fn stall() -> Self {
+        std::fs::rename(Self::FILE, Self::SAVED).unwrap();
+        // Opening a FIFO waits for a writer.
+        let status = Command::new("mkfifo").arg(Self::FILE).status();
+        let stalled = Self;
+        assert!(status.unwrap().success());
+        stalled
+    }
+}
+
+impl Drop for StalledAccounts {
+    fn drop(&mut self) {
+        let _ = std::fs::rename(Self::SAVED, Self::FILE);
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn stalled_account_lookup_blocks_neither_forwards_nor_shutdown_privsep() {
+    use nix::sys::signal::{Signal, kill};
+    use quish_proto::ChannelOpen;
+
+    let mut server = PrivsepServer::start_with_args(&["--allow-forward"]);
+    let mut client = lifecycle::Client::connect(server.addr, &server.fingerprint).await;
+    let port = spawn_echo_server();
+    lifecycle::bounded(async {
+        let _stalled = StalledAccounts::stall();
+        let command = "true".into();
+        let _blocked = client.open(ChannelOpen::Exec { command }).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The monitor admits each forward, so it must still answer.
+        let host = "127.0.0.1".into();
+        let mut forward = client.open(ChannelOpen::Forward { host, port }).await;
+        let data = quish_proto::ChannelMessage::Data(b"ping".to_vec());
+        let frame = quish_proto::encode(&data).unwrap();
+        forward.send_data(frame.into()).await.unwrap();
+        assert!(forward.recv_data().await.unwrap().is_some());
+
+        let pid = nix::unistd::Pid::from_raw(server.child.id() as i32);
+        kill(pid, Signal::SIGTERM).unwrap();
+        while server.child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
 #[test]
 #[ignore]
 fn account_without_a_usable_shell_cannot_copy_files_privsep() {
