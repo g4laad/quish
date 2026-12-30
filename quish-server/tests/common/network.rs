@@ -3,8 +3,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::process::Command;
+use tokio::sync::oneshot;
 
 const MAX_PAYLOAD: usize = 1200;
 
@@ -22,6 +24,80 @@ pub(super) async fn pinned_client(
         .unwrap();
     assert!(pin.status.success(), "pinning relay address: {pin:?}");
     (quish, home)
+}
+
+/// Run a command whose client moves to another address halfway: first to another
+/// port, as after a NAT rebinding, then to another IP, as from Wi-Fi to mobile data.
+/// The server's answers to the old address are lost.
+pub(super) async fn roam(server: SocketAddr, fingerprint: &str, user: &str, password: &str) {
+    // More than the server may send before the client has proved its new address.
+    const SIZE: usize = 1_000_000;
+    for new_ip in ["127.0.0.1", "127.0.0.2"] {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        let (quish, home) = pinned_client(addr, fingerprint).await;
+        let mut child = Command::new(&quish)
+            .env("HOME", home.path())
+            .env("QUISH_PASSWORD", password)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .arg(format!("{user}@{addr}"))
+            .arg(format!(
+                "read a; echo $a; read b; head -c {SIZE} /dev/zero; echo $b"
+            ))
+            .spawn()
+            .unwrap();
+        let (moved, mut moving) = oneshot::channel();
+
+        let link = async {
+            let mut outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut client = None;
+            let mut has_moved = false;
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut moving, if !has_moved => {
+                        // Bind first, or the new socket could get the same port.
+                        outside = UdpSocket::bind((new_ip, 0)).await.unwrap();
+                        has_moved = true;
+                    }
+                    packet = relay.recv_from(&mut up) => {
+                        let (len, from) = packet.unwrap();
+                        client = Some(from);
+                        outside.send_to(&up[..len], server).await.unwrap();
+                    }
+                    packet = outside.recv_from(&mut down) => {
+                        let (len, _) = packet.unwrap();
+                        relay.send_to(&down[..len], client.unwrap()).await.unwrap();
+                    }
+                }
+            }
+        };
+        let session = async {
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            stdin.write_all(b"before\n").await.unwrap();
+            let mut before = [0; 7];
+            stdout.read_exact(&mut before).await.unwrap();
+            assert_eq!(&before, b"before\n");
+            moved.send(()).unwrap();
+            stdin.write_all(b"after\n").await.unwrap();
+            let mut rest = Vec::new();
+            stdout.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest.len(), SIZE + 6, "moving to {new_ip}");
+            assert!(rest.ends_with(b"\0after\n"));
+            assert!(child.wait().await.unwrap().success());
+        };
+        super::lifecycle::bounded(async {
+            tokio::select! {
+                () = session => {}
+                () = link => {}
+            }
+        })
+        .await;
+    }
 }
 
 pub(super) async fn reconnect(server: SocketAddr, fingerprint: &str, user: &str, password: &str) {

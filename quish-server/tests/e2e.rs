@@ -268,6 +268,13 @@ async fn output_ending_after_login_expiry_arrives_over_a_slow_link() {
     assert!(output.status.success());
 }
 
+#[tokio::test]
+#[ignore]
+async fn sessions_survive_a_change_of_the_client_address() {
+    let server = DevServer::start("testuser");
+    network::roam(server.addr, &server.fingerprint, "testuser", "anything").await;
+}
+
 fn test_user() -> &'static str {
     "testuser"
 }

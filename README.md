@@ -71,7 +71,8 @@ keep-alives cannot extend it. Existing channels finish normally, then the
 connection closes. A recursive copy or forward that needs another channel
 after expiry can fail (`login expired`). Nothing is replayed: start
 a fresh invocation to log in again. A connection survives a network outage of
-up to two minutes.
+up to two minutes, and a change of the client's address, for example from Wi-Fi to
+mobile data.
 
 If a host name has several addresses, the client tries them in order until a
 server answers, for at most 30 seconds altogether. It never tries another address

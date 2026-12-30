@@ -565,6 +565,19 @@ async fn reconnect_with_loss_and_1200_byte_udp_payloads_privsep() {
     .await;
 }
 
+#[tokio::test]
+#[ignore]
+async fn sessions_survive_a_change_of_the_client_address_privsep() {
+    let server = PrivsepServer::start();
+    network::roam(
+        server.addr,
+        &server.fingerprint,
+        &test_user(),
+        &test_password(),
+    )
+    .await;
+}
+
 fn lifecycle_server() -> PrivsepServer {
     PrivsepServer::start()
 }
