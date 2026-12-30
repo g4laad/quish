@@ -1,5 +1,11 @@
 ## Changes since 0.4.0
 
+This version works with 0.3.0 to 0.4.0, so clients and servers can be upgraded in any order.
+
+- **Upgrading the server's Debian package no longer ends sessions.** It used to restart `quishd`, which could even interrupt the upgrade itself. The previous version now keeps running until you run `systemctl restart quishd`, which still ends every session. Do that to get the fixes below.
+- **Running out of memory no longer stops the server for everyone.** When the kernel killed any user's process for lack of memory, systemd stopped `quishd` and all sessions.
+- **Users can no longer write their own text into the server's log.** A path or forward address could imitate a failed login from another address, and so get that address banned. The log no longer names refused forward addresses or gives the reason for a failed file copy. If you ban addresses based on the log, also read only root's lines, as in `journalctl -u quishd _UID=0`: users can still write to the same journal by other means.
+- **Dev mode is no longer reachable from other machines by default.** `--dev-insecure-user` accepts any password, so it now listens on `127.0.0.1` unless you set an address, and refuses to run as root.
 - **The client's Debian package is now called `quish-client`**, like the RPM. It was `quish`. Installing the new package removes the old one; the command is still `quish`. Update scripts that install or check for the `quish` package.
 
 ## Changes since 0.3.1
