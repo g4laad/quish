@@ -19,7 +19,8 @@ is no fallback, session resumption or 0-RTT. Keep the existing host key, DER
 certificate and SHA-256 pins. This is **hybrid key exchange with classical
 host authentication**; application protocol v4 requires a matching peer. Only ECDSA
 P-256/SHA-256 and P-384/SHA-384 are offered for TLS `CertificateVerify`.
-Web PKI separately verifies the certificate path and hostname. A pinned
+Web PKI separately verifies the certificate path and hostname, but
+[does not work with public CAs yet](#server-trust-and-rotation). A pinned
 certificate instead relies on its independently verified digest.
 [ML-DSA in TLS](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/) is
 still a draft and is tested only, not enabled by composite user keys.
@@ -288,6 +289,11 @@ publicly valid replacement. Without a pin, Web PKI or interactive first-use
 approval is required. Take your time to verify the fingerprint: `quish` asks
 between two connections, and the second accepts only the approved certificate.
 With a shared login, all prompts together must be answered within two minutes.
+
+**Certificates from public CAs do not work yet.** These CAs sign with an
+intermediate certificate, which the server must send along, but `quishd` loads and
+sends only its own, as DER. Clients therefore cannot verify it through Web PKI, which
+needs a certificate signed directly by a root they trust. Pin the certificate instead.
 
 For automation, pre-pin the exact resolved `host:port` (bracket IPv6). Obtain
 the 64-character SHA-256 digest from provisioning output or
