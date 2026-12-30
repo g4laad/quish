@@ -1,3 +1,23 @@
+## Changes since 0.5.0
+
+This version works with 0.3.0 to 0.5.0, so clients and servers can be upgraded in any order. Upgrading a package does not restart `quishd`. Before you restart it, run `quishd --config /etc/quish/server.toml --check-config`. If you edited `server.toml`, the Debian package asks which version to keep: keep yours, the new one only adds a commented example.
+
+Check these before upgrading:
+
+- **OIDC: remove `user_claim` from `[oidc]`, or `quishd` does not start.** This would block key and password logins too. The setting has done nothing since 0.5.0, but whoever still has it may believe that it decides who logs in. `[oidc.users]` does.
+- **Fedora: import the key for the RPMs once.** They are signed now, because current versions of Fedora refuse packages without a signature. See **Build → Verify a download** in the README.
+- **`quish cp` now exits with 1 whenever a copy fails.** Until now, some failures passed on a number from the server. Scripts that check for other numbers need a change.
+- **`~.` at the start of a line now disconnects**, if the input is a terminal. Type `~~` to send one `~`. `quish -e none` or `escape = "none"` in the configuration turns this off.
+- **Client: end shared logins with `quish control stop` before upgrading.** The new version does not find those of an older one and starts its own.
+
+New:
+
+- **Jump hosts:** `quish -J bastion alice@web.internal` reaches a server that only another server can reach, and `quish cp -J` copies the same way. The connection is encrypted up to the target, so the server in between sees neither content nor credentials. It is off by default: list the targets as `allow_jump_to` in the `server.toml` of the server in between. Only that one and the client need this version. See **Jump hosts** in the README.
+- **Leave a frozen session with `~.`**, as in OpenSSH. `~?` lists the other sequences.
+- **`quish cp` says why a copy failed**, for example that the disk is full or permission is missing. The server needs this version too.
+- **Folder copies are much faster on slow connections**, because eight files are copied at a time. 240 small files at a delay of 40 ms took 1.8 s instead of 11.6 s. This works with older servers.
+- **Packages and programs for ARM64**, for example for a Raspberry Pi with a 64-bit system or for cloud servers with ARM processors.
+
 ## Changes since 0.4.2
 
 This version works with 0.3.0 to 0.4.2, so clients and servers can be upgraded in any order. Upgrading a package does not restart `quishd`.

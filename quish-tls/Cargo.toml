@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-quish-proto = { version = "0.5.0", path = "../quish-proto" }
+quish-proto = { version = "0.6.0", path = "../quish-proto" }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [lints]
