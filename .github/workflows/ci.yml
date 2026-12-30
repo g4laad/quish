@@ -101,7 +101,7 @@ jobs:
 
       # quishd links PAM (real deploy build); needs libpam headers + libclang.
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev libpam0g-dev rpm gnupg
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -149,13 +149,19 @@ jobs:
       - name: Install the packages and log in
         run: sudo bash dist/test/packages.sh target/debian target/generate-rpm
 
+      # The real key only exists in a release.
+      - name: Sign copies with a throwaway key and install them
+        run: dist/test/signing.sh target/generate-rpm
+
   # On a v* tag, attach the build job's binaries + packages to a GitHub Release.
   # Package versions come from Cargo.toml, not the tag — bump the crate versions
   # to match before tagging.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, check, msrv, e2e, privsep-e2e, audit, dependencies, fuzz]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    # Holds the key that signs the RPMs. Needs an approval, and accepts only v* tags.
+    environment: release
     permissions:
       contents: write
       # Sign the build provenance.
@@ -170,13 +176,26 @@ jobs:
       # level deeper to match files, not the directories. The x86-64 programs keep
       # their plain names, which links and instructions use. The licence files are the
       # same for both.
-      - name: Collect files and checksums
+      - name: Collect files
         run: |
           mkdir assets
           cp LICENSE-* artifacts/quish-linux-x86_64/* artifacts/quish-packages-*/*/* assets/
           for program in quish quishd; do
             cp "artifacts/quish-linux-aarch64/$program" "assets/$program-aarch64"
           done
+          cp dist/quish-packages.asc assets/
+      - name: Install signing tools
+        run: sudo apt-get update && sudo apt-get install -y rpm gnupg
+      # This changes the files, so it comes before the checksums.
+      - name: Sign the RPMs
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+          RPM_SIGNING_PASSPHRASE: ${{ secrets.RPM_SIGNING_PASSPHRASE }}
+        run: dist/sign-rpms.sh dist/quish-packages.asc assets/*.rpm
+      - name: Install the signed RPMs
+        run: dist/test/signed-rpms.sh dist/quish-packages.asc assets/*.x86_64.rpm
+      - name: Checksums
+        run: |
           cd assets
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .

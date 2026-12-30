@@ -196,6 +196,14 @@ gh attestation verify quishd --repo g4laad/quish   # likewise for each package
 The programs without a package are `quish` and `quishd` for x86-64, and `quish-aarch64`
 and `quishd-aarch64` for ARM.
 
+**The RPMs are signed** from 0.6.0 on, and current versions of Fedora refuse them until you
+import the key once. Check where the key comes from first:
+
+```sh
+gh attestation verify quish-packages.asc --repo g4laad/quish
+sudo rpm --import quish-packages.asc
+```
+
 ## Run
 
 **Dev mode** (single process, any password for one user — for local e2e). It listens

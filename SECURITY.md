@@ -15,6 +15,13 @@ Include, if you can:
 - steps or code that reproduce the problem
 - what an attacker needs, and what they gain
 
+## If the signing key of the RPMs leaks
+
+We publish an advisory that names the old key, and a new release that is signed with a
+new one. Remove the old key then, because RPM does not notice a revocation by itself:
+`rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n'` lists the keys, and
+`sudo rpm -e` removes one. The checksums and attestations of older releases stay valid.
+
 ## Supported versions
 
 Only the latest release gets security fixes.
