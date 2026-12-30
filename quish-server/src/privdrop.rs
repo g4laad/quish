@@ -9,6 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, bail};
 use nix::unistd::{Gid, Uid, User, chdir, chroot, execve, initgroups, setgid, setgroups, setuid};
+use quish_proto::FileError;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule,
@@ -268,16 +269,16 @@ pub fn run_session_helper() -> Result<()> {
     // Transfer channels branch off before any tty/exec setup: the helper opens
     // the requested file AS the user and streams it, never execing a shell.
     if let Ok(path) = std::env::var(ipc::ENV_SESS_TRANSFER_PATH) {
-        return run_transfer_helper(path);
+        return exit_with_reason(run_transfer_helper(path));
     }
     if let Ok(path) = std::env::var(ipc::ENV_SESS_LIST_PATH) {
-        return run_list_helper(path);
+        return exit_with_reason(run_list_helper(path));
     }
     if let Ok(path) = std::env::var(ipc::ENV_SESS_TRANSFER_WRITE_PATH) {
-        return run_transfer_write_helper(path);
+        return exit_with_reason(run_transfer_write_helper(path));
     }
     if let Ok(path) = std::env::var(ipc::ENV_SESS_MKDIR_PATH) {
-        return run_mkdir_helper(path);
+        return exit_with_reason(run_mkdir_helper(path));
     }
     let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
     let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
@@ -374,6 +375,29 @@ pub fn run_session_helper() -> Result<()> {
         .map(|never| match never {})
 }
 
+/// The exit status is all that the client learns about a failed file operation.
+/// Nobody sees the text of the error, which can contain names from the client.
+fn exit_with_reason(result: Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => std::process::exit(file_error(&error).status()),
+    }
+}
+
+fn file_error(error: &anyhow::Error) -> FileError {
+    if let Some(reason) = error.downcast_ref() {
+        return *reason;
+    }
+    error
+        .chain()
+        .find_map(|cause| {
+            let error = cause.downcast_ref::<std::io::Error>()?;
+            let os = error.raw_os_error().map(FileError::Os);
+            os.or_else(|| error.get_ref()?.downcast_ref().copied())
+        })
+        .unwrap_or(FileError::Other)
+}
+
 /// Become the authenticated user for a file operation, in their home directory.
 /// This must come before any access to the requested path, so that the kernel
 /// applies the user's permissions.
@@ -386,7 +410,7 @@ fn become_file_user() -> Result<()> {
 
     drop_to_session(&user, uid, gid)?;
     let _ = chdir(home.as_str());
-    ensure_shell_runs_commands(&user, &home, &shell)
+    ensure_shell_runs_commands(&user, &home, &shell).context(FileError::NoShell)
 }
 
 /// Refuse accounts whose shell runs nothing, such as `nologin`. OpenSSH does so
@@ -441,10 +465,10 @@ fn run_transfer_helper(path: String) -> Result<()> {
         .with_context(|| format!("open {path}"))?;
     let meta = file.metadata().context("fstat")?;
     if meta.is_dir() {
-        std::process::exit(quish_proto::IS_DIRECTORY);
+        return Err(FileError::Os(quish_proto::IS_DIRECTORY).into());
     }
     if !meta.file_type().is_file() {
-        bail!("refusing non-regular file: {path}");
+        return Err(FileError::NotRegular.into());
     }
 
     let mut stdout = std::io::stdout().lock();
@@ -466,7 +490,7 @@ fn run_list_helper(path: String) -> Result<()> {
     let context = || format!("list {path}");
     let root = std::fs::metadata(&path).with_context(context)?;
     if !root.is_dir() {
-        std::process::exit(quish_proto::NOT_DIRECTORY);
+        return Err(FileError::Os(quish_proto::NOT_DIRECTORY).into());
     }
     let entries = std::fs::read_dir(&path).with_context(context)?;
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
@@ -536,6 +560,25 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn reason_is_found_below_any_context() {
+        use super::{Context, FileError, file_error};
+        use std::io::Error;
+
+        let os = |number| Error::from_raw_os_error(number);
+        let check = |error: anyhow::Error, reason| {
+            assert_eq!(file_error(&error), reason, "{error:#}");
+            assert_eq!(file_error(&error.context("copying")), reason);
+        };
+        check(os(libc::ENOSPC).into(), FileError::Os(libc::ENOSPC));
+        check(Error::other(FileError::Changed).into(), FileError::Changed);
+        check(FileError::NotRegular.into(), FileError::NotRegular);
+        check(anyhow::anyhow!("unknown"), FileError::Other);
+        // A missing shell is not a missing file.
+        let shell = Err::<(), _>(os(libc::ENOENT)).context(FileError::NoShell);
+        check(shell.unwrap_err(), FileError::NoShell);
+    }
 
     const CHILD: &str = "QUISH_TEST_FILTERED";
 

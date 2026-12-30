@@ -497,9 +497,62 @@ async fn refused_large_upload_reports_the_helper_status() {
                 break;
             }
         }
-        lifecycle::expect_exit(stream, b"", 1).await;
+        lifecycle::expect_exit(stream, b"", libc::ENOENT).await;
     })
     .await;
+}
+
+/// The text is the client's own, and the exit status never that of a signal.
+#[test]
+#[ignore]
+fn cp_says_why_it_failed() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let server = DevServer::start("testuser");
+    let port = server.addr.port().to_string();
+    let base = tempfile::tempdir().unwrap();
+    let path = |name: &str| base.path().join(name).display().to_string();
+    let remote = |name: &str| format!("testuser@{}:{}", server.addr.ip(), path(name));
+    std::fs::write(path("file"), b"data").unwrap();
+    std::fs::create_dir(path("dir")).unwrap();
+    std::fs::write(path("dir/a"), b"data").unwrap();
+    symlink(path("file"), path("link")).unwrap();
+    nix::unistd::mkfifo(Path::new(&path("fifo")), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::fs::create_dir(path("locked")).unwrap();
+    std::fs::set_permissions(path("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let evil = "missing\u{1b}[2J\nquish: fake";
+    for (src, dst, expected) in [
+        (remote("missing"), path("x"), "no such file or directory"),
+        (remote("missing/"), path("x"), "no such file or directory"),
+        (remote("fifo"), path("x"), "not a regular file"),
+        (remote("file/x"), path("x"), "not a directory"),
+        (remote("locked/x"), path("x"), "permission denied"),
+        (remote("locked"), path("x"), "permission denied"),
+        (path("file"), remote("dir"), "end the path with /"),
+        (path("file"), remote("link"), "exists and is not a regular"),
+        (path("file"), remote("locked/x"), "permission denied"),
+        (
+            path("file"),
+            remote("missing/x"),
+            "no such file or directory",
+        ),
+        (path("dir"), remote("file"), "exists and is not a directory"),
+        (
+            path("dir"),
+            remote("missing/x"),
+            "no such file or directory",
+        ),
+        (remote(evil), path("x"), "no such file or directory"),
+    ] {
+        let out = run_client(&server, &["cp", "-P", &port, &src, &dst], Some("anything"));
+        assert_eq!(out.status.code(), Some(1), "{src} {dst}: {out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(expected), "{src} {dst}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+        assert!(!Path::new(&path("x")).exists());
+    }
+    let log = server.log.lock().unwrap();
+    assert!(!log.iter().any(|line| line.contains("fake")), "{log:#?}");
 }
 
 #[test]

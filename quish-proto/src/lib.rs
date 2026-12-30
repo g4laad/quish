@@ -50,17 +50,24 @@ const MAX_CAPABILITIES_LEN: usize = 1024;
 pub struct Capabilities {
     /// `exec-terminal`: commands can have a terminal.
     pub exec_terminal: bool,
+    /// `copy-errors`: file operations end with a [`FileError`].
+    pub copy_errors: bool,
 }
 
 impl Capabilities {
-    const EXEC_TERMINAL: &str = "exec-terminal";
+    fn names(&mut self) -> [(&'static str, &mut bool); 2] {
+        [
+            ("exec-terminal", &mut self.exec_terminal),
+            ("copy-errors", &mut self.copy_errors),
+        ]
+    }
 
     /// The value of [`HEADER_CAPABILITIES`].
-    pub fn encode(self) -> String {
-        let names = [(self.exec_terminal, Self::EXEC_TERMINAL)];
-        let supported: Vec<_> = names
+    pub fn encode(mut self) -> String {
+        let supported: Vec<_> = self
+            .names()
             .into_iter()
-            .filter_map(|(supported, name)| supported.then_some(name))
+            .filter_map(|(name, supported)| supported.then_some(name))
             .collect();
         supported.join(",")
     }
@@ -90,8 +97,8 @@ impl Capabilities {
             if name.is_empty() || !name.bytes().all(valid) {
                 return None;
             }
-            if name == Self::EXEC_TERMINAL {
-                capabilities.exec_terminal = true;
+            for (known, supported) in capabilities.names() {
+                *supported |= name == known;
             }
         }
         Some(capabilities)
@@ -239,6 +246,55 @@ impl ChannelOpen {
     /// interrupts are input.
     pub fn has_terminal(&self) -> bool {
         matches!(self, Self::Shell { .. } | Self::ExecTerminal { .. })
+    }
+}
+
+/// Why a file operation failed: its final exit status, from servers with
+/// [`Capabilities::copy_errors`]. Others only tell [`IS_DIRECTORY`] and
+/// [`NOT_DIRECTORY`] from any other failure.
+///
+/// A number and never text, so that neither side can show the other its own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FileError {
+    /// A Linux error number, which is the same on every architecture we support.
+    #[error("OS error {0}")]
+    Os(i32),
+    #[error("other failure")]
+    Other,
+    #[error("not a regular file")]
+    NotRegular,
+    /// Someone else changed the destination during the upload.
+    #[error("destination changed")]
+    Changed,
+    /// The account's login shell runs no commands, so it may not copy files.
+    #[error("login shell runs no commands")]
+    NoShell,
+}
+
+impl FileError {
+    /// The highest number that Linux uses.
+    const MAX_OS: i32 = 133;
+
+    pub fn status(self) -> i32 {
+        match self {
+            Self::Os(number @ 1..=Self::MAX_OS) => number,
+            Self::Os(_) | Self::Other => 200,
+            Self::NotRegular => 201,
+            Self::Changed => 202,
+            Self::NoShell => 203,
+        }
+    }
+
+    /// `None` if the status is unknown, or success.
+    pub fn from_status(status: i32) -> Option<Self> {
+        Some(match status {
+            1..=Self::MAX_OS => Self::Os(status),
+            200 => Self::Other,
+            201 => Self::NotRegular,
+            202 => Self::Changed,
+            203 => Self::NoShell,
+            _ => return None,
+        })
     }
 }
 
@@ -566,8 +622,14 @@ mod tests {
         let none = Capabilities::default();
         let terminal = Capabilities {
             exec_terminal: true,
+            ..none
+        };
+        let both = Capabilities {
+            copy_errors: true,
+            ..terminal
         };
         assert_eq!(terminal.encode(), "exec-terminal");
+        assert_eq!(both.encode(), "exec-terminal,copy-errors");
         let longest = format!("exec-terminal,{}", "x".repeat(1024 - 14));
         for (value, expected) in [
             ("", Some(none)),
@@ -588,7 +650,7 @@ mod tests {
         ] {
             assert_eq!(Capabilities::parse(value), expected, "{value:?}");
         }
-        for capabilities in [none, terminal] {
+        for capabilities in [none, terminal, both] {
             let encoded = capabilities.encode();
             assert_eq!(Capabilities::parse(&encoded), Some(capabilities));
         }
@@ -607,6 +669,29 @@ mod tests {
         let value = http::HeaderValue::from_bytes(b"exec-terminal,\xe9").unwrap();
         headers.insert(HEADER_CAPABILITIES, value);
         assert_eq!(read(&headers), None);
+    }
+
+    #[test]
+    fn file_errors_keep_their_numbers() {
+        for (error, status) in [
+            (FileError::Os(1), 1),
+            (FileError::Os(IS_DIRECTORY), 21),
+            (FileError::Os(133), 133),
+            (FileError::Other, 200),
+            (FileError::NotRegular, 201),
+            (FileError::Changed, 202),
+            (FileError::NoShell, 203),
+        ] {
+            assert_eq!(error.status(), status);
+            assert_eq!(FileError::from_status(status), Some(error));
+        }
+        // These must not look like success or like something else.
+        for number in [0, -1, 134, 201] {
+            assert_eq!(FileError::Os(number).status(), 200);
+        }
+        for status in [i32::MIN, -1, 0, 134, 199, 204, i32::MAX] {
+            assert_eq!(FileError::from_status(status), None);
+        }
     }
 
     #[test]

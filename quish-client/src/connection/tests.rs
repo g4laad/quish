@@ -983,7 +983,8 @@ async fn an_early_failure_is_the_result_of_an_upload_but_early_success_is_not() 
                 let client = run_session(socket, host, url(), authorization(), async |conn| {
                     let result = upload(conn, relayed).await;
                     match status {
-                        Some(7) => assert_eq!(result.unwrap(), 7),
+                        // Reported, not passed on.
+                        Some(7) => assert_eq!(result.unwrap(), 1),
                         Some(_) => drop(result.unwrap_err()),
                         None => {
                             let error = result.unwrap_err().to_string();

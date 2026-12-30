@@ -1647,10 +1647,35 @@ fn upload_refuses_root_only_dir_privsep() {
         !out.status.success(),
         "upload into a root-only dir succeeded — open() ran as root, not the user: {out:?}"
     );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("permission denied"), "{stderr}");
     assert!(
         !created,
         "target file was created despite the user lacking write on the dir: {out:?}"
     );
+}
+
+#[test]
+#[ignore]
+fn upload_to_a_full_disk_says_so_and_publishes_nothing_privsep() {
+    let (user, password) = (test_user(), test_password());
+    let server = PrivsepServer::start();
+    let dir = private_dir();
+    let source = dir.path().join("large");
+    let file = std::fs::File::create(&source).unwrap();
+    // Podman gives containers 64 MiB here.
+    file.set_len(80 << 20).unwrap();
+    let dest = Path::new("/dev/shm").join(format!("quish-full-{}", std::process::id()));
+    let remote = format!("{user}@{}:{}", server.addr.ip(), dest.display());
+    let port = server.addr.port().to_string();
+    let args = ["cp", "-P", &port, source.to_str().unwrap(), &remote];
+    let out = run_client(&server, &args, Some(&password));
+    let left = dest.exists();
+    let _ = std::fs::remove_file(&dest);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no space left on device"), "{stderr}");
+    assert!(!left, "partial upload was published");
 }
 
 #[test]
@@ -2408,7 +2433,9 @@ fn account_without_a_usable_shell_cannot_copy_files_privsep() {
             copy("/etc/hostname", &remote("no-shell")),
             copy(folder.to_str().unwrap(), &remote("no-shell")),
         ] {
-            assert!(!out.status.success(), "{shell}: {out:?}");
+            assert_eq!(out.status.code(), Some(1), "{shell}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("login shell"), "{shell}: {stderr}");
         }
         assert!(!dest.exists() && !uploaded.exists(), "{shell}");
         // Like OpenSSH, forwards need no shell.

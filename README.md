@@ -52,8 +52,13 @@ A server lists its optional features in the answer to a successful login, never 
 refusal:
 
 ```http
-quish-capabilities: exec-terminal
+quish-capabilities: exec-terminal,copy-errors
 ```
+
+| Name | Since | Meaning |
+| --- | --- | --- |
+| `exec-terminal` | 0.5.0 | Commands can have a terminal (`-t`) |
+| `copy-errors` | 0.6.0 | A failed file operation ends with a number that says why |
 
 The names are lowercase and separated by commas, at most 1 KiB altogether. A client
 ignores names that it does not know. Without the header, as from every server before
@@ -705,6 +710,13 @@ the existing directory. A local source `..` arrives under the folder's real name
 remote `..`, name a new destination instead.
 
 Auth matches a shell login: password (or `QUISH_PASSWORD`), or `-i <key>` for pubkey.
+
+If something fails, `quish cp` says why and exits with 1. The reason for a failure on
+the server needs quishd 0.6.0 or newer:
+
+```
+quish: cannot upload to "/etc/motd": permission denied
+```
 
 On a terminal, stderr shows bytes transferred, elapsed time and average bytes
 per second, then a total for each completed file and folder. Only

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 pub(super) type Token = [u8; 32];
 pub(super) const MAX: usize = 64 * 1024;
-pub(super) const VERSION: u8 = 5;
+pub(super) const VERSION: u8 = 6;
 pub(super) const TICKET: u8 = 1;
 
 #[derive(Serialize, Deserialize)]

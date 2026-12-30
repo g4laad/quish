@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use anyhow::{Context, Result, bail};
-use quish_proto::{ChannelMessage, ChannelOpen, DirEntry, EntryKind, FrameDecoder};
+use quish_proto::{ChannelMessage, ChannelOpen, DirEntry, EntryKind, FileError, FrameDecoder};
 
 use crate::{
     mux,
@@ -227,8 +227,7 @@ fn resolve_cp_target(
 
 /// Entry point from `main()`. Parses both specs, enforces exactly-one-remote
 /// (before any network I/O), then copies a file or a tree either way.
-/// Returns the process exit code (0, the first nonzero remote status, or 1 for
-/// local/transport failures via `Err`).
+/// Returns the process exit code: 0, 1 for a failed copy, or that of a signal.
 pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
     let mut progress = Progress::new(args.quiet);
     let result = copy(args, &mut progress).await;
@@ -289,7 +288,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
                         let code =
                             download_one(conn, &remote, &final_path, PRIVATE, progress).await?;
                         if code != quish_proto::IS_DIRECTORY {
-                            return Ok(remote_status("download", &remote, code));
+                            return Ok(report(conn, Operation::Download, &remote, code));
                         }
                     }
                     progress.start_tree();
@@ -534,7 +533,7 @@ async fn download_tree(
         if !entry.is_dir {
             let code = download_one(conn, &remote, &local, entry.mode, progress).await?;
             if code != 0 {
-                return Ok(remote_status("download", &remote, code));
+                return Ok(report(conn, Operation::Download, &remote, code));
             }
             progress.file_done();
             continue;
@@ -545,7 +544,7 @@ async fn download_tree(
             bail!("remote {remote:?} is not a directory; cannot copy it to {local:?} as one");
         }
         if code != 0 {
-            return Ok(remote_status("list", &remote, code));
+            return Ok(report(conn, Operation::List, &remote, code));
         }
         let (mode, entries) = check_listing(&entry.path, listing)?;
         spawn_blocking(move || create_local_dir(&local, mode, is_root)).await??;
@@ -593,11 +592,74 @@ async fn download_one(
     Ok(code)
 }
 
-fn remote_status(operation: &str, remote: &str, code: i32) -> i32 {
-    if code != 0 {
-        eprintln!("quish: remote {operation} {remote:?} exited with status {code}");
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operation {
+    Download,
+    Upload,
+    List,
+    CreateDirectory,
+}
+
+/// Explain a remote status, if it is a failure. Returns our own exit status: the
+/// remote number could look like that of a signal.
+fn report(conn: &impl Connection, operation: Operation, remote: &str, code: i32) -> i32 {
+    if code == 0 {
+        return 0;
     }
-    code
+    let what = match operation {
+        Operation::Download => "download",
+        Operation::Upload => "upload to",
+        Operation::List => "list",
+        Operation::CreateDirectory => "create directory",
+    };
+    let why = if conn.capabilities().copy_errors {
+        reason(operation, code)
+    } else {
+        "the server does not say why; that needs quishd 0.6.0 or newer".into()
+    };
+    eprintln!("quish: cannot {what} {remote:?}: {why}");
+    1
+}
+
+fn reason(operation: Operation, code: i32) -> String {
+    use rustix::io::Errno;
+
+    let text = match FileError::from_status(code) {
+        Some(FileError::Os(number)) => {
+            let known = match (operation, Errno::from_raw_os_error(number)) {
+                (Operation::Upload, Errno::ISDIR) => {
+                    Some("it is a directory; end the path with / to copy into it")
+                }
+                (Operation::Upload, Errno::OPNOTSUPP) => {
+                    Some("the destination's filesystem does not support uploads")
+                }
+                (Operation::CreateDirectory, Errno::EXIST) => {
+                    Some("it exists and is not a directory")
+                }
+                _ => None,
+            };
+            if let Some(text) = known {
+                return text.into();
+            }
+            let error = std::io::Error::from_raw_os_error(number).to_string();
+            let text = error.split(" (os error").next().unwrap_or(&error);
+            // Not a proper name in any of these messages.
+            let mut chars = text.chars();
+            return match chars.next() {
+                Some(first) => first.to_lowercase().chain(chars).collect(),
+                None => format!("error {number}"),
+            };
+        }
+        Some(FileError::NotRegular) if operation == Operation::Upload => {
+            "it exists and is not a regular file"
+        }
+        Some(FileError::NotRegular) => "it is not a regular file",
+        Some(FileError::Changed) => "someone else changed it during the upload",
+        Some(FileError::NoShell) => "the login shell of this account runs no commands",
+        Some(FileError::Other) => "the server could not do it",
+        None => return format!("unknown status {code}"),
+    };
+    text.into()
 }
 
 // A closed queue aborts the transaction. Only validated status 0 + FIN
@@ -770,7 +832,7 @@ async fn upload_one(
             Ok(0) => bail!("upload status before request FIN"),
             Ok(code) => {
                 progress.clear();
-                Ok(remote_status("upload", remote, code))
+                Ok(report(conn, Operation::Upload, remote, code))
             }
             Err(error) if error.is::<crate::NoStatus>() => Err(error.context(refused())),
             Err(error) => Err(error),
@@ -807,7 +869,7 @@ async fn upload_one(
     let code = reply.with_context(unknown)?;
     progress.awaiting_publication = false;
     progress.clear();
-    Ok(remote_status("upload", remote, code))
+    Ok(report(conn, Operation::Upload, remote, code))
 }
 
 /// Create the single remote directory `remote`; the client creates parents
@@ -825,7 +887,7 @@ async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32) -> Result<i3
     receive_transfer(async || reader.next().await, no_data)
         .await
         .with_context(context)
-        .map(|code| remote_status("mkdir", remote, code))
+        .map(|code| report(conn, Operation::CreateDirectory, remote, code))
 }
 
 /// A later traversal failure does not roll back earlier files.
@@ -897,6 +959,28 @@ pub(crate) async fn upload_large(conn: &impl Connection) -> Result<i32> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn reasons_are_our_own_words() {
+        use Operation::{CreateDirectory, Download, List, Upload};
+        for (operation, code, text) in [
+            (Download, 2, "no such file or directory"),
+            (List, 13, "permission denied"),
+            (Upload, 28, "no space left on device"),
+            (Upload, 21, "end the path with /"),
+            (Upload, 95, "filesystem"),
+            (Upload, 201, "exists and is not a regular file"),
+            (Download, 201, "it is not a regular file"),
+            (CreateDirectory, 17, "not a directory"),
+            (CreateDirectory, 203, "login shell"),
+            (Download, -1, "unknown status -1"),
+            (Download, 150, "unknown status 150"),
+        ] {
+            let reason = reason(operation, code);
+            assert!(reason.contains(text), "{operation:?} {code}: {reason}");
+            assert!(!reason.contains("os error"), "{reason}");
+        }
+    }
 
     #[tokio::test]
     async fn cancelling_a_partial_download_removes_only_its_staging_file() {

@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, fchown};
 use std::path::{Path, PathBuf};
 
+use quish_proto::FileError;
 use rustix::fs::{self as sys, AtFlags, CWD, Mode, OFlags, XattrFlags};
 use rustix::io::Errno;
 
@@ -19,7 +20,7 @@ pub(crate) fn replace(
     // Don't normalize a trailing slash or `/.` into a regular file name.
     let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
     if matches!(name, "" | "." | "..") {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(Errno::ISDIR.into());
     }
     // Pin the parent across the upload, including the final link and rename.
     let dir = sys::open(
@@ -31,7 +32,8 @@ pub(crate) fn replace(
     let dest = parent.join(name);
     let old = match fs::symlink_metadata(&dest) {
         Ok(meta) if meta.is_file() => Some(meta),
-        Ok(_) => return Err(io::Error::other("refusing non-regular upload destination")),
+        Ok(meta) if meta.is_dir() => return Err(Errno::ISDIR.into()),
+        Ok(_) => return Err(io::Error::other(FileError::NotRegular)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -63,7 +65,7 @@ pub(crate) fn replace(
             || current.ctime() != old.ctime()
             || current.ctime_nsec() != old.ctime_nsec()
         {
-            return Err(io::Error::other("upload destination changed"));
+            return Err(io::Error::other(FileError::Changed));
         }
         rename_over(&file, &parent, &dest)
     } else {
