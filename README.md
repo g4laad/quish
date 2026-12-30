@@ -786,6 +786,10 @@ Commands and credentials are never logged, and neither are file copies. Clients
 see none of this. To ban sources that keep failing, match `peer=` on
 `authentication denied` lines.
 
+**Read only root's lines for this**, as in `journalctl -u quishd _UID=0`. Sessions run
+inside the service, so whatever a user sends to the system log, for example with
+`logger`, also appears under `-u quishd` and can imitate these lines.
+
 `RUST_LOG` replaces the default `quishd=info,quish_auth=info`, so keep both parts
 when you set it.
 

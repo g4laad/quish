@@ -146,7 +146,8 @@ impl ForwardManager {
         }
         let addrs = loopback_addrs(&host, port);
         if addrs.is_empty() {
-            warn!(%host, %port, "forward channel refused: destination not loopback-only");
+            // Never log a refused name: it could imitate another record.
+            warn!(%port, "forward channel refused: destination not loopback-only");
             return send.finish().map_err(Into::into);
         }
         info!(%host, %port, "forward channel connecting");
@@ -173,7 +174,7 @@ impl ForwardManager {
             return send.finish().map_err(Into::into);
         }
         let Some(addr) = remote_bind_addr(&bind, port) else {
-            warn!(%bind, %port, "remote-forward listen refused: non-loopback bind or privileged port");
+            warn!(%port, "remote-forward listen refused: non-loopback bind or privileged port");
             return send.finish().map_err(Into::into);
         };
         let listener = match TcpListener::bind(addr).await {

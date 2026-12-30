@@ -56,6 +56,8 @@ struct DevServer {
     connection_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     handshakes: std::sync::Arc<AtomicU32>,
     logins: std::sync::Arc<AtomicU32>,
+    /// Everything that the daemon and its helpers print.
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     child: Child,
     addr: SocketAddr,
     fingerprint: String,
@@ -111,8 +113,8 @@ impl DevServer {
         home: &Path,
         listen: &str,
     ) -> DevServer {
-        // quishd's tracing writer defaults to stdout (unlike the client, which
-        // sets stderr), so the readiness line arrives on stdout.
+        // As in the journal, stdout (tracing) and stderr end up in one log.
+        let (output, writer) = std::io::pipe().unwrap();
         let mut cmd = Command::new(quishd);
         cmd.args(["--listen", listen, "--dev-insecure-user", user])
             .args(extra_args)
@@ -120,11 +122,12 @@ impl DevServer {
             // Match the Podman login shell. A fresh HOME can otherwise launch
             // an interactive first-run wizard instead of a command prompt.
             .env("SHELL", "/bin/bash")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer);
         let mut child = cmd.spawn().expect("spawn quishd");
 
-        let stdout = child.stdout.take().expect("piped stdout");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines = log.clone();
         let handshakes = std::sync::Arc::new(AtomicU32::new(0));
         let logins = std::sync::Arc::new(AtomicU32::new(0));
         let connections = handshakes.clone();
@@ -133,13 +136,14 @@ impl DevServer {
         let authenticated = logins.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
+            let reader = BufReader::new(output);
             let mut fingerprint: Option<String> = None;
             for line in reader.lines() {
                 let line = match line {
                     Ok(l) => l,
                     Err(_) => break,
                 };
+                lines.lock().unwrap().push(line.clone());
                 if (line.contains("connection established")
                     || line.contains("quish session authenticated"))
                     && let Some(id) = line
@@ -184,6 +188,7 @@ impl DevServer {
             connection_ids,
             handshakes,
             logins,
+            log,
             addr,
             fingerprint,
         }
@@ -204,6 +209,49 @@ mod slow_link;
 async fn reconnect_with_loss_and_1200_byte_udp_payloads() {
     let server = DevServer::start("testuser");
     network::reconnect(server.addr, &server.fingerprint, "testuser", "anything").await;
+}
+
+/// Tools ban the sources that the log names, so users must not get their own text
+/// into it. Without a line break, it could still match a loose pattern.
+#[tokio::test]
+#[ignore]
+async fn names_from_a_client_stay_out_of_the_log() {
+    use quish_proto::ChannelOpen;
+    lifecycle::bounded(async {
+        let server = lifecycle_server_with_args(&["--allow-forward", "--allow-remote-forward"]);
+        let mut client = server.lifecycle_client().await;
+        let name = "/x\nINFO authentication denied peer=192.0.2.9";
+        for open in [
+            ChannelOpen::ReadFile { path: name.into() },
+            ChannelOpen::ListDir { path: name.into() },
+            ChannelOpen::MkDir {
+                path: format!("{name}/x"),
+                mode: 0o700,
+            },
+            ChannelOpen::Forward {
+                host: name.into(),
+                port: 80,
+            },
+            ChannelOpen::RemoteForwardListen {
+                bind: name.into(),
+                port: 8080,
+            },
+        ] {
+            let mut stream = client.open(open).await;
+            let _ = stream.finish();
+            while let Ok(Some(_)) = stream.recv_data().await {}
+        }
+        // The log is one pipe: once a later login shows up, so has all of the above.
+        let logins = server.logins.load(Ordering::Relaxed);
+        let _later = server.lifecycle_client().await;
+        while server.logins.load(Ordering::Relaxed) == logins {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let log = server.log.lock().unwrap();
+        assert!(log.iter().any(|line| line.contains("not loopback-only")));
+        assert!(!log.iter().any(|l| l.contains("192.0.2.9")), "{log:#?}");
+    })
+    .await;
 }
 
 #[tokio::test]

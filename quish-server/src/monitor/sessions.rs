@@ -270,7 +270,7 @@ pub(super) fn spawn_list(user: &User, path: &str) -> Result<(Child, Vec<OwnedFd>
 }
 
 fn spawn_reader(user: &User, operation: &str, path: &str) -> Result<(Child, Vec<OwnedFd>)> {
-    let mut child = session_command(user)
+    let mut child = file_command(user)
         .env(operation, path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -282,7 +282,7 @@ fn spawn_reader(user: &User, operation: &str, path: &str) -> Result<(Child, Vec<
 
 /// Spawn a mkdir helper for `user` with no worker-facing pipes.
 pub(super) fn spawn_mkdir(user: &User, path: &str, mode: u32) -> Result<(Child, Vec<OwnedFd>)> {
-    let child = session_command(user)
+    let child = file_command(user)
         .env(ipc::ENV_SESS_MKDIR_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
         .stdin(Stdio::null())
@@ -298,7 +298,7 @@ pub(super) fn spawn_transfer_write(
     path: &str,
     mode: u32,
 ) -> Result<(Child, Vec<OwnedFd>)> {
-    let mut child = session_command(user)
+    let mut child = file_command(user)
         .env(ipc::ENV_SESS_TRANSFER_WRITE_PATH, path)
         .env(ipc::ENV_SESS_TRANSFER_MODE, mode.to_string())
         .stdin(Stdio::piped())
@@ -312,6 +312,15 @@ pub(super) fn spawn_transfer_write(
 /// `--internal-run-session` command for `user`, without a program.
 fn session_command(user: &User) -> Command {
     helper_command("--internal-run-session", user)
+}
+
+/// Like [`session_command`], for a file helper. Its errors can name the path that
+/// the client chose. Our standard error is the service log, where such a name
+/// could imitate a record, for example of a failed login from another address.
+fn file_command(user: &User) -> Command {
+    let mut cmd = session_command(user);
+    cmd.stderr(Stdio::null());
+    cmd
 }
 
 /// This very program, even if its file was replaced or removed since it started,
