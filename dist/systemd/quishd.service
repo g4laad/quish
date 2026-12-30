@@ -22,8 +22,9 @@ StateDirectoryMode=0700
 # root-only sibling dir (/run/quishd.sock.d-<pid>) — do not relocate RuntimeDirectory to a shared path.
 # Let the monitor revoke sessions and the worker notify clients before SIGKILL.
 KillMode=mixed
-# Sessions run in this service. By default, systemd stops the whole service when the
-# kernel kills any one of their processes for lack of memory.
+# Copies run in this service, and without pam_systemd so do shells and commands. By
+# default, systemd stops the whole service when the kernel kills any one of their
+# processes for lack of memory.
 OOMPolicy=continue
 Restart=on-failure
 RestartSec=2

@@ -1,0 +1,25 @@
+#%PAM-1.0
+# PAM policy of quishd for Fedora and its relatives, installed as /etc/pam.d/quish.
+#
+# Modelled on /etc/pam.d/sshd. The included files hold the rules of this system, such
+# as pam_faillock, SSSD or LDAP, which `authselect` manages.
+#
+# Those rules delay a wrong password. quishd hides this by answering every refused
+# password after 4 seconds at the earliest, so keep delays below that. It logs a
+# warning if they are longer.
+
+auth       substack     password-auth
+auth       include      postlogin
+
+# Only root may log in, or start a shell or command, while /etc/nologin exists.
+account    required     pam_nologin.so
+account    include      password-auth
+
+# Shells and commands open a session, copies and forwards do not. The audit identity
+# cannot be set in containers. Make pam_loginuid `required` if you depend on it.
+session    optional     pam_loginuid.so
+session    include      password-auth
+session    include      postlogin
+
+# Left out: pam_motd, because quish does not show its messages, and pam_selinux,
+# which would change the context of a process that still has to drop its privileges.

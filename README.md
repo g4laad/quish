@@ -96,9 +96,11 @@ hold a command's output, and a job that writes there afterwards fails, so redire
 it: `quish user@host 'nohup job >job.log 2>&1 &'`.
 
 If the connection is lost or closed first, the server **ends every job of that
-session, including those started with `nohup`**. Restarting the packaged service
-also ends jobs left behind earlier. To protect a job from a lost connection, start
-it with `setsid`, or use `tmux`; a systemd user service survives both.
+session, including those started with `nohup`**. To protect a job from this, start it
+with `setsid`, or use `tmux` or a systemd user service. Restarting `quishd` ends every
+shell and command too, but not jobs that they left behind earlier: with the
+[packaged PAM policy](#pam-policy), each shell and command has a systemd session of
+its own. Without `pam_systemd`, a restart of the service also ends those jobs.
 
 ### Privilege separation
 
@@ -122,8 +124,8 @@ fork+exec — `nix::fork` is `unsafe`, which the workspace forbids):
   hostile module, which is still root.
 - **login helper** (root, one per shell or command) — with `--features pam`, runs
   the PAM **session** stack (`pam_open_session`/`setcred`, held for the session and
-  closed at logout) so the login integrates with the host — `pam_limits`,
-  `pam_env`, and utmp/wtmp accounting (`last`/`lastlog`); see `dist/pam.d/quish`.
+  closed at logout) so the login integrates with the host — limits, environment,
+  login records and systemd sessions; see [PAM policy](#pam-policy).
   If a required module fails (for example `maxlogins` is reached), the shell or
   command is refused, as in OpenSSH. PAM modules change the process that calls
   them, so this keeps one user's limits and audit identity away from the monitor
@@ -188,7 +190,7 @@ do this; pass them the command as an argument.
 ```sh
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin quish
 sudo mkdir -p /run/quishd
-sudo install -m644 dist/pam.d/quish /etc/pam.d/quish
+sudo install -m644 dist/pam.d/quish.deb /etc/pam.d/quish   # Fedora and relatives: quish.rpm
 # New installations only. Keep both existing files on upgrade.
 sudo install -d -m700 /var/lib/quishd
 sudo quishd --provision-host-key /var/lib/quishd/host_key.der
@@ -452,7 +454,9 @@ gets an identical challenge — a bogus username is challenged exactly like a re
 one — and only the *terminal* verdict differs. A wrong second factor, a wrong
 password, and a nonexistent user all end in the same generic `401`, padded to the
 same constant-time floor (the floor covers both the challenge round and the
-terminal denial), so an attacker cannot tell which — if any — account exists.
+terminal denial), so an attacker cannot tell which — if any — account exists. **After
+a password, the question for the code takes 4 seconds**, because PAM itself may delay
+a wrong one by more than two.
 
 ### OIDC bearer (experimental)
 
@@ -719,9 +723,8 @@ without a terminal ends as soon as its input does, and the forwards with it.
 
 ## Deployment
 
-`dist/` ships a systemd unit, `pam.d/quish` (`pam_unix` auth/account, `pam_nologin` plus the
-`--features pam` session stack: `pam_limits`/`pam_loginuid`/`pam_env`/`pam_lastlog`),
-and a `sysusers.d` entry for the `quish` account.
+`dist/` ships a systemd unit, a [PAM policy](#pam-policy) for each package format, and
+a `sysusers.d` entry for the `quish` account.
 
 **Upgrading a package does not restart `quishd`**, because a restart ends every
 session. The previous version keeps running until you run `systemctl restart quishd`,
@@ -729,6 +732,27 @@ so do that soon after a security fix. If `quishd` is enabled or running, the pac
 checks `/etc/quish/server.toml` with the new version and prints a warning if it would
 not start. If a drop-in replaces `ExecStart`, run
 [`--check-config`](#run) with those flags yourself.
+
+### PAM policy
+
+The packages install `/etc/pam.d/quish`, which **follows the rules of your system**, as
+`sshd` does: `common-auth`, `common-account` and `common-session` on Debian and Ubuntu,
+`password-auth` and `postlogin` on Fedora and its relatives. So `pam_faillock`, SSSD,
+LDAP or extra account rules that you set up there also apply to quish. Upgrades keep a
+file that you have edited; compare it with the new one then.
+
+- **Test a fresh login for each kind of account** after a change to these rules, while
+  another login stays open.
+- **Delays:** `quishd` answers a refused password, and asks for a one-time code after any
+  password, after 4 seconds at the earliest. Current distributions need up to 2.5
+  seconds to refuse one. If yours needs longer, the answer shows whether the password
+  was wrong, and `quishd` logs a warning. Then reduce the delay of `pam_faildelay`.
+- **Logins with keys and OIDC** use only the account rules, as in OpenSSH. They neither
+  count as failures in `pam_faillock` nor suffer from them.
+- **Systemd sessions:** `pam_systemd` moves each shell and command out of
+  `quishd.service` into a session that `loginctl` lists. This added about 40 ms to each
+  in our tests. Copies and forwards open no PAM session and stay in the service.
+- `pam_selinux` is left out, so sessions keep the SELinux context of `quishd`.
 
 ### Cryptography rollout
 
@@ -804,6 +828,9 @@ working tree in Podman, and connects many clients at once and at a steady rate,
 without logging in. Its trials alternate between the versions. Small differences are
 noise: repeat a result before trusting it, and discard runs with a large
 `longest_stall`. `lost_packets` counts UDP packets that overflowed a receive buffer.
+
+`run-privsep-e2e.sh` uses three containers: Debian, Fedora with the RPM's PAM policy, and
+Debian booted with systemd for the logind sessions.
 
 The Podman image runs production key logins without PAM, then the PAM suite
 with privilege separation and enforcing seccomp (including shell, exec, `cp`
@@ -914,9 +941,11 @@ Commands and credentials are never logged, and neither are file copies. Clients
 see none of this. To ban sources that keep failing, match `peer=` on
 `authentication denied` lines.
 
-**Read only root's lines for this**, as in `journalctl -u quishd _UID=0`. Sessions run
-inside the service, so whatever a user sends to the system log, for example with
-`logger`, also appears under `-u quishd` and can imitate these lines.
+**Read only root's lines for this**, as in `journalctl -u quishd _UID=0`. With the
+[packaged PAM policy](#pam-policy), sessions leave the service and so do their log
+lines. Without `pam_systemd` they stay inside, and whatever a user sends to the system
+log, for example with `logger`, also appears under `-u quishd` and can imitate these
+lines.
 
 `RUST_LOG` replaces the default `quishd=info,quish_auth=info`, so keep both parts
 when you set it.

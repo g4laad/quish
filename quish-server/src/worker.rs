@@ -159,7 +159,7 @@ pub struct MonitorClient {
     logins: Arc<Semaphore>,
     spawns: Arc<Semaphore>,
     urgent: Arc<Semaphore>,
-    pub fail_delay: Duration,
+    pub fail_delay: quish_auth::FailDelay,
 }
 
 impl MonitorClient {

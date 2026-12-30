@@ -1,0 +1,25 @@
+# PAM policy of quishd for Debian and Ubuntu, installed as /etc/pam.d/quish.
+#
+# Modelled on /etc/pam.d/sshd. The common-* files hold the rules of this system, such
+# as pam_faillock, SSSD or LDAP, which `pam-auth-update` manages.
+#
+# Those rules delay a wrong password. quishd hides this by answering every refused
+# password after 4 seconds at the earliest, so keep delays below that. It logs a
+# warning if they are longer.
+
+@include common-auth
+
+# Only root may log in, or start a shell or command, while /etc/nologin exists.
+account    required     pam_nologin.so
+@include common-account
+
+# Shells and commands open a session, copies and forwards do not. The audit identity
+# cannot be set in containers. Make pam_loginuid `required` if you depend on it.
+session    optional     pam_loginuid.so
+session    required     pam_limits.so
+session    required     pam_env.so
+@include common-session
+
+# Left out: pam_motd and pam_mail, because quish does not show their messages, and
+# pam_selinux, which would change the context of a process that still has to drop
+# its privileges.

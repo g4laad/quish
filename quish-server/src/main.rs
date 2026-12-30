@@ -36,8 +36,12 @@ use clap::Parser;
 use quish_auth::{AuthBackend, DevInsecureBackend, Registry, pubkey::PubkeyBackend};
 use ratelimit::PendingLimits;
 
-/// Constant-time floor every auth failure is padded to (anti-enumeration).
-pub(crate) const FAIL_DELAY: Duration = Duration::from_secs(1);
+/// Constant-time floor every auth failure is padded to (anti-enumeration). The PAM
+/// rules of current distributions take up to 2.5 seconds to refuse a password.
+pub(crate) const FAIL_DELAY: quish_auth::FailDelay = quish_auth::FailDelay {
+    password: Duration::from_secs(4),
+    other: Duration::from_secs(1),
+};
 
 /// Used without `RUST_LOG`. Both parts are needed to record logins.
 const DEFAULT_LOG: &str = "quishd=info,quish_auth=info";

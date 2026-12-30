@@ -279,11 +279,13 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn fail_delay(&self) -> Duration {
+    /// Call this with what the client sent, before any check.
+    fn fail_delay(&self, authorization: Option<&str>) -> Duration {
         match self {
             Self::Dev { registry, .. } => registry.fail_delay(),
             Self::Privsep { client } => client.fail_delay,
         }
+        .of(authorization)
     }
 
     async fn admit(&self, grant: Grant, deadline: Deadline) -> Result<Admission> {
@@ -627,25 +629,22 @@ impl Connection {
         self.login(request, accepted, AUTH_DEADLINE).await
     }
 
-    async fn deny(&self, request: Request) -> Result<()> {
-        tokio::time::sleep(self.server.backend.fail_delay()).await;
-        refuse(request, StatusCode::UNAUTHORIZED).await
-    }
-
     async fn login(
         &self,
         mut request: Request,
         accepted: Login,
         auth_timeout: Duration,
     ) -> Result<()> {
-        let Some(attempts) = begin_login(&self.login, accepted) else {
-            return self.deny(request).await;
-        };
         let headers = std::mem::take(&mut request.connect.headers);
+        let (authorization, answer) = credentials(&headers);
+        let fail_delay = self.server.backend.fail_delay(authorization);
+        let Some(attempts) = begin_login(&self.login, accepted) else {
+            tokio::time::sleep(fail_delay).await;
+            return refuse(request, StatusCode::UNAUTHORIZED).await;
+        };
         let ip = self.conn_info.peer_addr.ip();
         tokio::time::sleep(self.server.limiter.backoff(ip)).await;
         let started = Instant::now();
-        let (authorization, answer) = credentials(&headers);
         let conn_id = self.conn_id.load(Ordering::Relaxed);
         let outcome = timeout(
             auth_timeout,
@@ -658,7 +657,7 @@ impl Connection {
         )
         .await;
         if let Ok(AuthOutcome::Challenge(challenge)) = outcome {
-            sleep_until(started + self.server.backend.fail_delay()).await;
+            sleep_until(started + fail_delay).await;
             self.login.send_replace(accepted);
             // The header tells the client to run a challenge round rather than
             // treat the `401` as a terminal failure.
@@ -688,7 +687,7 @@ impl Connection {
                 .await;
         }
 
-        sleep_until(started + self.server.backend.fail_delay()).await;
+        sleep_until(started + fail_delay).await;
         let attempts = attempts - 1;
         self.refuse_login(request, authorization, attempts, retire)
             .await

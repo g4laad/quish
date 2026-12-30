@@ -1275,7 +1275,7 @@ mod tests {
             Box::new(quish_auth::DevInsecureBackend::new("retry".into())),
         ]);
         run_sessions([], registry, async |mut client, []| {
-            client.fail_delay = Duration::from_millis(5);
+            client.fail_delay = Duration::from_millis(5).into();
             let client = Arc::new(client);
             let grant = crate::transport::tls_tests::timeout_then_retry(client.clone()).await;
             gate.entered.notified().await;

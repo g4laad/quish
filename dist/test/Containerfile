@@ -1,10 +1,12 @@
 # Rootful test image for the privsep e2e harness. Build from the workspace root:
 #   podman build -t quish-privsep-e2e -f dist/test/Containerfile .
-FROM docker.io/library/rust:1-bookworm
+FROM docker.io/library/rust:1-trixie
 
 # AWS-LC needs a native C toolchain and CMake; PAM bindgen needs Clang and headers.
+# systemd only runs in systemd-sessions.sh. Elsewhere, pam_systemd does nothing.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake clang libclang-dev libpam0g-dev libpam0g procps openssh-client openssl && \
+        build-essential cmake clang libclang-dev libpam0g-dev libpam0g procps openssh-client openssl \
+        systemd systemd-sysv dbus libpam-systemd && \
     rm -rf /var/lib/apt/lists/*
 
 # The unprivileged worker account (mirrors dist/sysusers.d/quishd.conf) …
@@ -19,11 +21,9 @@ RUN useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin quish && 
     # Chroot root for the worker (root-owned, empty).
     mkdir -p /run/quishd && chown root:root /run/quishd
 
-# PAM policy for the `quish` service (matches dist/pam.d/quish).
-COPY dist/pam.d/quish /etc/pam.d/quish
-# pam_lastlog records opens but not closes here. Observe actual PAM callbacks,
-# scoped to the monitor that started the calling login helper, without changing
-# production PAM policy.
+COPY dist/pam.d/quish.deb /etc/pam.d/quish
+# Observe actual PAM callbacks, scoped to the monitor that started the calling login
+# helper, without changing production PAM policy.
 RUN printf '%s\n' '#!/bin/sh' 'monitor=$(ps -o ppid= -p "$PPID" | tr -d " ")' \
         'echo "$PAM_TYPE" >> "/run/quish-pam-$monitor"' \
         > /usr/local/bin/quish-test-session && \

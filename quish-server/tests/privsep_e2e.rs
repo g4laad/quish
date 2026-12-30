@@ -1966,43 +1966,14 @@ fn pubkey_auth_as_root_privsep() {
     );
 }
 
-/// Count the login's currently-OPEN wtmp records for `user`: a login
-/// (`USER_PROCESS`) record with no matching logout (`DEAD_PROCESS`) record.
-/// `last` renders these as "still logged in" or (with no `/var/run/utmp` to
-/// confirm liveness, as in the rootless image) "gone - no logout". `-w` keeps
-/// full usernames so `starts_with` matches the untruncated login name.
-fn count_open_login_records(user: &str) -> usize {
-    let out = Command::new("last")
-        .args(["-w", "-n", "200"])
-        .output()
-        .expect("run last");
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .filter(|line| {
-            line.starts_with(user)
-                && (line.contains("still logged in") || line.contains("gone - no logout"))
-        })
-        .count()
-}
-
 #[test]
 #[ignore]
 fn pam_session_registers_a_shell_login_privsep() {
-    // Plan 022, Step 5: a password shell login must run the PAM *session* stack
-    // (`pam_open_session`) so the login registers with the host accounting, and
-    // that session must be closed at logout (`pam_close_session`).
-    //
-    // `pam_lastlog` writes only a login record here; the test image's
-    // pam_exec hook observes the corresponding logout. `who`/utmp is NOT used: the
-    // rootless-podman image has no `/var/run/utmp` (and no logind), so `who` is
-    // always empty here — wtmp via `pam_lastlog` is the portable signal. See the
-    // plan's Decision record ("Verified via") for why logind/utmp are not
-    // exercised in the container.
+    // A shell must open a PAM session, for example for logind, and close it at
+    // logout. The test image's pam_exec hook observes both.
     let user = test_user();
     let pw = test_password();
     let server = PrivsepServer::start();
-
-    let open_before = count_open_login_records(&user);
 
     let (mut child, mut stdin) = spawn_interactive_client(&server, &user, &pw);
     let stdout = child.stdout.take().expect("piped stdout");
@@ -2026,22 +1997,13 @@ fn pam_session_registers_a_shell_login_privsep() {
         }
     });
 
-    // Keep stdin OPEN so the session stays live while we inspect wtmp.
+    // Keep stdin OPEN so the session stays live while we inspect the trace.
     stdin
         .write_all(b"echo QREADY\n")
         .expect("write to client stdin");
     stdin.flush().expect("flush client stdin");
     rx.recv_timeout(Duration::from_secs(10))
         .expect("shell never reported QREADY");
-
-    // Session is OPEN: pam_open_session -> pam_lastlog wrote a login record.
-    let open_during = count_open_login_records(&user);
-    eprintln!("open_before={open_before} open_during={open_during}");
-    assert!(
-        open_during > open_before,
-        "PAM session did not register the shell login in wtmp \
-         (open records {open_before} -> {open_during}); pam_open_session/pam_lastlog did not run"
-    );
 
     assert_eq!(server.pam_events(), "open_session\n");
     stdin
@@ -2069,8 +2031,6 @@ async fn lifecycle_pam_session_registers_and_logs_out_an_exec_privsep() {
 
     lifecycle::bounded(async {
         let server = lifecycle_server();
-        let user = test_user();
-        let open_before = count_open_login_records(&user);
         let mut client = server.lifecycle_client().await;
         let trace = format!("/run/quish-pam-{}", server.child.id());
         assert!(
@@ -2078,10 +2038,6 @@ async fn lifecycle_pam_session_registers_and_logs_out_an_exec_privsep() {
             "login opened a PAM session"
         );
         let (channel, mut gate, _) = client.blocked("exec 1>&- 2>&-").await;
-        assert!(
-            count_open_login_records(&user) > open_before,
-            "no wtmp login"
-        );
         assert_eq!(server.pam_events(), "open_session\n");
         client.sibling().await;
         assert_eq!(
@@ -2102,12 +2058,7 @@ async fn lifecycle_pam_session_registers_and_logs_out_an_exec_privsep() {
 #[test]
 #[ignore]
 fn pam_session_registers_a_pubkey_login_privsep() {
-    // Plan 022 Phase 2 (Q2=A): the login helper opens the PAM session by
-    // username, independent of the auth method — so a PUBKEY login registers
-    // in host accounting just like a password login, with NO `pubkey.rs` change.
-    // This proves that method-agnostic open for a pubkey exec channel.
-    //
-    // Observe login via pam_lastlog and logout via the test image's pam_exec hook.
+    // The login helper opens the PAM session by username, whatever the auth method.
     let user = test_user();
     let server = PrivsepServer::start();
     let target = format!("{user}@{}", server.addr);
@@ -2140,39 +2091,13 @@ fn pam_session_registers_a_pubkey_login_privsep() {
     let authorized = format!("{kh_dir}/authorized_keys");
     std::fs::copy(format!("{keypath_str}.pub"), &authorized).expect("install user authorized_keys");
 
-    let open_before = count_open_login_records(&user);
-
-    let (out, open_during) = thread::scope(|s| {
-        // Background a long-ish PUBKEY exec: `-i <key>`, NO password.
-        let bg = s.spawn(|| run_client(&server, &["-i", keypath_str, &target, "sleep", "3"], None));
-
-        let mut seen = open_before;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let now = count_open_login_records(&user);
-            if now > open_before {
-                seen = now;
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-
-        let out = bg.join().expect("pubkey exec client thread panicked");
-        (out, seen)
-    });
+    let out = run_client(&server, &["-i", keypath_str, &target, "true"], None);
 
     // Remove the installed key BEFORE asserting so a failure can't leave it behind.
     let _ = std::fs::remove_file(&authorized);
 
     assert!(out.status.success(), "pubkey exec failed: {out:?}");
     assert_eq!(server.pam_events(), "open_session\nclose_session\n");
-    eprintln!("open_before={open_before} open_during={open_during}");
-    assert!(
-        open_during > open_before,
-        "PAM session did not register the pubkey login in wtmp \
-         (open records {open_before} -> {open_during}); the monitor's method-agnostic \
-         session open did not run for a pubkey login"
-    );
 }
 
 /// PAM modules change the process that calls them. One user's limits must reach
@@ -2528,28 +2453,170 @@ fn locked_account_cannot_log_in_without_pam_privsep() {
 }
 
 /// A changed PAM policy, restored when dropped.
-struct PamPolicy(String);
+struct PamPolicy {
+    file: &'static str,
+    original: String,
+}
 
 impl PamPolicy {
-    const FILE: &str = "/etc/pam.d/quish";
+    const QUISH: &str = "/etc/pam.d/quish";
 
-    fn change(change: impl FnOnce(&str) -> String) -> Self {
-        let original = std::fs::read_to_string(Self::FILE).unwrap();
-        std::fs::write(Self::FILE, change(&original)).unwrap();
-        Self(original)
+    fn change(file: &'static str, change: impl FnOnce(&str) -> String) -> Self {
+        let original = std::fs::read_to_string(file).unwrap();
+        std::fs::write(file, change(&original)).unwrap();
+        Self { file, original }
     }
 
     /// Runs `script` before anything else.
     #[cfg(feature = "pam")]
     fn with_module(script: &Path) -> Self {
         let line = format!("auth required pam_exec.so quiet {}\n", script.display());
-        Self::change(|policy| format!("{line}{policy}"))
+        Self::change(Self::QUISH, |policy| format!("{line}{policy}"))
+    }
+
+    /// Adds `pam_faillock` to the rules of this distribution, as its manual says.
+    #[cfg(feature = "pam")]
+    fn with_faillock(deny: u32) -> Vec<Self> {
+        let options = format!("deny={deny} unlock_time=600");
+        let auth = format!(
+            "auth required pam_faillock.so preauth silent {options}\n\
+             auth sufficient pam_unix.so nullok\n\
+             auth required pam_faillock.so authfail {options}\n\
+             auth required pam_deny.so\n"
+        );
+        let replace_auth = |policy: &str| {
+            let others = policy.lines().filter(|line| !line.starts_with("auth"));
+            others.fold(auth, |policy, line| policy + line + "\n")
+        };
+        let add_account = |policy: &str| format!("account required pam_faillock.so\n{policy}");
+        const DEBIAN: &str = "/etc/pam.d/common-auth";
+        if Path::new(DEBIAN).exists() {
+            vec![
+                Self::change(DEBIAN, replace_auth),
+                Self::change("/etc/pam.d/common-account", add_account),
+            ]
+        } else {
+            vec![Self::change("/etc/pam.d/password-auth", |policy| {
+                add_account(&replace_auth(policy))
+            })]
+        }
     }
 }
 
 impl Drop for PamPolicy {
     fn drop(&mut self) {
-        std::fs::write(Self::FILE, &self.0).unwrap();
+        std::fs::write(self.file, &self.original).unwrap();
+    }
+}
+
+/// The distribution's rules for repeated failures apply. As in OpenSSH, logins with
+/// keys neither count towards them nor suffer from them.
+#[cfg(feature = "pam")]
+#[test]
+#[ignore]
+fn pam_faillock_counts_each_wrong_password_once_privsep() {
+    fn faillock(args: &[&str]) -> usize {
+        let user = test_user();
+        let output = Command::new("faillock")
+            .args(["--user", &user])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // Each valid record ends with its state.
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines().filter(|line| line.ends_with(" V")).count()
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            faillock(&["--reset"]);
+        }
+    }
+    let server = PrivsepServer::start();
+    let key = TestKey::authorize();
+    let _reset = Reset;
+    let _policy = PamPolicy::with_faillock(3);
+    let target = format!("{}@{}", test_user(), server.addr);
+    let login = |password: &str| run_client(&server, &[&target, "true"], Some(password));
+    let password = test_password();
+
+    assert_login_refused(&login("wrong"));
+    assert_eq!(faillock(&[]), 1);
+    assert_login_refused(&login("wrong"));
+    assert_eq!(faillock(&[]), 2);
+    let out = login(&password);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        faillock(&[]),
+        0,
+        "a correct password did not reset the count"
+    );
+
+    let refused = [login("wrong"), login("wrong"), login("wrong")];
+    refused.iter().for_each(assert_login_refused);
+    // Locked, which must look like a wrong password.
+    let locked = login(&password);
+    assert_login_refused(&locked);
+    assert_eq!(locked.stderr, refused[0].stderr);
+    let recorded = faillock(&[]);
+    let out = key.login(&server);
+    assert!(out.status.success(), "{out:?}");
+    assert!(faillock(&[]) <= recorded);
+}
+
+/// The distributions' rules delay only wrong passwords. With a one-time code, the
+/// question must not show this, or whether the account exists.
+#[cfg(feature = "pam")]
+#[tokio::test]
+#[ignore]
+async fn question_for_a_code_takes_the_same_time_after_any_password_privsep() {
+    const RUNS: usize = 20;
+    let server = PrivsepServer::start_with_args(&["--totp", "--deny-user", "root"]);
+    let (user, password, root) = (test_user(), test_password(), root_password());
+    let cases = [
+        ("right", quish_auth::basic_header(&user, &password)),
+        ("wrong", quish_auth::basic_header(&user, "wrong")),
+        ("unknown", quish_auth::basic_header("nosuchuser", "wrong")),
+        ("denied", quish_auth::basic_header("root", &root)),
+    ];
+    let mut times = cases.each_ref().map(|_| Vec::new());
+    for _ in 0..RUNS / 4 {
+        // Fewer at once than a source may have pending.
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            for (case, (_, header)) in cases.iter().enumerate() {
+                let client = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+                let request = client.login_request(header.clone());
+                attempts.spawn(async move {
+                    let started = Instant::now();
+                    let response = client.exchange(request).await;
+                    let elapsed = started.elapsed();
+                    assert_eq!(response.status, http::StatusCode::UNAUTHORIZED);
+                    let question = response.headers.contains_key(quish_proto::HEADER_CHALLENGE);
+                    assert!(question, "case {case}");
+                    client.close();
+                    (case, elapsed)
+                });
+            }
+        }
+        while let Some(attempt) = attempts.join_next().await {
+            let (case, elapsed) = attempt.unwrap();
+            times[case].push(elapsed);
+        }
+        // Let the handshake rate recover.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    for ((name, _), times) in cases.iter().zip(&mut times) {
+        times.sort();
+        let (first, last) = (times[0], times[RUNS - 1]);
+        println!(
+            "{name}: {first:?} to {last:?}, median {:?}",
+            times[RUNS / 2]
+        );
+        let expected = Duration::from_secs(4);
+        assert!(first >= expected, "{name}");
+        assert!(last < expected + Duration::from_millis(250), "{name}");
     }
 }
 
@@ -2629,11 +2696,10 @@ fn empty_password_is_refused_even_if_pam_allows_it_privsep() {
     }
     let server = PrivsepServer::start();
     let restore = RestorePassword;
-    let policy = PamPolicy::change(|policy| {
-        let lax = policy.replace("pam_unix.so nodelay", "pam_unix.so nodelay nullok");
-        assert_ne!(lax, policy);
-        lax
-    });
+    // Current distributions allow them, for local logins.
+    let rules = ["/etc/pam.d/common-auth", "/etc/pam.d/password-auth"];
+    let rules = rules.map(|file| std::fs::read_to_string(file).unwrap_or_default());
+    assert!(rules.concat().contains("nullok"));
     let status = Command::new("passwd")
         .args(["-d", &test_user()])
         .status()
@@ -2641,7 +2707,7 @@ fn empty_password_is_refused_even_if_pam_allows_it_privsep() {
     assert!(status.success());
     let target = format!("{}@{}", test_user(), server.addr);
     assert_login_refused(&run_client(&server, &[&target, "true"], Some("")));
-    drop((policy, restore));
+    drop(restore);
     let out = run_client(&server, &[&target, "true"], Some(&test_password()));
     assert!(out.status.success(), "{out:?}");
 }
@@ -2684,7 +2750,9 @@ fn failed_pam_session_refuses_commands_privsep() {
     let target = format!("{user}@{}", server.addr);
     let exec = || run_client(&server, &[&target, "echo ran"], Some(&password));
 
-    let policy = PamPolicy::change(|policy| format!("{policy}session required pam_deny.so\n"));
+    let policy = PamPolicy::change(PamPolicy::QUISH, |policy| {
+        format!("{policy}session required pam_deny.so\n")
+    });
     let refused = exec();
     let dir = private_dir();
     let dest = dir.path().join("copy");

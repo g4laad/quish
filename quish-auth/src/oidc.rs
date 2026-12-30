@@ -521,7 +521,7 @@ mod tests {
             registry.authenticate(Some(&replacement), &login).await,
             Verdict::Deny
         );
-        assert_eq!(start.elapsed(), registry.fail_delay());
+        assert_eq!(start.elapsed(), registry.fail_delay().other);
 
         login.challenge = Some(ChallengeResponse::new(state, vec![code]));
         assert_eq!(

@@ -1,4 +1,4 @@
-//! PAM password backend; service name `quish` (see `dist/pam.d/quish`). The functions
+//! PAM password backend; service name `quish` (see `dist/pam.d`). The functions
 //! that call PAM need root and block. Modules can crash or change their process, so
 //! the server calls them only in helper processes.
 
@@ -14,7 +14,9 @@ use crate::{AuthBackend, ConnInfo, Credentials, Decision, Verdict};
 const SERVICE: &str = "quish";
 
 /// Tell modules such as `pam_access` where the login comes from. Without it they
-/// treat a remote login as local.
+/// treat a remote login as local. The terminal does not exist yet, so name it like
+/// OpenSSH does. `pam_systemd` knows this name, and otherwise takes shells and
+/// commands for background jobs.
 fn context<C: ConversationHandler>(
     username: Option<&str>,
     peer: IpAddr,
@@ -22,6 +24,7 @@ fn context<C: ConversationHandler>(
 ) -> pam_client::Result<Context<C>> {
     let mut ctx = Context::new(SERVICE, username, conversation)?;
     ctx.set_rhost(Some(&peer.to_canonical().to_string()))?;
+    ctx.set_tty(Some("ssh"))?;
     Ok(ctx)
 }
 

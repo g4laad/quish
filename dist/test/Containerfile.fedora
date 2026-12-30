@@ -1,0 +1,29 @@
+# Runs the privsep e2e tests with the RPM's PAM policy on Fedora. Takes the binaries
+# from the Debian image, so build that first (see run-privsep-e2e.sh):
+#   podman build -t quish-privsep-e2e-fedora -f dist/test/Containerfile.fedora .
+FROM localhost/quish-privsep-e2e AS build
+# The tests expect quishd where Cargo built it.
+RUN bin=$(cargo test --locked --offline --release -p quish-server --features pam \
+        --test privsep_e2e --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))/\1/p') && \
+    mkdir /out && cp "$bin" /out/privsep_e2e
+
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf install -y -q pam passwd shadow-utils procps-ng openssh openssl util-linux && dnf clean all
+
+RUN useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin quish && \
+    useradd --create-home --shell /bin/bash quishtest && \
+    echo 'quishtest:quishtestpw' | chpasswd && \
+    echo 'root:quishroottestpw' | chpasswd && \
+    mkdir -p /run/quishd
+
+COPY dist/pam.d/quish.rpm /etc/pam.d/quish
+COPY --from=build /usr/local/bin/quish-test-session /usr/local/bin/
+RUN echo 'session optional pam_exec.so quiet /usr/local/bin/quish-test-session' >> /etc/pam.d/quish
+
+WORKDIR /src/quish-server
+COPY . /src
+COPY --from=build /src/target/release/quishd /src/target/release/quish /src/target/release/
+COPY --from=build /out/privsep_e2e /usr/local/bin/
+
+ENV QUISH_TEST_USER=quishtest QUISH_TEST_PASSWORD=quishtestpw QUISH_TEST_ROOT_PASSWORD=quishroottestpw
+CMD ["privsep_e2e", "--ignored", "--nocapture", "--test-threads=1"]

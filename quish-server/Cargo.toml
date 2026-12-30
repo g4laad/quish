@@ -19,13 +19,13 @@ copyright = "2026, g4laad"
 name = "quish-server"
 section = "net"
 priority = "optional"
-depends = "libpam0g, libc6, systemd"
+depends = "libpam0g, libpam-runtime, libc6, systemd"
 maintainer-scripts = "../dist/deb-maintainer-scripts"
 assets = [
     ["../target/release/quishd", "usr/bin/", "755"],
     ["../LICENSE-*", "usr/share/doc/quish-server/", "644"],
     ["../target/release/quishd-third-party-licenses.txt", "usr/share/doc/quish-server/", "644"],
-    ["../dist/pam.d/quish", "etc/pam.d/quish", "644"],
+    ["../dist/pam.d/quish.deb", "etc/pam.d/quish", "644"],
     ["../dist/sysusers.d/quishd.conf", "usr/lib/sysusers.d/quishd.conf", "644"],
     ["../dist/server.toml", "etc/quish/server.toml", "644"],
     ["../dist/check-after-upgrade.sh", "usr/libexec/quish-server/check-after-upgrade", "755"],
@@ -51,7 +51,7 @@ assets = [
     { source = "LICENSE-*", dest = "/usr/share/licenses/quish-server/", mode = "644" },
     { source = "target/release/quishd-third-party-licenses.txt", dest = "/usr/share/licenses/quish-server/", mode = "644" },
     { source = "dist/systemd/quishd.service", dest = "/usr/lib/systemd/system/quishd.service", mode = "644" },
-    { source = "dist/pam.d/quish", dest = "/etc/pam.d/quish", mode = "644", config = "noreplace" },
+    { source = "dist/pam.d/quish.rpm", dest = "/etc/pam.d/quish", mode = "644", config = "noreplace" },
     { source = "dist/sysusers.d/quishd.conf", dest = "/usr/lib/sysusers.d/quishd.conf", mode = "644" },
     { source = "dist/server.toml", dest = "/etc/quish/server.toml", mode = "644", config = "noreplace" },
     { source = "dist/check-after-upgrade.sh", dest = "/usr/libexec/quish-server/check-after-upgrade", mode = "755" },

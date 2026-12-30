@@ -270,10 +270,39 @@ impl AccountRegistry {
     }
 }
 
+/// How long every refusal and challenge takes at least, so that its timing says
+/// nothing about the cause. The client openly chooses how to log in, so this may
+/// depend on that choice, but never on a result or an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailDelay {
+    /// PAM modules delay only wrong passwords, which must not show.
+    pub password: Duration,
+    pub other: Duration,
+}
+
+impl FailDelay {
+    pub fn of(self, authorization: Option<&str>) -> Duration {
+        if is_password(authorization) {
+            self.password
+        } else {
+            self.other
+        }
+    }
+}
+
+impl From<Duration> for FailDelay {
+    fn from(delay: Duration) -> Self {
+        Self {
+            password: delay,
+            other: delay,
+        }
+    }
+}
+
 /// The compiled-in set of backends + the centralized failure contract.
 pub struct Registry {
     backends: Vec<Box<dyn AuthBackend>>,
-    fail_delay: Duration,
+    fail_delay: FailDelay,
     policy: UserPolicy,
 }
 
@@ -284,12 +313,12 @@ impl Registry {
     /// Monitors running sessions as local users also need [`Self::with_account_ids`].
     pub fn new(
         backends: Vec<Box<dyn AuthBackend>>,
-        fail_delay: Duration,
+        fail_delay: impl Into<FailDelay>,
         policy: UserPolicy,
     ) -> Self {
         Self {
             backends,
-            fail_delay,
+            fail_delay: fail_delay.into(),
             policy,
         }
     }
@@ -324,7 +353,7 @@ impl Registry {
             // to the floor. Backends already returned; timing carries no signal —
             // and flooring the challenge too keeps a slow first factor (e.g. PAM)
             // from leaking account existence on the non-terminal round.
-            tokio::time::sleep_until(started + self.fail_delay).await;
+            tokio::time::sleep_until(started + self.fail_delay.of(authorization)).await;
         }
         verdict
     }
@@ -383,7 +412,7 @@ impl Registry {
     }
 
     /// The constant-time failure floor (for callers applying it themselves).
-    pub fn fail_delay(&self) -> Duration {
+    pub fn fail_delay(&self) -> FailDelay {
         self.fail_delay
     }
 }
@@ -550,6 +579,32 @@ mod tests {
         let start = Instant::now();
         assert_eq!(reg.authenticate(None, &conn()).await, Verdict::Deny);
         assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_delay_depends_only_on_the_kind_of_credential() {
+        let delay = FailDelay {
+            password: Duration::from_secs(4),
+            other: Duration::from_secs(1),
+        };
+        let backend = || Box::new(DevInsecureBackend::new("alice".into()));
+        let verifier = totp::Verifier::new(|_| None);
+        let second_factor = Box::new(totp::TotpBackend::new(backend(), verifier));
+        for backend in [backend() as Box<dyn AuthBackend>, second_factor] {
+            let registry = Registry::new(vec![backend], delay, UserPolicy::default());
+            for (header, seconds) in [
+                (Some(basic_header("mallory", "x")), 4),
+                (Some("Basic !!!".into()), 4),
+                (Some(bearer_header("a.b.c")), 1),
+                (Some(bearer_header("garbage")), 1),
+                (None, 1),
+            ] {
+                let start = Instant::now();
+                let verdict = registry.authenticate(header.as_deref(), &conn()).await;
+                assert!(!matches!(verdict, Verdict::Allow { .. }));
+                assert_eq!(start.elapsed(), Duration::from_secs(seconds), "{header:?}");
+            }
+        }
     }
 
     #[tokio::test]

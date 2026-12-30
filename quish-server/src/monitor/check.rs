@@ -44,11 +44,22 @@ pub(super) async fn password(user: String, password: Zeroizing<String>, peer: Ip
         peer,
         password: Some(&password),
     };
+    let started = tokio::time::Instant::now();
     // Don't log the name: people type passwords into that field.
-    ask(helper_command(), &query, PAM_TIMEOUT)
+    let allowed = ask(helper_command(), &query, PAM_TIMEOUT)
         .await
         .inspect_err(|error| tracing::warn!(%error, "cannot check a password"))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let elapsed = started.elapsed();
+    if !allowed && elapsed > crate::FAIL_DELAY.password {
+        tracing::warn!(
+            ?elapsed,
+            "PAM took so long to refuse a password that clients can tell it from others; reduce \
+             the delay of pam_faildelay in the files that /etc/pam.d/quish includes, or \
+             FAIL_DELAY in /etc/login.defs"
+        );
+    }
+    allowed
 }
 
 /// Fails if PAM refuses an account that logs in without a password.
