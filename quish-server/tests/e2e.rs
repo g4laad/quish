@@ -795,6 +795,61 @@ fn exec_propagates_nonzero_exit_code() {
     assert!(!diagnostic.contains("anything"));
 }
 
+/// Run the client without a command, in a home without startup files.
+fn run_shell(stdin: Stdio, input: &[u8]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    let server = DevServer::start_with_home("testuser", home.path());
+    server.seed_pin(home.path());
+    let mut child = Command::new(Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"))
+        .arg(format!("testuser@{}", server.addr))
+        .env("HOME", home.path())
+        .env("QUISH_PASSWORD", "anything")
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[ignore]
+fn piped_shell_runs_its_input_and_ends() {
+    let out = run_shell(Stdio::piped(), b"echo out; echo err >&2; exit 7\n");
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.stdout, b"out\n");
+    assert!(out.stderr.starts_with(b"err\n"), "{out:?}");
+
+    let out = run_shell(Stdio::null(), b"");
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+
+    // More than the stream may buffer.
+    let line = [b'x'; 99];
+    let mut input = b"wc -c <<'END'\n".to_vec();
+    for _ in 0..30_000 {
+        input.extend_from_slice(&line);
+        input.push(b'\n');
+    }
+    input.extend_from_slice(b"END\n");
+    let out = run_shell(Stdio::piped(), &input);
+    assert_eq!(out.stdout.trim_ascii(), b"3000000", "{:?}", out.stderr);
+}
+
+#[test]
+#[ignore]
+fn shell_on_a_terminal_gets_a_terminal() {
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut master = std::fs::File::from(pty.master);
+    // Still in line mode, but the shell reads the same bytes once it has started.
+    master.write_all(b"tty\nexit 3\n").unwrap();
+    let out = run_shell(pty.slave.into(), b"");
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("/dev/pts/"));
+}
+
 /// Like [`run_client`] but returns the live [`Child`] so the test can signal it
 /// mid-run. All three standard streams are piped; the caller waits.
 fn run_client_child(server: &DevServer, args: &[&str], password: Option<&str>) -> Child {

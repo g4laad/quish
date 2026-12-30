@@ -357,22 +357,51 @@ fn no_seccomp_flag_still_serves_privsep() {
     );
 }
 
-/// Spawn the real `quish` client in INTERACTIVE (shell) mode against `server`,
-/// with piped stdin/stdout so a test can drive the PTY session from a pipe.
-/// `run_client`'s `.output()` closes stdin immediately, which won't do for a
-/// shell channel — hence this dedicated spawner.
-fn spawn_interactive_client(server: &PrivsepServer, user: &str, password: &str) -> Child {
+/// Spawn the real `quish` client in INTERACTIVE (shell) mode against `server`.
+/// Only a terminal on stdin gets a remote PTY, so return the other end of one to
+/// type into. Waits for the prompt: raw mode is then set.
+fn spawn_interactive_client(
+    server: &PrivsepServer,
+    user: &str,
+    password: &str,
+) -> (Child, std::fs::File) {
     let quish = quish_client();
     let home = server.client_home();
-    Command::new(&quish)
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut child = Command::new(&quish)
         .arg(format!("{user}@{}", server.addr)) // no command => shell channel
         .env("HOME", &home)
         .env("QUISH_PASSWORD", password)
-        .stdin(Stdio::piped())
+        .stdin(pty.slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn interactive quish client")
+        .expect("spawn interactive quish client");
+    let stdout = child.stdout.as_mut().unwrap();
+    stdout.read_exact(&mut [0]).expect("no shell prompt");
+    (child, pty.master.into())
+}
+
+/// Without a terminal, a login shell runs what it reads and ends.
+#[test]
+#[ignore]
+fn piped_input_runs_in_a_login_shell_privsep() {
+    let server = PrivsepServer::start();
+    let mut child = Command::new(quish_client())
+        .arg(format!("{}@{}", test_user(), server.addr))
+        .env("HOME", server.client_home())
+        .env("QUISH_PASSWORD", test_password())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = b"shopt -q login_shell && echo login; tty; id -un; exit 7\n";
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let expected = format!("login\nnot a tty\n{}\n", test_user());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    assert_eq!(server.pam_events(), "open_session\nclose_session\n");
 }
 
 #[test]
@@ -403,12 +432,8 @@ fn wrong_password_is_denied_privsep() {
 #[test]
 #[ignore]
 fn interactive_shell_runs_a_command_privsep() {
-    // Drive the PTY shell channel from a pipe: RawMode is a no-op on non-tty
-    // stdin, and the client's stdin pump forwards bytes to the remote PTY. A
-    // PTY echoes input, so `pty-marker-` may appear twice (echo + command
-    // output) — assert `contains`, not an exact match. Keep stdin OPEN: the
-    // `exit\n` line terminates the shell (server sends ExitStatus, client exits
-    // cleanly); closing stdin early aborts the channel before the shell runs.
+    // The remote PTY echoes input, so `pty-marker-` may appear twice (echo +
+    // command output) — assert `contains`, not an exact match.
     let user = test_user();
     let pw = test_password();
     let server = PrivsepServer::start();
@@ -422,8 +447,7 @@ fn interactive_shell_runs_a_command_privsep() {
 
 /// Run `input` in an interactive shell, which must end the client within 10 s.
 fn shell_output(server: &PrivsepServer, user: &str, password: &str, input: &str) -> String {
-    let mut child = spawn_interactive_client(server, user, password);
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (mut child, mut stdin) = spawn_interactive_client(server, user, password);
     stdin
         .write_all(input.as_bytes())
         .expect("write to client stdin");
@@ -899,8 +923,7 @@ fn connect_retry(port: u16, timeout: Duration) -> TcpStream {
 }
 
 /// Spawn the real `quish` client with a `-L` local forward against `server`,
-/// stdin piped and held open so the client stays in forward mode (mirrors
-/// `spawn_interactive_client`, but for a forwarding session).
+/// stdin piped and held open so the client stays in forward mode.
 fn spawn_forward_client(server: &PrivsepServer, user: &str, password: &str, spec: &str) -> Child {
     let quish = quish_client();
     let home = server.client_home();
@@ -1609,8 +1632,7 @@ fn interactive_shell_as_root_privsep() {
     // The interactive shell must run as uid 0 for a root login.
     let server = PrivsepServer::start();
 
-    let mut child = spawn_interactive_client(&server, "root", &root_password());
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (mut child, mut stdin) = spawn_interactive_client(&server, "root", &root_password());
     stdin
         .write_all(b"echo shell-uid-$(id -u)\nexit\n")
         .expect("write to client stdin");
@@ -1835,8 +1857,7 @@ fn pam_session_registers_a_shell_login_privsep() {
 
     let open_before = count_open_login_records(&user);
 
-    let mut child = spawn_interactive_client(&server, &user, &pw);
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (mut child, mut stdin) = spawn_interactive_client(&server, &user, &pw);
     let stdout = child.stdout.take().expect("piped stdout");
 
     // Reader thread: signal once the shell is up and running commands.

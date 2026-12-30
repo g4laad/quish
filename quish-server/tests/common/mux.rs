@@ -493,7 +493,7 @@ async fn foreground_death_reaps_exec_with_backpressured_stdin() {
 
 #[tokio::test]
 #[ignore]
-async fn foreground_death_after_shell_stdin_eof_reaps_silent_pty() {
+async fn foreground_death_after_stdin_eof_reaps_a_silent_piped_shell() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     lifecycle::bounded(async {
         let home = private_home();

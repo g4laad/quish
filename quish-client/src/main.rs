@@ -552,25 +552,36 @@ async fn run(
         if no_command {
             return forward::run(conn, forwards).await;
         }
-        let open = if command.is_empty() {
-            let (cols, rows) = terminal::winsize();
-            ChannelOpen::Shell {
-                term: std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
-                cols,
-                rows,
-            }
-        } else {
-            ChannelOpen::Exec {
-                command: command.join(" "),
-            }
-        };
-        let session = terminal::run_channel(conn, open);
+        let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let session = terminal::run_channel(conn, program(&command, on_terminal));
         if forwards.is_empty() {
             return session.await;
         }
         forward::during(conn, forwards, session).await
     })
     .await
+}
+
+/// The command, or else a login shell. Like OpenSSH, only stdin decides whether
+/// the shell gets a terminal. A terminal has no end of input, so a shell that
+/// reads a pipe or file runs as a command instead.
+fn program(command: &[String], on_terminal: bool) -> ChannelOpen {
+    if !command.is_empty() {
+        return ChannelOpen::Exec {
+            command: command.join(" "),
+        };
+    }
+    if !on_terminal {
+        return ChannelOpen::Exec {
+            command: r#"exec "$SHELL" -l"#.into(),
+        };
+    }
+    let (cols, rows) = terminal::winsize();
+    ChannelOpen::Shell {
+        term: std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
+        cols,
+        rows,
+    }
 }
 
 /// Read one chunk for a Data frame. Only a successful zero-length read is EOF.
@@ -785,6 +796,19 @@ mod tests {
         assert_eq!(r.target.host, "literal.example.com");
         assert_eq!(r.target.port, 4433);
         assert_eq!(r.configured_identity.as_deref(), Some("~/id_default"));
+    }
+
+    #[test]
+    fn only_a_shell_on_a_terminal_gets_a_terminal() {
+        let command = ["echo".to_owned(), "a  b".to_owned()];
+        for on_terminal in [true, false] {
+            assert!(matches!(
+                program(&command, on_terminal),
+                ChannelOpen::Exec { command } if command == "echo a  b"
+            ));
+        }
+        assert!(matches!(program(&[], true), ChannelOpen::Shell { .. }));
+        assert!(matches!(program(&[], false), ChannelOpen::Exec { .. }));
     }
 
     #[test]

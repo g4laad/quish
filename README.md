@@ -171,7 +171,12 @@ only on `127.0.0.1` unless you set an address, and refuses to run as root:
 quishd --dev-insecure-user "$USER"
 QUISH_PASSWORD=x quish "$USER@127.0.0.1:4433" 'echo hi'   # exec
 quish "$USER@127.0.0.1:4433"                              # interactive shell
+echo uptime | quish "$USER@127.0.0.1:4433"                # shell that reads a pipe
 ```
+
+If the input is not a terminal, the shell gets none either: it runs what it reads,
+without prompt or echo, and `quish` returns its status. Accounts with `rbash` cannot
+do this; pass them the command as an argument.
 
 **Privilege-separated** (as root; authenticates against real accounts via PAM):
 
@@ -638,7 +643,8 @@ a host block in the configuration. Use `-N` to forward without either, until
 interrupted. With a shell or command, a forward that cannot start is only a
 warning; with `-N` it is an error. When the shell or command ends, `quish` stops
 listening, waits for connections already forwarded to finish, then exits with its
-status. Ctrl-C ends that wait.
+status. Ctrl-C ends that wait. Always use `-N` in services and cron jobs: a shell
+without a terminal ends as soon as its input does, and the forwards with it.
 
 ## Deployment
 
