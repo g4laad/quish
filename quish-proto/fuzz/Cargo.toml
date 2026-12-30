@@ -12,7 +12,7 @@ cargo-fuzz = true
 [dependencies]
 base64 = "0.23.1"
 libfuzzer-sys = "0.4"
-quish-auth = { version = "0.4.2", path = "../../quish-auth" }
+quish-auth = { version = "0.5.0", path = "../../quish-auth" }
 quish-webtransport = { version = "0.1.0", path = "../../quish-webtransport" }
 
 [dependencies.quish-proto]

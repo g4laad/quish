@@ -1,3 +1,30 @@
+## Changes since 0.4.2
+
+This version works with 0.3.0 to 0.4.2, so clients and servers can be upgraded in any order. Upgrading a package does not restart `quishd`.
+
+**Keep a second way into the server**, such as a console, until a fresh login works for each kind of account. Before you restart `quishd`, run `quishd --config /etc/quish/server.toml --check-config`. It reports what would stop the new version from starting. The packages also run it during an upgrade.
+
+Check these before upgrading:
+
+- **OIDC: `quishd` does not start with `[oidc]` but without `[oidc.users]`.** This would block key and password logins too. Add the table that maps each token's `sub` to a local account, as announced in 0.4.2. `user_claim` no longer does anything; remove it, because 0.6.0 will refuse it.
+- **The PAM policy now follows your system's rules**, as `sshd` does, so who can log in may change. For example, `pam_faillock`, SSSD and extra account rules now apply. If you edited `/etc/pam.d/quish`, the upgrade keeps your file: compare it with the new one and update it by hand. Otherwise, restart `quishd` soon after the upgrade: until then, the old version already uses the new policy, and the time it takes to refuse a password shows more than it should. See **Deployment → PAM policy** in the README.
+- **Password logins with a one-time code now wait 4 seconds before the question**, and a refused password takes as long. Otherwise, the time would show whether the password was right, because the systems' own rules delay wrong ones.
+- **Background jobs survive a restart of `quishd`** with the new PAM policy, because each shell and command gets a systemd session of its own. Until now a restart ended them. To end them too, use `loginctl terminate-user`.
+- **Client: end shared logins with `quish control stop` before upgrading.** The new version does not find those of an older one and starts its own.
+- **Client: `quish keygen` asks for a passphrase** if it has a terminal. Pass `--no-passphrase` in scripts that run in one.
+
+New:
+
+- **Keys can have a passphrase.** `quish keygen` offers one, and `-i` asks for it. Files are encrypted as OpenSSH does it.
+- **SSH agents work.** `quish` signs with the agent's key if `-i` or the configuration names an encrypted key or a `.pub` file that it holds. It never tries the agent's other keys. The default key type needs an agent that supports `ssh-mldsa44-ed25519`; OpenSSH 10.2 does not.
+- **`quish -t host sudo …` gives a command a terminal**, for programs that ask for a password or fill the screen. The server needs this version too.
+- **More room for many users behind one address.** The limit of 32 connections per address now counts only those without a login. New settings in `server.toml` change this and three related limits: `max_pending_per_source`, `max_pending_per_site`, `max_pending` and `max_connections_per_user`. One IPv6 site can no longer use up every place for new connections.
+
+Fixes:
+
+- **A faulty PAM module no longer endangers the whole server.** Login modules now run in a process of their own. One that crashes refuses its own login instead of ending every session, and one that hangs is stopped after 25 seconds.
+- **Wrong passwords no longer hold up logins with keys.** They have separate limits.
+
 ## Changes since 0.4.1
 
 This version works with 0.3.0 to 0.4.1, so clients and servers can be upgraded in any order. Upgrading the Debian package does not restart `quishd`: run `systemctl restart quishd` to get the server's fixes, which ends every session.
