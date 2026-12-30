@@ -794,6 +794,47 @@ async fn lifecycle_concurrent_logins_commit_only_the_winning_identity() {
     .await;
 }
 
+/// The settings reach the monitor and the sandboxed worker, and a refusal over the
+/// user limit looks like a wrong password.
+#[tokio::test]
+#[ignore]
+async fn connection_limits_apply_and_do_not_show_privsep() {
+    use http::StatusCode;
+
+    lifecycle::bounded(async {
+        let dir = private_dir();
+        let config = dir.path().join("server.toml");
+        std::fs::write(
+            &config,
+            "max_pending_per_source = 1\nmax_connections_per_user = 1\n",
+        )
+        .unwrap();
+        let server = PrivsepServer::start_with_args(&["--config", config.to_str().unwrap()]);
+        let held = server.lifecycle_client().await;
+        // The first one has logged in, so this takes the only pending place.
+        let next = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
+        let target = format!("{}@{}", test_user(), server.addr);
+        let third = run_client(&server, &[&target, "true"], Some(&test_password()));
+        assert!(!third.status.success(), "{third:?}");
+        let stderr = String::from_utf8_lossy(&third.stderr);
+        assert!(!stderr.contains("authentication failed"), "{third:?}");
+
+        let wrong = quish_auth::basic_header(&test_user(), "wrong");
+        let wrong = next.exchange(next.login_request(wrong)).await;
+        let started = Instant::now();
+        let over = next.exchange(next.login_request(lifecycle_auth())).await;
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(over.status, StatusCode::UNAUTHORIZED);
+        assert_eq!((wrong.status, wrong.headers), (over.status, over.headers));
+
+        held.close();
+        // The delay after two failures leaves the server time to notice.
+        let freed = next.exchange(next.login_request(lifecycle_auth())).await;
+        assert_eq!(freed.status, StatusCode::OK);
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn shared_exit_and_monitor_shutdown_reap_and_close_each_pam_session() {

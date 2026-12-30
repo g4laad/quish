@@ -265,7 +265,6 @@ fn shared(
         path: "/quish".into(),
         backend: Arc::new(backend),
         limiter: Arc::new(limiter),
-        startups: Default::default(),
         next_conn: std::sync::atomic::AtomicU64::new(2),
         max_auth_fails: 2,
         login_deadline,
@@ -273,8 +272,22 @@ fn shared(
     })
 }
 
+fn one_per_source() -> super::PendingLimits {
+    super::PendingLimits {
+        per_source: 1,
+        ..Default::default()
+    }
+}
+
 /// The production accept loop and limits, with one connection slot per source.
 fn serve_dev(login_deadline: Duration) -> (Endpoint, std::net::SocketAddr, Arc<super::Server>) {
+    serve_with(one_per_source(), login_deadline)
+}
+
+fn serve_with(
+    limits: super::PendingLimits,
+    login_deadline: Duration,
+) -> (Endpoint, std::net::SocketAddr, Arc<super::Server>) {
     let (key, verifier) = identity();
     let (client, _) = endpoints(
         quish_tls::client(verifier).unwrap(),
@@ -293,7 +306,7 @@ fn serve_dev(login_deadline: Duration) -> (Endpoint, std::net::SocketAddr, Arc<s
         challenges: Default::default(),
         admission_lifetime: Duration::from_secs(60),
     };
-    let limiter = super::RateLimiter::new(1, Duration::ZERO, Duration::ZERO);
+    let limiter = super::RateLimiter::new(limits, Duration::ZERO, Duration::ZERO);
     let server = shared(backend, limiter, login_deadline);
     tokio::spawn(super::serve(endpoint, server.clone()));
     (client, addr, server)
@@ -319,7 +332,7 @@ async fn unvalidated_address_gets_a_retry_and_takes_no_connection_slot() {
         };
         assert_eq!(reply[0] & 0xf0, 0xf0, "not a QUIC v1 Retry");
         assert!(reply.len() < sent);
-        assert_eq!(server.startups.count(), 0);
+        assert_eq!(server.limiter.pending(), 0);
         // The source's only slot is still free.
         client.connect(addr, "localhost").unwrap().await.unwrap();
     })
@@ -348,7 +361,7 @@ async fn anonymous_connection_is_bounded_and_closed_at_the_login_deadline() {
         assert!(filled.await.is_err());
         assert!(held.len() <= super::PRELOGIN_REQUESTS as usize);
         assert!(conn.close_reason().is_none());
-        assert_eq!(server.startups.count(), 1);
+        assert_eq!(server.limiter.pending(), 1);
         conn.closed().await;
     })
     .await
@@ -377,13 +390,62 @@ async fn login_raises_limits_and_disarms_the_login_deadline() {
         tokio::time::sleep(login_deadline).await;
         assert!(conn.close_reason().is_none());
         assert_eq!(
-            server.startups.count(),
+            server.limiter.pending(),
             0,
             "a login still counts as anonymous"
         );
     })
     .await
     .expect("login did not raise the limits");
+}
+
+/// Connect as soon as the server admits it. The caller bounds the wait.
+async fn connect_when_admitted(
+    client: &Endpoint,
+    addr: std::net::SocketAddr,
+) -> quish_webtransport::Connection {
+    loop {
+        match client.connect(addr, "localhost").unwrap().await {
+            Ok(conn) => return quish_webtransport::Connection::new(conn).await.unwrap(),
+            Err(ConnectionError::ConnectionClosed(_)) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn logged_in_connections_do_not_shut_out_their_address() {
+    // The handshake rate alone takes about five seconds.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (client, addr, server) = serve_with(Default::default(), super::LOGIN_DEADLINE);
+        let mut held = Vec::new();
+        for _ in 0..41 {
+            let http = connect_when_admitted(&client, addr).await;
+            let answer = exchange(&http, login_request("/quish", "u")).await;
+            assert!(matches!(answer, Answer::Accepted(..)));
+            held.push((http, answer));
+        }
+        assert_eq!(server.limiter.pending(), 0);
+    })
+    .await
+    .expect("a login from a busy address was refused");
+}
+
+#[tokio::test]
+async fn pending_connection_frees_its_place_by_logging_in() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, addr, _server) = serve_dev(super::LOGIN_DEADLINE);
+        let first = connect_when_admitted(&client, addr).await;
+        let refused = client.connect(addr, "localhost").unwrap().await;
+        assert!(matches!(refused, Err(ConnectionError::ConnectionClosed(_))));
+        let answer = exchange(&first, login_request("/quish", "u")).await;
+        assert!(matches!(answer, Answer::Accepted(..)));
+        connect_when_admitted(&client, addr).await;
+    })
+    .await
+    .expect("the login did not free its place");
 }
 
 #[tokio::test]
@@ -440,7 +502,7 @@ pub(crate) async fn timeout_then_retry(
     let context = Connection {
         server: shared(
             Backend::Privsep { client: monitor },
-            RateLimiter::new(1, delay, delay),
+            RateLimiter::new(one_per_source(), delay, delay),
             super::LOGIN_DEADLINE,
         ),
         quic,

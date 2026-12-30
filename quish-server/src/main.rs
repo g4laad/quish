@@ -34,6 +34,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::Context;
 use clap::Parser;
 use quish_auth::{AuthBackend, DevInsecureBackend, Registry, pubkey::PubkeyBackend};
+use ratelimit::PendingLimits;
 
 /// Constant-time floor every auth failure is padded to (anti-enumeration).
 pub(crate) const FAIL_DELAY: Duration = Duration::from_secs(1);
@@ -207,6 +208,8 @@ fn main() -> anyhow::Result<()> {
         host_key: settings.host_key.context("production requires --host-key or host_key in config; provision a new identity separately with --provision-host-key")?,
         max_auth_fails: settings.max_auth_fails,
         admission_lifetime: settings.admission_lifetime,
+        pending_limits: settings.pending_limits,
+        max_connections_per_user: settings.max_connections_per_user,
         allow_forward: settings.allow_forward,
         allow_remote_forward: settings.allow_remote_forward,
         no_seccomp: settings.no_seccomp,
@@ -231,6 +234,8 @@ struct Settings {
     host_key: Option<PathBuf>,
     max_auth_fails: u32,
     admission_lifetime: Duration,
+    pending_limits: PendingLimits,
+    max_connections_per_user: u32,
     allow_forward: bool,
     allow_remote_forward: bool,
     no_seccomp: bool,
@@ -251,6 +256,29 @@ impl Settings {
         anyhow::ensure!(
             !pubkey_totp || file.oidc.is_none(),
             "remove [oidc] before enabling pubkey_totp: bearer tokens cannot satisfy key MFA"
+        );
+        let defaults = PendingLimits::default();
+        let pending_limits = PendingLimits {
+            per_source: file.max_pending_per_source.unwrap_or(defaults.per_source),
+            per_site: file.max_pending_per_site.unwrap_or(defaults.per_site),
+            total: file.max_pending.unwrap_or(defaults.total),
+        };
+        let max_connections_per_user = file
+            .max_connections_per_user
+            .unwrap_or(monitor::DEFAULT_MAX_CONNECTIONS_PER_USER);
+        for (name, limit) in [
+            ("max_pending_per_source", pending_limits.per_source),
+            ("max_pending_per_site", pending_limits.per_site),
+            ("max_pending", pending_limits.total),
+            ("max_connections_per_user", max_connections_per_user),
+        ] {
+            anyhow::ensure!(limit > 0, "{name} must be at least 1");
+        }
+        anyhow::ensure!(
+            pending_limits.per_source <= pending_limits.total,
+            "max_pending_per_source ({}) must not exceed max_pending ({})",
+            pending_limits.per_source,
+            pending_limits.total
         );
         // Lists replace each other as a whole.
         let users = |flags: Vec<String>, file: Option<Vec<String>>| {
@@ -290,6 +318,8 @@ impl Settings {
                     .or(file.admission_lifetime_secs)
                     .map_or(3600, |secs| u64::from(secs.get())),
             ),
+            pending_limits,
+            max_connections_per_user,
             allow_forward: args.allow_forward || file.allow_forward.unwrap_or(false),
             allow_remote_forward: args.allow_remote_forward
                 || file.allow_remote_forward.unwrap_or(false),
@@ -366,6 +396,7 @@ fn run_dev(
                 settings.path,
                 backend,
                 settings.max_auth_fails,
+                settings.pending_limits,
                 forwards,
             )
             .await
@@ -431,5 +462,35 @@ mod tests {
         let oidc = "[oidc]\nissuer='i'\naudience='a'\njwks_file='/nonexistent'";
         let error = settings(&["--pubkey-totp"], oidc).err().unwrap();
         assert!(error.to_string().contains("remove [oidc]"), "{error}");
+    }
+
+    #[test]
+    fn connection_limits_are_checked_before_the_worker_starts() {
+        let merged = settings(&[], "").unwrap();
+        let defaults = (merged.pending_limits, merged.max_connections_per_user);
+        assert_eq!(defaults, (PendingLimits::default(), 256));
+
+        let file = "max_pending_per_source = 100\nmax_pending_per_site = 200\n\
+                    max_pending = 1000\nmax_connections_per_user = 5";
+        let merged = settings(&[], file).unwrap();
+        let expected = PendingLimits {
+            per_source: 100,
+            per_site: 200,
+            total: 1000,
+        };
+        assert_eq!(merged.pending_limits, expected);
+        assert_eq!(merged.max_connections_per_user, 5);
+
+        for name in [
+            "max_pending_per_source",
+            "max_pending_per_site",
+            "max_pending",
+            "max_connections_per_user",
+        ] {
+            let error = settings(&[], &format!("{name} = 0")).err().unwrap();
+            assert_eq!(error.to_string(), format!("{name} must be at least 1"));
+        }
+        assert!(settings(&[], "max_pending_per_source = 512").is_ok());
+        assert!(settings(&[], "max_pending_per_source = 513").is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! Worker control requests and connection-owned authentication and session state.
 
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::Child;
@@ -107,8 +107,11 @@ fn record_session(
     recorded
 }
 
-#[derive(Default)]
+/// Logged-in connections that one account may have.
+pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_USER: u32 = 256;
+
 struct State {
+    max_connections_per_user: u32,
     logins: HashMap<u64, Login>,
     /// Inclusive ranges of closed IDs. IDs are allocated consecutively, so
     /// only still-live connections can leave gaps in this history.
@@ -119,11 +122,26 @@ struct State {
     next_session: u64,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            max_connections_per_user: DEFAULT_MAX_CONNECTIONS_PER_USER,
+            logins: HashMap::new(),
+            closed: BTreeMap::new(),
+            sessions: HashMap::new(),
+            lookups: Lookups::default(),
+            challenges: Default::default(),
+            next_session: 0,
+        }
+    }
+}
+
 pub(super) async fn serve_control(
     mut listener: UnixSeqpacketListener,
     registry: Arc<AccountRegistry>,
     worker: process::Pid,
     lifetime: Duration,
+    max_connections_per_user: u32,
 ) -> Result<()> {
     // A worker that dies before connecting will never produce a socket EOF.
     let sock = tokio::select! {
@@ -133,7 +151,11 @@ pub(super) async fn serve_control(
             anyhow::bail!("worker exited before opening control channel");
         }
     };
-    control_loop(sock, registry, State::default(), lifetime).await?;
+    let state = State {
+        max_connections_per_user,
+        ..State::default()
+    };
+    control_loop(sock, registry, state, lifetime).await?;
     // The worker never leaves by itself. Fail so the service manager restarts us.
     anyhow::bail!("worker exited unexpectedly")
 }
@@ -547,11 +569,18 @@ impl State {
         verdict: Verdict<Account>,
         lifetime: Duration,
     ) -> Response {
-        let Entry::Vacant(slot) = self.logins.entry(conn_id) else {
+        if self.logins.contains_key(&conn_id) {
             return Response::Denied;
-        };
+        }
         match verdict {
             Verdict::Allow { user, expires_at } => {
+                // By UID: several names can share one account.
+                let connections = self.logins.values().filter(|l| l.user.uid == user.uid);
+                if connections.count() >= self.max_connections_per_user as usize {
+                    let span = login_span(conn_id, peer);
+                    info!(parent: &span, failure_category = "connection_limit", user = user.name, "authentication denied");
+                    return Response::Denied;
+                }
                 let Some(deadline) = Deadline::new(lifetime, expires_at) else {
                     let span = login_span(conn_id, peer);
                     info!(parent: &span, failure_category = "expired", user = user.name, "authentication denied");
@@ -561,17 +590,19 @@ impl State {
                     warn!("cannot generate login grant");
                     return Response::Denied;
                 };
-                let login = slot.insert(Login {
+                info!(conn_id, peer = %peer.to_canonical(), user = user.name, "authenticated");
+                let account_header = quish_proto::account_header(&user.name);
+                let login = Login {
                     grant,
                     user,
                     peer,
                     deadline,
                     open: watch::Sender::new(()),
-                });
-                info!(conn_id, peer = %peer.to_canonical(), user = login.user.name, "authenticated");
+                };
+                self.logins.insert(conn_id, login);
                 Response::Authenticated {
                     grant,
-                    account_header: quish_proto::account_header(&login.user.name),
+                    account_header,
                     remaining: deadline.remaining(),
                     expires_at,
                 }
@@ -1289,6 +1320,40 @@ mod tests {
         assert_eq!(st.closed.len(), 1);
     }
 
+    #[test]
+    fn user_limit_counts_an_account_under_all_its_names_and_frees_places() {
+        let log = Log::default();
+        let _guard = log.capture();
+        let mut st = State {
+            max_connections_per_user: 2,
+            ..State::default()
+        };
+        let account = |name: &str, uid| Account {
+            name: name.into(),
+            uid,
+        };
+        log_in(&mut st, 1, account("alice", 1000), LIFETIME);
+        log_in(&mut st, 2, account("alias", 1000), LIFETIME);
+        for name in ["alice", "alias"] {
+            let verdict = Verdict::Allow {
+                user: account(name, 1000),
+                expires_at: None,
+            };
+            let response = st.finish_auth(3, PEER, verdict, LIFETIME);
+            assert!(matches!(response, Response::Denied));
+        }
+        log.assert_line(&[
+            "login{conn_id=3 peer=127.0.0.1}",
+            "authentication denied",
+            r#"failure_category="connection_limit""#,
+            r#"user="alias""#,
+        ]);
+        log_in(&mut st, 4, account("bob", 1001), LIFETIME);
+        st.close(1);
+        // The refused connection may try again.
+        log_in(&mut st, 3, account("alias", 1000), LIFETIME);
+    }
+
     #[derive(Clone, Debug)]
     enum LoginOp {
         Allow { conn_id: u64, uid: u32 },
@@ -1307,8 +1372,8 @@ mod tests {
         fn grants_resolve_only_to_their_live_login(
             ops in prop::collection::vec(login_op(), 0..40),
         ) {
-            let mut st = State::default();
-            let mut live = HashMap::new();
+            let mut st = State { max_connections_per_user: 2, ..State::default() };
+            let mut live = HashMap::<u64, (Grant, u32)>::new();
             let mut revoked = Vec::new();
             let mut closed = HashSet::new();
             for op in ops {
@@ -1318,11 +1383,13 @@ mod tests {
                     LoginOp::Allow { conn_id, uid } => {
                         let user = Account { name: format!("u{uid}"), uid };
                         let verdict = Verdict::Allow { user, expires_at: None };
+                        let full = live.values().filter(|(_, live)| *live == uid).count() == 2;
                         match st.finish_auth(conn_id, PEER, verdict, LIFETIME) {
                             Response::Authenticated { grant, .. } => {
+                                prop_assert!(!full);
                                 prop_assert!(live.insert(conn_id, (grant, uid)).is_none());
                             }
-                            _ => prop_assert!(live.contains_key(&conn_id)),
+                            _ => prop_assert!(full || live.contains_key(&conn_id)),
                         }
                     }
                     LoginOp::Close { conn_id } => {

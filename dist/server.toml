@@ -40,6 +40,20 @@ max_auth_fails = 6
 # OIDC token expiry may shorten this. Existing channels drain normally.
 admission_lifetime_secs = 3600
 
+# Connections without a login that quishd holds at once: from one IPv4 address or
+# IPv6 /64, from one IPv6 /48, which is what one site usually gets, and in total.
+# From a quarter of max_pending on, new connections are refused at random. Keep
+# max_pending_per_site below that quarter, or one site alone can get others refused.
+# Raise these limits if many people behind one address log in at the same time.
+# max_pending_per_source must not exceed max_pending.
+# max_pending_per_source = 32
+# max_pending_per_site = 64
+# max_pending = 512
+
+# Logged-in connections of one account, under all its names. Further logins fail
+# like a wrong password; the log says `connection_limit`. Privsep mode only.
+# max_connections_per_user = 256
+
 # Enable local (`-L`) TCP port forwarding. Forwarding is OFF by default; when
 # enabled it is loopback-only — the server will only connect to `127.0.0.0/8` /
 # `::1`, so a forward channel cannot pivot to other hosts. Leave unset (or false)

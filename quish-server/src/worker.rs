@@ -21,10 +21,11 @@ use tracing::info;
 
 use crate::channel::{ForwardManager, Session};
 use crate::ipc::{self, Grant, Request, Response};
+use crate::ratelimit::PendingLimits;
 use crate::signproxy::ProxySigningKey;
 
-/// Room for the first flight of as many clients as may connect at once: 512, with
-/// two packets each because of the post-quantum key share. The kernel charges
+/// Room for the first flight of as many clients as may connect at once by default:
+/// 512, with two packets each because of the post-quantum key share. The kernel charges
 /// about 2.3 KB per packet, but doubles this value. Packets that do not fit are
 /// lost, and clients resend them only after a second or more.
 const RECEIVE_BUFFER: usize = 2 << 20;
@@ -53,6 +54,11 @@ pub fn run() -> Result<()> {
     let max_auth_fails = ipc::env(ipc::ENV_MAX_AUTH_FAILS)?
         .parse::<u32>()
         .context("max_auth_fails")?;
+    let pending_limits = PendingLimits {
+        per_source: ipc::env_u32(ipc::ENV_MAX_PENDING_PER_SOURCE)?,
+        per_site: ipc::env_u32(ipc::ENV_MAX_PENDING_PER_SITE)?,
+        total: ipc::env_u32(ipc::ENV_MAX_PENDING)?,
+    };
     let forwards = ForwardManager::new(
         ipc::env_bool(ipc::ENV_ALLOW_FORWARD),
         ipc::env_bool(ipc::ENV_ALLOW_REMOTE_FORWARD),
@@ -109,7 +115,7 @@ pub fn run() -> Result<()> {
         let client = Arc::new(MonitorClient::new(ctrl));
         let backend = Arc::new(crate::transport::Backend::Privsep { client: client.clone() });
         tokio::select! {
-            result = crate::transport::run(endpoint.clone(), path, backend, max_auth_fails, forwards) => result,
+            result = crate::transport::run(endpoint.clone(), path, backend, max_auth_fails, pending_limits, forwards) => result,
             // Without it no handshake can succeed. Exit so that the service
             // manager restarts us, instead of refusing every new connection.
             _ = signing_lost => {

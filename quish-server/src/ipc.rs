@@ -35,6 +35,10 @@ pub const ENV_USER: &str = "QUISH_USER";
 /// Decimal TLS signature scheme expected on the monitor's signing socket.
 pub const ENV_SIGN_SCHEME: &str = "QUISH_SIGN_SCHEME";
 pub const ENV_MAX_AUTH_FAILS: &str = "QUISH_MAX_AUTH_FAILS";
+/// The worker's [`crate::ratelimit::PendingLimits`].
+pub const ENV_MAX_PENDING_PER_SOURCE: &str = "QUISH_MAX_PENDING_PER_SOURCE";
+pub const ENV_MAX_PENDING_PER_SITE: &str = "QUISH_MAX_PENDING_PER_SITE";
+pub const ENV_MAX_PENDING: &str = "QUISH_MAX_PENDING";
 /// The server's certificate (public) as base64 DER, passed to the worker.
 pub const ENV_CERT: &str = "QUISH_CERT";
 /// Whether `-L` TCP forwarding is enabled; `"true"`/`"false"`. Set by the monitor

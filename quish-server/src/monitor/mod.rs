@@ -27,8 +27,10 @@ use tokio_seqpacket::UnixSeqpacketListener;
 use tracing::info;
 
 use crate::ipc;
+use crate::ratelimit::PendingLimits;
 #[cfg(feature = "pam")]
 pub(crate) use check::run_check_helper;
+pub(crate) use control::DEFAULT_MAX_CONNECTIONS_PER_USER;
 use control::serve_control;
 use identity::{HostIdentity, build_registry, host_identity};
 pub(crate) use identity::{generate_identity, provision};
@@ -45,6 +47,8 @@ pub struct Config {
     pub host_key: PathBuf,
     pub max_auth_fails: u32,
     pub admission_lifetime: std::time::Duration,
+    pub pending_limits: PendingLimits,
+    pub max_connections_per_user: u32,
     pub allow_forward: bool,
     pub allow_remote_forward: bool,
     pub no_seccomp: bool,
@@ -136,6 +140,15 @@ pub fn run(prepared: Prepared) -> Result<()> {
             .env(ipc::ENV_USER, &cfg.worker_user)
             .env(ipc::ENV_SIGN_SCHEME, u16::from(scheme).to_string())
             .env(ipc::ENV_MAX_AUTH_FAILS, cfg.max_auth_fails.to_string())
+            .env(
+                ipc::ENV_MAX_PENDING_PER_SOURCE,
+                cfg.pending_limits.per_source.to_string(),
+            )
+            .env(
+                ipc::ENV_MAX_PENDING_PER_SITE,
+                cfg.pending_limits.per_site.to_string(),
+            )
+            .env(ipc::ENV_MAX_PENDING, cfg.pending_limits.total.to_string())
             .env(ipc::ENV_ALLOW_FORWARD, cfg.allow_forward.to_string())
             .env(
                 ipc::ENV_ALLOW_REMOTE_FORWARD,
@@ -159,7 +172,7 @@ pub fn run(prepared: Prepared) -> Result<()> {
                 biased;
                 _ = term.recv() => Ok(()),
                 _ = interrupt.recv() => Ok(()),
-                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime) => result,
+                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime, cfg.max_connections_per_user) => result,
             }
         }).await;
         // Closing control revokes all sessions. Let the worker send QUIC

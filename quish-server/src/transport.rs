@@ -20,7 +20,7 @@ use tracing::{Instrument, info, warn};
 
 use crate::channel::{self, ForwardManager};
 use crate::ipc::Grant;
-use crate::ratelimit::{RateLimiter, Startup, Startups};
+use crate::ratelimit::{BASE_BACKOFF, MAX_BACKOFF, PendingGuard, PendingLimits, RateLimiter};
 use crate::worker::MonitorClient;
 
 #[cfg(test)]
@@ -395,6 +395,7 @@ pub async fn run(
     path: String,
     backend: Arc<Backend>,
     max_auth_fails: u32,
+    pending_limits: PendingLimits,
     forwards: ForwardManager,
 ) -> Result<()> {
     info!(addr = ?endpoint.local_addr().ok(), "quishd listening");
@@ -402,8 +403,7 @@ pub async fn run(
     let server = Arc::new(Server {
         path,
         backend,
-        limiter: Arc::default(),
-        startups: Arc::default(),
+        limiter: Arc::new(RateLimiter::new(pending_limits, BASE_BACKOFF, MAX_BACKOFF)),
         next_conn: AtomicU64::new(1),
         max_auth_fails,
         login_deadline: LOGIN_DEADLINE,
@@ -418,7 +418,6 @@ struct Server {
     path: String,
     backend: Arc<Backend>,
     limiter: Arc<RateLimiter>,
-    startups: Arc<Startups>,
     next_conn: AtomicU64,
     max_auth_fails: u32,
     login_deadline: Duration,
@@ -434,19 +433,14 @@ async fn serve(endpoint: quinn::Endpoint, server: Arc<Server>) {
             let _ = incoming.retry();
             continue;
         }
-        let Some(startup) = server.startups.try_admit() else {
-            incoming.refuse();
-            continue;
-        };
-        // Per-source limits: reject before the handshake if over either one.
-        let Some(guard) = server.limiter.admit(incoming.remote_address().ip()) else {
+        // Reject before the handshake if over any limit.
+        let Some(pending) = server.limiter.admit(incoming.remote_address().ip()) else {
             incoming.refuse();
             continue;
         };
         let server = server.clone();
         tokio::spawn(async move {
-            let _guard = guard; // released when the connection ends
-            if let Err(e) = handle_connection(incoming, server, startup).await {
+            if let Err(e) = handle_connection(incoming, server, pending).await {
                 warn!(error = %e, "connection ended with error");
             }
         });
@@ -470,7 +464,7 @@ async fn delivered(conn: &quinn::Connection) {
 async fn handle_connection(
     incoming: quinn::Incoming,
     server: Arc<Server>,
-    startup: Startup,
+    pending: PendingGuard,
 ) -> Result<()> {
     let login_deadline = Instant::now() + server.login_deadline;
     let conn = timeout_at(login_deadline, incoming)
@@ -529,7 +523,7 @@ async fn handle_connection(
             }
         };
         drop(changes);
-        drop(startup); // no longer anonymous
+        drop(pending); // no longer anonymous
         let Login::Ready { deadline, .. } = state else {
             return None;
         };

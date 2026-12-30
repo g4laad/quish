@@ -18,6 +18,15 @@ pub struct FileConfig {
     pub host_key: Option<PathBuf>,
     pub max_auth_fails: Option<u32>,
     pub admission_lifetime_secs: Option<std::num::NonZeroU32>,
+    /// Connections without a login from one IPv4 address or IPv6 /64.
+    pub max_pending_per_source: Option<u32>,
+    /// Connections without a login from one IPv6 /48.
+    pub max_pending_per_site: Option<u32>,
+    /// Connections without a login in total. New ones are refused at random from
+    /// a quarter of it.
+    pub max_pending: Option<u32>,
+    /// Logged-in connections of one account (privsep mode only).
+    pub max_connections_per_user: Option<u32>,
     /// Enable local (`-L`) TCP port forwarding. OFF by default; set `true` to
     /// allow it. When enabled, forwarding is loopback-only — the server connects
     /// only to `127.0.0.0/8` / `::1`, so a forward channel cannot pivot to other
