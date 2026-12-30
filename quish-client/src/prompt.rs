@@ -86,6 +86,10 @@ fn read_line(tty: &mut impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(line)
 }
 
+pub(crate) fn has_terminal() -> bool {
+    Terminal::open().is_ok()
+}
+
 /// Ask for a password or code, showing what is typed only if `echo` is set.
 pub(crate) async fn ask(question: &str, echo: bool) -> anyhow::Result<Zeroizing<String>> {
     let mut terminal = Terminal::open().context("no terminal to ask on")?;

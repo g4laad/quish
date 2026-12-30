@@ -1,6 +1,8 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+#[path = "identity.rs"]
+mod identity;
 #[path = "mux_descriptors.rs"]
 mod mux_descriptors;
 
@@ -757,6 +759,7 @@ fn replaced_key_cannot_attach_or_hide_old_master_from_control() {
     let (replacement, _) = quish_auth::pubkey::generate_keypair(
         "replacement",
         quish_auth::pubkey::KeyAlgorithm::Ed25519,
+        None,
     )
     .unwrap();
     std::fs::write(&key, replacement.as_bytes()).unwrap();

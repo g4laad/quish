@@ -17,7 +17,7 @@ use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 use crate::{AuthBackend, ConnInfo, Credentials, Verdict};
 
 pub(crate) mod proof;
-use ssh_key::public::{Ed25519PublicKey, KeyData};
+use ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData};
 
 /// Domain-separation tag prepended to every signature payload.
 const TOKEN_DOMAIN: &[u8] = b"quish-pubkey-auth-v1";
@@ -110,43 +110,97 @@ pub fn sign_token(
     BASE64_STANDARD.encode(postcard::to_stdvec(&token).expect("token encodes"))
 }
 
-/// Fingerprint the actual signing identity, not its filename, comment or
-/// independently replaceable `.pub` sidecar.
-pub fn identity_fingerprint(pem: &[u8]) -> anyhow::Result<String> {
-    let key = ssh_key::PrivateKey::from_openssh(pem)?;
-    Ok(key
-        .public_key()
-        .fingerprint(ssh_key::HashAlg::Sha256)
-        .to_string())
+/// An OpenSSH private key file. Its public part is readable while it is locked.
+/// Dropping it wipes the private key.
+pub struct Identity(ssh_key::PrivateKey);
+
+impl Identity {
+    pub fn from_openssh(pem: &[u8]) -> anyhow::Result<Self> {
+        let key = ssh_key::PrivateKey::from_openssh(pem)
+            .map_err(|e| anyhow::anyhow!("parsing private key: {e}"))?;
+        anyhow::ensure!(
+            matches!(
+                key.public_key().key_data(),
+                KeyData::Ed25519(_)
+                    | KeyData::MlDsa44Ed25519(_)
+                    | KeyData::Ecdsa(EcdsaPublicKey::NistP384(_))
+            ),
+            "expected an OpenSSH ML-DSA-44/Ed25519, Ed25519 or ECDSA P-384 identity"
+        );
+        Ok(Self(key))
+    }
+
+    /// Fingerprint the actual signing identity, not its filename, comment or
+    /// independently replaceable `.pub` sidecar.
+    pub fn fingerprint(&self) -> String {
+        fingerprint(self.0.public_key().key_data())
+    }
+
+    /// Whether the private key is encrypted and needs [`unlock`](Self::unlock).
+    pub fn is_locked(&self) -> bool {
+        self.0.is_encrypted()
+    }
+
+    /// Decrypt the private key, or return `None` if the passphrase is wrong. Some
+    /// damaged files look the same. This is slow on purpose, so keep it off async
+    /// threads.
+    pub fn unlock(&self, passphrase: &str) -> anyhow::Result<Option<Self>> {
+        match self.0.decrypt(passphrase) {
+            Ok(key) => Ok(Some(Self(key))),
+            Err(ssh_key::Error::Crypto) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("decrypting private key: {e}")),
+        }
+    }
+
+    /// Mint a token bound to `binding` for `username`, timestamped now.
+    pub fn prove(&self, username: &str, binding: &[u8; 32]) -> anyhow::Result<String> {
+        use ssh_key::private::{EcdsaKeypair, KeypairData};
+
+        match self.0.key_data() {
+            KeypairData::Ed25519(pair) => {
+                let signing = ed25519_dalek::SigningKey::from_bytes(&pair.private.to_bytes());
+                Ok(sign_token(&signing, username, binding, now_secs()))
+            }
+            KeypairData::MlDsa44Ed25519(pair) => {
+                proof::sign_composite(pair, username, binding, now_secs())
+            }
+            KeypairData::Ecdsa(EcdsaKeypair::NistP384 { public, private }) => proof::sign(
+                private.as_slice(),
+                public.as_bytes(),
+                username,
+                binding,
+                now_secs(),
+            ),
+            _ => anyhow::bail!("the private key is locked"),
+        }
+    }
 }
 
-/// Load an OpenSSH private key and mint a token bound
-/// to `binding` for `username`, timestamped now.
-pub fn build_token(
-    openssh_private_key: &[u8],
+fn fingerprint(key: &KeyData) -> String {
+    key.fingerprint(ssh_key::HashAlg::Sha256).to_string()
+}
+
+/// Whether `authorization` logs `username` in on this connection only, with the
+/// key that has this fingerprint. For a client that got it from another process.
+pub fn is_proof_of(
+    authorization: &str,
+    key_fingerprint: &str,
     username: &str,
     binding: &[u8; 32],
-) -> anyhow::Result<String> {
-    let key = ssh_key::PrivateKey::from_openssh(openssh_private_key)
-        .map_err(|e| anyhow::anyhow!("parsing private key: {e}"))?;
-    if let Some(kp) = key.key_data().ed25519() {
-        let signing = ed25519_dalek::SigningKey::from_bytes(&kp.private.to_bytes());
-        return Ok(sign_token(&signing, username, binding, now_secs()));
+) -> bool {
+    match crate::parse_authorization(Some(authorization)) {
+        Some(Credentials::SignedToken(token)) => {
+            token.username == username
+                && fingerprint(&KeyData::Ed25519(Ed25519PublicKey(token.pubkey))) == key_fingerprint
+                && token.verify(binding)
+        }
+        Some(Credentials::Proof(proof)) => {
+            proof.username == username
+                && fingerprint(&proof.key) == key_fingerprint
+                && proof.verify(binding)
+        }
+        _ => false,
     }
-    if let Some(pair) = key.key_data().mldsa44_ed25519() {
-        return proof::sign_composite(pair, username, binding, now_secs());
-    }
-    let Some(ssh_key::private::EcdsaKeypair::NistP384 { public, private }) = key.key_data().ecdsa()
-    else {
-        anyhow::bail!("expected an OpenSSH ML-DSA-44/Ed25519, Ed25519 or ECDSA P-384 identity");
-    };
-    proof::sign(
-        private.as_slice(),
-        public.as_bytes(),
-        username,
-        binding,
-        now_secs(),
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -159,10 +213,12 @@ pub enum KeyAlgorithm {
 /// Generate a fresh OpenSSH identity for pubkey auth. Returns the
 /// private key as an OpenSSH PEM (wrapped in `Zeroizing` so it is wiped on
 /// drop) and the single `authorized_keys` line for the matching public key.
-/// Randomness comes from the OS CSPRNG.
+/// Randomness comes from the OS CSPRNG. A passphrase encrypts the private key as
+/// OpenSSH does: AES-256-CTR with bcrypt.
 pub fn generate_keypair(
     comment: &str,
     algorithm: KeyAlgorithm,
+    passphrase: Option<&str>,
 ) -> anyhow::Result<(zeroize::Zeroizing<String>, String)> {
     let algorithm = match algorithm {
         KeyAlgorithm::MlDsa44Ed25519 => ssh_key::Algorithm::MlDsa44Ed25519,
@@ -174,13 +230,18 @@ pub fn generate_keypair(
     let mut key = ssh_key::PrivateKey::random(&mut UnwrapErr(SysRng), algorithm)
         .map_err(|e| anyhow::anyhow!("generating key: {e}"))?;
     key.set_comment(comment);
-    let pem = key
-        .to_openssh(ssh_key::LineEnding::LF)
-        .map_err(|e| anyhow::anyhow!("encoding private key: {e}"))?;
     let pub_line = key
         .public_key()
         .to_openssh()
         .map_err(|e| anyhow::anyhow!("encoding public key: {e}"))?;
+    if let Some(passphrase) = passphrase {
+        key = key
+            .encrypt(&mut SysRng, passphrase)
+            .map_err(|e| anyhow::anyhow!("encrypting private key: {e}"))?;
+    }
+    let pem = key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map_err(|e| anyhow::anyhow!("encoding private key: {e}"))?;
     Ok((pem, pub_line))
 }
 
@@ -319,6 +380,10 @@ mod tests {
         }
     }
 
+    fn build_token(pem: &[u8], username: &str, binding: &[u8; 32]) -> anyhow::Result<String> {
+        Identity::from_openssh(pem)?.prove(username, binding)
+    }
+
     const P384_KEY: &[u8] = include_bytes!("../tests/fixtures/p384");
     const P384_PUBLIC: &str = include_str!("../tests/fixtures/p384.pub");
     const VECTOR: &str = include_str!("../tests/fixtures/p384.proof");
@@ -372,7 +437,7 @@ mod tests {
         let mut swapped = original.clone();
         swapped[sig..].rotate_right(64);
         assert!(!valid(&swapped));
-        let (other, _) = generate_keypair("other", KeyAlgorithm::MlDsa44Ed25519).unwrap();
+        let (other, _) = generate_keypair("other", KeyAlgorithm::MlDsa44Ed25519, None).unwrap();
         for different in [
             raw(other.as_bytes(), &binding),
             raw(COMPOSITE_KEY, &[43; 32]),
@@ -707,7 +772,8 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
     // `PubkeyBackend` accepts.
     #[tokio::test]
     async fn generated_key_logs_in() {
-        let (pem, pub_line) = generate_keypair("dave@testhost", KeyAlgorithm::Ed25519).unwrap();
+        let (pem, pub_line) =
+            generate_keypair("dave@testhost", KeyAlgorithm::Ed25519, None).unwrap();
         let dir = std::env::temp_dir().join(format!("quish-gk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("authorized_keys");
@@ -721,6 +787,65 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
             backend.authenticate(&conn(binding), &creds).await,
             Verdict::Allow { user, .. } if user == "dave"
         ));
+    }
+
+    const ALGORITHMS: [KeyAlgorithm; 3] = [
+        KeyAlgorithm::MlDsa44Ed25519,
+        KeyAlgorithm::P384,
+        KeyAlgorithm::Ed25519,
+    ];
+
+    #[test]
+    fn a_passphrase_locks_all_but_the_public_part() {
+        for algorithm in ALGORITHMS {
+            let (pem, public) = generate_keypair("me", algorithm, Some("correct")).unwrap();
+            let public = ssh_key::PublicKey::from_openssh(&public).unwrap();
+            assert_eq!(public.comment().as_str_lossy(), "me");
+            let locked = Identity::from_openssh(pem.as_bytes()).unwrap();
+            assert!(locked.is_locked());
+            assert_eq!(locked.fingerprint(), fingerprint(public.key_data()));
+            assert!(locked.prove("alice", &[1; 32]).is_err());
+            for wrong in ["", "Correct"] {
+                assert!(locked.unlock(wrong).unwrap().is_none(), "{wrong:?}");
+            }
+            let key = locked.unlock("correct").unwrap().unwrap();
+            assert!(!key.is_locked());
+            assert_eq!(key.fingerprint(), locked.fingerprint());
+            let proof = crate::bearer_header(&key.prove("alice", &[1; 32]).unwrap());
+            assert!(is_proof_of(&proof, &key.fingerprint(), "alice", &[1; 32]));
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_never_unlocks() {
+        let (pem, _) = generate_keypair("me", KeyAlgorithm::Ed25519, Some("correct")).unwrap();
+        assert!(Identity::from_openssh(&pem.as_bytes()[..pem.len() / 2]).is_err());
+        let key = ssh_key::PrivateKey::from_openssh(pem.as_bytes()).unwrap();
+        let mut bytes = key.to_bytes().unwrap();
+        // Inside the private key, behind the check that a passphrase must pass.
+        let index = bytes.len() - 40;
+        bytes[index] ^= 1;
+        let damaged = Identity(ssh_key::PrivateKey::from_bytes(&bytes).unwrap());
+        assert!(!matches!(damaged.unlock("correct"), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_proof_belongs_to_one_key_user_and_connection() {
+        for algorithm in ALGORITHMS {
+            let identity = || {
+                let (pem, _) = generate_keypair("me", algorithm, None).unwrap();
+                Identity::from_openssh(pem.as_bytes()).unwrap()
+            };
+            let (key, other) = (identity(), identity());
+            let proof = crate::bearer_header(&key.prove("alice", &[1; 32]).unwrap());
+            let is_proof = |key: &Identity, user, binding| {
+                is_proof_of(&proof, &key.fingerprint(), user, binding)
+            };
+            assert!(is_proof(&key, "alice", &[1; 32]));
+            assert!(!is_proof(&other, "alice", &[1; 32]));
+            assert!(!is_proof(&key, "bob", &[1; 32]));
+            assert!(!is_proof(&key, "alice", &[2; 32]));
+        }
     }
 
     #[tokio::test]

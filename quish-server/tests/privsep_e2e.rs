@@ -1869,7 +1869,7 @@ fn composite_minimum_privsep() {
     let key = keys.path().join("composite");
     let key = key.to_str().unwrap();
     let generated = Command::new(quish_client())
-        .args(["keygen", "-o", key])
+        .args(["keygen", "--no-passphrase", "-o", key])
         .output()
         .unwrap();
     assert!(generated.status.success(), "{generated:?}");
@@ -2176,7 +2176,7 @@ fn group_writable_authorized_keys_are_ignored_privsep() {
     let key = keys.path().join("id");
     let key = key.to_str().unwrap();
     let generated = Command::new(quish_client())
-        .args(["keygen", "-o", key])
+        .args(["keygen", "--no-passphrase", "-o", key])
         .output()
         .unwrap();
     assert!(generated.status.success(), "{generated:?}");
@@ -2211,7 +2211,7 @@ async fn expired_account_is_refused_for_keys_and_live_logins_privsep() {
     let key = keys.path().join("id");
     let key = key.to_str().unwrap();
     let generated = Command::new(quish_client())
-        .args(["keygen", "-o", key])
+        .args(["keygen", "--no-passphrase", "-o", key])
         .output()
         .unwrap();
     assert!(generated.status.success(), "{generated:?}");
@@ -2405,7 +2405,7 @@ impl TestKey {
         let dir = private_dir();
         let key = dir.path().join("id");
         let generated = Command::new(quish_client())
-            .args(["keygen", "-o", key.to_str().unwrap()])
+            .args(["keygen", "--no-passphrase", "-o", key.to_str().unwrap()])
             .output()
             .unwrap();
         assert!(generated.status.success(), "{generated:?}");

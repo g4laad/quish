@@ -11,12 +11,7 @@ use tokio::time::Instant;
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{
-    Target, connect,
-    known_hosts::Host,
-    mux::{self, Kind},
-    prompt,
-};
+use crate::{Target, connect, known_hosts::Host, mux, prompt};
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection};
 
 struct Transport {
@@ -78,19 +73,25 @@ impl Driver {
         };
         let name = target.host.as_str();
         let (endpoint, addr, first) = reach(&addrs, name, host, connect::HANDSHAKE_TIMEOUT).await?;
-        let (transport, host) = establish(&endpoint, addr, name, first, approve).await?;
+        let (mut transport, mut host) = establish(&endpoint, addr, name, first, approve).await?;
         info!(%addr, "connected");
 
-        let connected = Instant::now();
-        // Typing a password takes any time, and the server does not wait for it.
-        let (kind, secret) = credentials.read(&target.user).await?;
-        let (transport, host) =
-            if connected.elapsed() < connect::LOGIN_WINDOW && transport.close_reason().is_none() {
-                (transport, host)
-            } else {
-                reconnect(&endpoint, addr, name, transport, &host).await?
-            };
-        let authorization = build_authorization(&target.user, kind, &secret, &transport)?;
+        let mut connected = Instant::now();
+        let mut replaced = false;
+        let secret = credentials.read(&target.user).await?;
+        let authorization = loop {
+            let binding = channel_binding(&transport)?;
+            let mut header = secret.authorization(&target.user, &binding)?;
+            // A person may take any time to answer, and the server does not wait
+            // for it. But one that closes every connection must not keep us here.
+            let closed = !replaced && transport.close_reason().is_some();
+            if connected.elapsed() < connect::LOGIN_WINDOW && !closed {
+                break sensitive(std::mem::take(&mut *header))?;
+            }
+            (transport, host) = reconnect(&endpoint, addr, name, transport, &host).await?;
+            connected = Instant::now();
+            replaced = true;
+        };
         let driver = Self::authenticate(
             Transport {
                 endpoint,
@@ -437,24 +438,12 @@ fn socket_target(host: &str, port: u16) -> String {
     }
 }
 
-fn build_authorization(
-    user: &str,
-    kind: Kind,
-    secret: &[u8],
-    transport: &quinn::Connection,
-) -> Result<HeaderValue> {
-    match kind {
-        Kind::Oidc => sensitive(quish_auth::bearer_header(std::str::from_utf8(secret)?)),
-        Kind::Key => {
-            let mut binding = Zeroizing::new([0u8; quish_proto::CHANNEL_BINDING_LEN]);
-            transport
-                .export_keying_material(&mut binding[..], quish_proto::CHANNEL_BINDING_LABEL, &[])
-                .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
-            let token = Zeroizing::new(quish_auth::pubkey::build_token(secret, user, &binding)?);
-            sensitive(quish_auth::bearer_header(&token))
-        }
-        Kind::Password => sensitive(quish_auth::basic_header(user, std::str::from_utf8(secret)?)),
-    }
+fn channel_binding(transport: &quinn::Connection) -> Result<Zeroizing<mux::Binding>> {
+    let mut binding = Zeroizing::new(mux::Binding::default());
+    transport
+        .export_keying_material(&mut binding[..], quish_proto::CHANNEL_BINDING_LABEL, &[])
+        .map_err(|e| anyhow::anyhow!("exporting channel binding: {e:?}"))?;
+    Ok(binding)
 }
 
 fn sensitive(value: String) -> Result<HeaderValue> {

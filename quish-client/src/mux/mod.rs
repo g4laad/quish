@@ -14,8 +14,9 @@ use crate::{
     signals::interruptible,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use bootstrap::{approve, challenge, master};
+pub(crate) use bootstrap::{Binding, approve, challenge, master};
 pub(crate) use control::Control;
+use quish_auth::pubkey::Identity;
 use quish_client::{Admission, Channel, Connection};
 use runtime::Runtime;
 use serde::{Deserialize, Serialize};
@@ -160,6 +161,28 @@ impl Source {
             None => Self::Password,
         })
     }
+
+    async fn read(&self, user: &str) -> Result<Secret<'static>> {
+        match self {
+            Self::Oidc(token) => Ok(Secret::Oidc(token.clone())),
+            Self::Key(path) => Ok(Secret::Key(Box::new(
+                crate::identity::unlocked(path).await?,
+            ))),
+            Self::Password => {
+                let password = match std::env::var("QUISH_PASSWORD") {
+                    Ok(password) => password,
+                    Err(_) => {
+                        let question = format!("{user}'s password: ");
+                        let mut answer = crate::prompt::ask(&question, false)
+                            .await
+                            .context("reading the password")?;
+                        std::mem::take(&mut *answer)
+                    }
+                };
+                Ok(Secret::Password(Zeroizing::new(password.into_bytes())))
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,9 +195,8 @@ impl Method {
     fn new(source: &Source, profile: Option<String>) -> Result<Self> {
         match source {
             Source::Oidc(_) => Ok(Self::Oidc(profile.unwrap_or_default())),
-            Source::Key(path) => Ok(Self::Key(quish_auth::pubkey::identity_fingerprint(
-                &Zeroizing::new(std::fs::read(path).context("reading identity")?),
-            )?)),
+            // Never asks for a passphrase: a running master may not need the key.
+            Source::Key(path) => Ok(Self::Key(crate::identity::read(path)?.fingerprint())),
             Source::Password => Ok(Self::Password),
         }
     }
@@ -212,51 +234,52 @@ pub(crate) enum Credentials<'a> {
     Bootstrap(&'a Method),
 }
 
-pub(crate) enum Kind {
-    Password,
-    Key,
-    Oidc,
+impl<'a> Credentials<'a> {
+    pub(crate) async fn read(&self, user: &str) -> Result<Secret<'a>> {
+        match self {
+            Self::Bootstrap(method) => Ok(Secret::Starter(method)),
+            Self::Foreground(source) => source.read(user).await,
+        }
+    }
 }
 
-impl Credentials<'_> {
-    pub(crate) async fn read(&self, user: &str) -> Result<(Kind, Zeroizing<Vec<u8>>)> {
+/// A credential that was read, typed or unlocked, ready for any number of
+/// connections.
+pub(crate) enum Secret<'a> {
+    Password(Zeroizing<Vec<u8>>),
+    Oidc(Zeroizing<Vec<u8>>),
+    Key(Box<Identity>),
+    /// This process is a master. Only the `quish` that started it has the secret.
+    Starter(&'a Method),
+}
+
+impl Secret<'_> {
+    /// The password, the token, or a key's proof for this user and connection.
+    fn credential(&self, user: &str, binding: &Binding) -> Result<Zeroizing<Vec<u8>>> {
         match self {
-            Self::Bootstrap(method) => {
-                let secret = bootstrap::secret()?;
-                let kind = match method {
-                    Method::Password => Kind::Password,
-                    Method::Oidc(_) => Kind::Oidc,
-                    Method::Key(fingerprint) => {
-                        ensure!(
-                            quish_auth::pubkey::identity_fingerprint(&secret)? == *fingerprint,
-                            "identity changed during login"
-                        );
-                        Kind::Key
-                    }
-                };
-                Ok((kind, secret))
-            }
-            Self::Foreground(source) => match source {
-                Source::Oidc(token) => Ok((Kind::Oidc, token.clone())),
-                Source::Key(path) => Ok((
-                    Kind::Key,
-                    Zeroizing::new(std::fs::read(path).context("reading identity")?),
-                )),
-                Source::Password => {
-                    let password = match std::env::var("QUISH_PASSWORD") {
-                        Ok(password) => password,
-                        Err(_) => {
-                            let question = format!("{user}'s password: ");
-                            let mut answer = crate::prompt::ask(&question, false)
-                                .await
-                                .context("reading the password")?;
-                            std::mem::take(&mut *answer)
-                        }
-                    };
-                    Ok((Kind::Password, Zeroizing::new(password.into_bytes())))
-                }
-            },
+            Self::Password(secret) | Self::Oidc(secret) => Ok(secret.clone()),
+            Self::Key(key) => Ok(Zeroizing::new(key.prove(user, binding)?.into_bytes())),
+            Self::Starter(_) => bootstrap::credential(user, binding),
         }
+    }
+
+    /// The value of the `Authorization` header.
+    pub(crate) fn authorization(&self, user: &str, binding: &Binding) -> Result<Zeroizing<String>> {
+        let credential = self.credential(user, binding)?;
+        let credential = std::str::from_utf8(&credential)?;
+        let header = Zeroizing::new(match self {
+            Self::Password(_) | Self::Starter(Method::Password) => {
+                quish_auth::basic_header(user, credential)
+            }
+            _ => quish_auth::bearer_header(credential),
+        });
+        if let Self::Starter(Method::Key(fingerprint)) = self {
+            ensure!(
+                quish_auth::pubkey::is_proof_of(&header, fingerprint, user, binding),
+                "identity changed during login"
+            );
+        }
+        Ok(header)
     }
 }
 

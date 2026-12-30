@@ -8,6 +8,7 @@ mod connect;
 mod connection;
 mod cp;
 mod forward;
+mod identity;
 mod known_hosts;
 mod mux;
 mod prompt;
@@ -93,6 +94,8 @@ enum Command {
     Cp(cp::CpArgs),
     /// Generate an OpenSSH identity and print the authorized_keys line to
     /// install on the server. Neither the private key nor its .pub file may exist.
+    /// Asks for a passphrase to encrypt the private key with. Without a terminal,
+    /// the key is not encrypted.
     Keygen {
         /// Key algorithm.
         #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::MlDsa44Ed25519)]
@@ -104,6 +107,9 @@ enum Command {
         /// Key comment. [default: user@host]
         #[arg(short, long)]
         comment: Option<String>,
+        /// Do not ask for a passphrase. Anyone who copies the private key can then use it.
+        #[arg(long)]
+        no_passphrase: bool,
     },
     /// Generate a TOTP second-factor secret: prints the base32 secret, an
     /// otpauth:// URI, a QR code, and where to install it server-side.
@@ -276,10 +282,11 @@ fn local_user(name: Option<String>, uid: nix::unistd::Uid) -> Result<String> {
     Ok(account.name)
 }
 
-fn run_keygen(
+async fn run_keygen(
     key_type: KeyType,
     output: Option<std::path::PathBuf>,
     comment: Option<String>,
+    no_passphrase: bool,
 ) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -309,7 +316,14 @@ fn run_keygen(
         }
     };
 
-    let (pem, pub_line) = generate_keypair(&comment, algorithm)?;
+    // Ask before creating any file, so that Ctrl-C leaves nothing behind.
+    let passphrase = if no_passphrase {
+        None
+    } else {
+        identity::new_passphrase().await?
+    };
+    let passphrase = passphrase.as_ref().map(|passphrase| passphrase.as_str());
+    let (pem, pub_line) = generate_keypair(&comment, algorithm, passphrase)?;
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
@@ -445,7 +459,7 @@ fn main() {
 
 /// Run `work`, then give blocking calls that outlived it up to `grace`. A write
 /// to a full pipe or a name lookup may never return.
-fn block_on(work: impl Future<Output = Result<i32>>, grace: Duration) -> Result<i32> {
+fn block_on<T>(work: impl Future<Output = Result<T>>, grace: Duration) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -479,8 +493,10 @@ fn cli() -> Result<()> {
             key_type,
             output,
             comment,
+            no_passphrase,
         }) => {
-            return run_keygen(key_type, output, comment);
+            let keygen = run_keygen(key_type, output, comment, no_passphrase);
+            return block_on(signals::interruptible(keygen), Duration::ZERO);
         }
         Some(Command::Totp { action }) => {
             return run_totp(action);

@@ -230,8 +230,8 @@ PAM modules.
 - **Public key**: upgrade the server first. `quish keygen` creates an OpenSSH
   `ssh-mldsa44-ed25519` identity at `~/.config/quish/id_mldsa44_ed25519` and its
   `.pub` (0600/0644, neither overwritten). `-t p384` and `-t ed25519` still
-  generate `id_ecdsa_p384` and `id_ed25519`. `-i` accepts unencrypted OpenSSH
-  keys of all three types. Append the complete printed public
+  generate `id_ecdsa_p384` and `id_ed25519`. `-i` accepts OpenSSH
+  keys of all three types, [encrypted or not](#passphrases). Append the complete printed public
   line to the server's `~user/.config/quish/authorized_keys`, not SSH's file.
   The user or root must own that file and every directory up to the home, with no
   group or other write access. Otherwise its keys are ignored and the server logs
@@ -247,6 +247,23 @@ PAM modules.
   authorize a component separately. Use the recovery channel to correct a
   failed enrollment; don't roll back to a server that ignores the minimum.
   This changes user authentication only; host authentication remains classical.
+
+### Passphrases
+
+**Give each key a passphrase**: anyone who copies an unencrypted key file can log in
+with it. `quish keygen` asks for one twice; an empty answer means none. With
+`--no-passphrase` it never asks. Without a terminal it writes an unencrypted key and
+says so on stderr.
+
+Files are encrypted as OpenSSH does it, with AES-256-CTR and bcrypt. To add, change or
+remove a passphrase, use `ssh-keygen -p -f ~/.config/quish/id_ed25519`. This needs an
+OpenSSH that supports the key type, and OpenSSH 10.2 does not support the default
+`ssh-mldsa44-ed25519`.
+
+When a key is encrypted, `quish` asks for its passphrase at each login, up to three
+times. Without a terminal the login fails, and no environment variable can supply the
+passphrase. A [shared login](#sharing-a-login-linux) asks only once: the process behind
+it gets a proof for its one connection, never the key or passphrase.
 
 ### User proof format
 

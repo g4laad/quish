@@ -124,7 +124,8 @@ pub(crate) fn endpoints(client: ClientConfig, server: ServerConfig) -> (Endpoint
 
 fn composite_header() -> String {
     let key = include_bytes!("../../../quish-auth/tests/fixtures/mldsa44-ed25519");
-    let token = quish_auth::pubkey::build_token(key, &"a".repeat(255), &[42; 32]).unwrap();
+    let key = quish_auth::pubkey::Identity::from_openssh(key).unwrap();
+    let token = key.prove(&"a".repeat(255), &[42; 32]).unwrap();
     quish_auth::bearer_header(&token)
 }
 

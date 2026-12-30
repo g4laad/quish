@@ -956,20 +956,19 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_proof_bursts_leave_capacity_for_authenticated_retries() {
-        use quish_auth::pubkey::{KeyAlgorithm, PubkeyBackend, build_token, generate_keypair};
+        use quish_auth::pubkey::{Identity, KeyAlgorithm, PubkeyBackend, generate_keypair};
 
         for algorithm in [
             KeyAlgorithm::Ed25519,
             KeyAlgorithm::P384,
             KeyAlgorithm::MlDsa44Ed25519,
         ] {
-            let (key, public) = generate_keypair("alice", algorithm).unwrap();
+            let (key, public) = generate_keypair("alice", algorithm, None).unwrap();
+            let key = Identity::from_openssh(key.as_bytes()).unwrap();
             let keys = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(keys.path(), public).unwrap();
             let registry = test_registry(vec![Box::new(PubkeyBackend::new(keys.path().into()))]);
-            let proof = |binding| {
-                quish_auth::bearer_header(&build_token(key.as_bytes(), "alice", &binding).unwrap())
-            };
+            let proof = |binding| quish_auth::bearer_header(&key.prove("alice", &binding).unwrap());
             // Both proofs match the authorized identity. Only the signature
             // over the wrong exporter should fail, not parsing or key lookup.
             let invalid = proof([1; 32]);
@@ -1003,13 +1002,14 @@ mod tests {
 
     #[tokio::test]
     async fn composite_totp_commits_only_the_final_monitor_identity() {
-        use quish_auth::pubkey::{PubkeyBackend, build_token};
+        use quish_auth::pubkey::{Identity, PubkeyBackend};
         use quish_auth::totp::{Secret, TotpBackend, Verifier, current_code};
         const SECRET: &[u8] = b"12345678901234567890";
         let keys = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../quish-auth/tests/fixtures/mldsa44-ed25519.pub");
         let key = include_bytes!("../../../quish-auth/tests/fixtures/mldsa44-ed25519");
-        let header = quish_auth::bearer_header(&build_token(key, "alice", &[1; 32]).unwrap());
+        let key = Identity::from_openssh(key).unwrap();
+        let header = quish_auth::bearer_header(&key.prove("alice", &[1; 32]).unwrap());
         let registry = Registry::new(
             vec![
                 Box::new(TotpBackend::new(

@@ -17,6 +17,8 @@ use std::{
 use tokio::{net::UnixStream, time::timeout};
 use zeroize::Zeroizing;
 
+pub(crate) type Binding = [u8; quish_proto::CHANNEL_BINDING_LEN];
+
 /// In characters. Keeps an error that quotes the peer within one frame.
 const MAX_REASON: usize = 8 * 1024;
 
@@ -30,7 +32,12 @@ struct Start<T, M> {
 #[derive(Serialize, Deserialize)]
 enum Prompt {
     Approve(String, String),
-    Secret,
+    /// Asks for the password, token or, for a key, a proof for this user and
+    /// connection. The key itself stays with the starter.
+    Credential {
+        user: String,
+        binding: Binding,
+    },
     Challenge(quish_proto::Prompt),
     Ready,
     /// Why there will be no shared login. The master has no other way to say so.
@@ -80,8 +87,15 @@ pub(super) async fn start(
         },
     )
     .await?;
+    answer(&mut socket, target, source).await?;
+    Ok(socket)
+}
+
+/// Answer the master's questions until it is ready.
+async fn answer(socket: &mut UnixStream, target: &Target, source: &Source) -> Result<()> {
+    let mut secret = None;
     loop {
-        let prompt = wire::recv(&mut socket)
+        let prompt = wire::recv(socket)
             .await
             .context("master exited during startup without giving a reason")?;
         let reply = match prompt {
@@ -89,14 +103,25 @@ pub(super) async fn start(
                 let accepted = crate::prompt::accept_host(&host, &fp).await;
                 Zeroizing::new(vec![u8::from(accepted)])
             }
-            Prompt::Secret => Credentials::Foreground(source).read(&target.user).await?.1,
+            Prompt::Credential { user, binding } => {
+                ensure!(
+                    user == target.user,
+                    "the shared login asked for another user"
+                );
+                // The master asks again if it had to reconnect meanwhile.
+                let secret = match &secret {
+                    Some(secret) => secret,
+                    None => secret.insert(source.read(&user).await?),
+                };
+                secret.credential(&user, &binding)?
+            }
             Prompt::Challenge(prompt) => {
                 Zeroizing::new(crate::connection::read_prompt(&prompt).await?.into_bytes())
             }
-            Prompt::Ready => return Ok(socket),
+            Prompt::Ready => return Ok(()),
             Prompt::Failed(error) => bail!(error),
         };
-        wire::write(&mut socket, &reply).await?;
+        wire::write(socket, &reply).await?;
     }
 }
 
@@ -134,8 +159,11 @@ fn report<T>(socket: &mut Socket, result: Result<T>) -> Result<T> {
 pub(crate) fn approve(host: &str, fingerprint: &str) -> bool {
     prompt(Prompt::Approve(host.into(), fingerprint.into())).is_ok_and(|v| v.as_slice() == [1])
 }
-pub(super) fn secret() -> Result<Zeroizing<Vec<u8>>> {
-    prompt(Prompt::Secret)
+pub(super) fn credential(user: &str, binding: &Binding) -> Result<Zeroizing<Vec<u8>>> {
+    prompt(Prompt::Credential {
+        user: user.into(),
+        binding: *binding,
+    })
 }
 pub(crate) fn challenge(question: &quish_proto::Prompt) -> Result<String> {
     let mut answer = prompt(Prompt::Challenge(question.clone()))?;
@@ -249,4 +277,53 @@ pub(crate) fn master() -> Result<()> {
             driver.shutdown().await?;
             result
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quish_auth::pubkey::{Identity, KeyAlgorithm, generate_keypair, is_proof_of};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn the_starter_sends_a_proof_and_never_the_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = Target {
+            user: "alice".into(),
+            host: "localhost".into(),
+            port: 4433,
+            path: "/quish".into(),
+        };
+        for algorithm in [
+            KeyAlgorithm::MlDsa44Ed25519,
+            KeyAlgorithm::P384,
+            KeyAlgorithm::Ed25519,
+        ] {
+            let (pem, _) = generate_keypair("me", algorithm, None)?;
+            let path = dir.path().join("key");
+            std::fs::write(&path, &pem)?;
+            let fingerprint = Identity::from_openssh(pem.as_bytes())?.fingerprint();
+            let (mut starter, mut master) = UnixStream::pair()?;
+            for user in ["alice", "bob"] {
+                let request = Prompt::Credential {
+                    user: user.into(),
+                    binding: [7; 32],
+                };
+                wire::send(&mut master, &request).await?;
+            }
+            let source = Source::Key(path);
+            assert!(answer(&mut starter, &target, &source).await.is_err());
+            drop(starter);
+
+            // Everything that ever went to the master. A proof has no room for
+            // anything else.
+            let mut sent = Vec::new();
+            master.read_to_end(&mut sent).await?;
+            let (prefix, proof) = sent.split_at(4);
+            assert_eq!(prefix, wire::prefix(proof)?);
+            let header = quish_auth::bearer_header(std::str::from_utf8(proof)?);
+            assert!(is_proof_of(&header, &fingerprint, "alice", &[7; 32]));
+        }
+        Ok(())
+    }
 }

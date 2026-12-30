@@ -1178,7 +1178,8 @@ fn keygen(home: &Path, args: &[&str]) -> String {
     let quish = PathBuf::from(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish");
     let out = Command::new(quish)
         .env("HOME", home)
-        .arg("keygen")
+        // Otherwise it would ask whoever runs the tests on a terminal.
+        .args(["keygen", "--no-passphrase"])
         .args(args)
         .output()
         .expect("spawn quish keygen");
