@@ -77,8 +77,10 @@ jobs:
       - name: Build and run privsep e2e
         run: sudo bash dist/test/run-privsep-e2e.sh
 
+  # Pinned: cargo-generate-rpm misreads the output of newer versions of `ldd`, and
+  # then the RPM cannot be installed. An old glibc also keeps the programs portable.
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
