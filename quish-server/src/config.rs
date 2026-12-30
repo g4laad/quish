@@ -113,9 +113,6 @@ pub struct OidcConfig {
     /// Local account for each `sub` claim. Only these can log in. Required, but
     /// optional here for a better error.
     pub users: Option<HashMap<String, String>>,
-    /// Without meaning since `users` is required. Still accepted, so that a
-    /// leftover line does not stop the server. Remove in 0.6.0.
-    pub user_claim: Option<serde::de::IgnoredAny>,
     /// Max accepted token age (seconds), checked against the required `iat`.
     /// Defaults to 300.
     pub max_token_age_secs: Option<u64>,
@@ -132,11 +129,6 @@ impl OidcConfig {
              [oidc.users]\n    \"<sub>\" = \"<account>\"\n\n\
              The README explains how to find a `sub` under \"OIDC bearer\"",
         )?;
-        if self.user_claim.is_some() {
-            tracing::warn!(
-                "oidc.user_claim has no effect any more and 0.6.0 will refuse it; remove it"
-            );
-        }
         let config = quish_auth::oidc::OidcConfig {
             users,
             issuer: self.issuer,
@@ -191,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn oidc_requires_a_map_and_tolerates_a_leftover_claim() {
+    fn oidc_requires_a_map_and_refuses_a_leftover_claim() {
         let mut jwks = tempfile::NamedTempFile::new().unwrap();
         // The public key of RFC 8037, appendix A.
         let key = r#"{"keys":[{"kty":"OKP","crv":"Ed25519",
@@ -202,13 +194,13 @@ mod tests {
                 "issuer='i'\naudience='a'\njwks_file='{}'\n{extra}",
                 jwks.path().display()
             );
-            toml::from_str::<OidcConfig>(&table).unwrap().into_backend()
+            toml::from_str::<OidcConfig>(&table)?.into_backend()
         };
-        for extra in ["", "user_claim='email'"] {
-            let error = load(extra).unwrap_err().to_string();
-            assert!(error.contains("[oidc.users]"), "{error}");
-        }
-        let config = load("user_claim='email'\n[users]\nabc='alice'").unwrap();
+        let error = load("").unwrap_err().to_string();
+        assert!(error.contains("[oidc.users]"), "{error}");
+        let error = load("user_claim='email'\n[users]\nabc='alice'").unwrap_err();
+        assert!(error.to_string().contains("user_claim"), "{error}");
+        let config = load("[users]\nabc='alice'").unwrap();
         assert_eq!(config.users["abc"], "alice");
     }
 

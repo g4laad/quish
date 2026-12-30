@@ -535,8 +535,8 @@ jq -Rr 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | .s
 
 **`quishd` does not start with `[oidc]` but without this table.** Earlier versions
 could take the account from a name in the token instead, which many identity providers
-let people change. The setting for that name, `user_claim`, now has no effect; remove
-it, because 0.6.0 will refuse it.
+let people change. The setting for that name, `user_claim`, no longer exists, and
+`quishd` does not start with it.
 
 Every failure — bad signature, wrong `iss`/`aud`, expired, stale `iat`, unknown
 user — returns the same generic, constant-time-floored `401` as any other bad
