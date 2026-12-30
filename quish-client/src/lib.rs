@@ -15,6 +15,12 @@ pub type Channel = (ChannelWriter, ChannelReader);
 
 pub trait Connection: Sync {
     fn open_channel(&self, open: &ChannelOpen) -> impl Future<Output = Result<Channel>> + Send;
+    /// Like `open_channel`, for work that can also wait until another channel of
+    /// ours is done. Fails with [`NoRoom`] rather than take a place on a shared
+    /// login that others may need. Nothing was sent then.
+    fn open_extra(&self, open: &ChannelOpen) -> impl Future<Output = Result<Channel>> + Send {
+        self.open_channel(open)
+    }
     /// Transport loss cancels work. A draining session only ends admission.
     fn closed(&self) -> impl Future<Output = ()> + Send;
     fn admission(&self) -> &Admission;
@@ -181,6 +187,16 @@ pub struct LoginExpired;
 impl std::fmt::Display for LoginExpired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("login expired")
+    }
+}
+
+/// See [`Connection::open_extra`].
+#[derive(Debug)]
+pub struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no room for another channel")
     }
 }
 

@@ -11,6 +11,11 @@ use tokio::{
 
 use super::HANDSHAKE;
 
+/// Places for copies and forwards together.
+const BULK: usize = 12;
+/// An extra channel must leave this many of them to others.
+const SPARE: usize = 5;
+
 pub(super) struct Limits {
     streams: Semaphore,
     bulk: Semaphore,
@@ -27,9 +32,22 @@ impl Limits {
     pub(super) fn new() -> Self {
         Self {
             streams: Semaphore::new(16),
-            bulk: Semaphore::new(12),
+            bulk: Semaphore::new(BULK),
             listeners: Semaphore::new(6),
         }
+    }
+
+    /// Room for another file of a copy that already has one. Never waits.
+    pub(super) fn admit_extra(&self) -> Option<Permit<'_>> {
+        let bulk = self.bulk.try_acquire().ok()?;
+        if self.bulk.available_permits() < SPARE {
+            return None;
+        }
+        Some(Permit {
+            _stream: self.streams.try_acquire().ok()?,
+            _bulk: Some(bulk),
+            _listener: None,
+        })
     }
 
     pub(super) async fn admit(&self, open: &ChannelOpen) -> Result<Permit<'_>> {
@@ -38,10 +56,14 @@ impl Limits {
             .transpose()
             .context("remote listener limit reached")?;
         let interactive = open.has_terminal() || matches!(open, ChannelOpen::Exec { .. });
-        let bulk = (!interactive)
-            .then(|| self.bulk.try_acquire())
-            .transpose()
-            .context("bulk channel limit reached")?;
+        // Extra channels of a copy end with their file. While someone waits here,
+        // no new ones start.
+        let bulk = if interactive {
+            None
+        } else {
+            let acquired = timeout(HANDSHAKE, self.bulk.acquire()).await;
+            Some(acquired.context("bulk channel limit reached")??)
+        };
         // Allow short commands in a cold-start burst to clear the bounded queue.
         let stream = timeout(HANDSHAKE, self.streams.acquire())
             .await
@@ -142,7 +164,33 @@ mod tests {
         assert!(second.accepted(43).is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn extra_channels_leave_room_for_other_copies() {
+        let limits = Limits::new();
+        let copy = ChannelOpen::ReadFile { path: "x".into() };
+        let mut held = vec![limits.admit(&copy).await.unwrap()];
+        while let Some(permit) = limits.admit_extra() {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), BULK - SPARE);
+        for _ in 0..SPARE {
+            held.push(limits.admit(&copy).await.unwrap());
+        }
+        assert!(limits.admit(&copy).await.is_err());
+        // Someone who waits comes before another extra channel.
+        let mut waiting = Box::pin(limits.admit(&copy));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        held.pop();
+        assert!(limits.admit_extra().is_none());
+        assert!(waiting.await.is_ok());
+        // Refusals took nothing.
+        held.truncate(BULK - SPARE);
+        assert!(limits.admit_extra().is_none());
+        held.pop();
+        assert!(limits.admit_extra().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn saturated_listeners_leave_room_for_data_and_exec() {
         let limits = Limits::new();
         let listen = ChannelOpen::RemoteForwardListen {

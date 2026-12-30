@@ -12,7 +12,7 @@ use super::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Buf;
-use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection, local};
+use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection, NoRoom, local};
 use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, LEN_PREFIX};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -35,9 +35,17 @@ pub(crate) struct Shared {
 #[derive(Serialize, Deserialize)]
 enum OpenReply {
     Opened,
-    Rejected { expired: bool, message: String },
+    Rejected {
+        expired: bool,
+        message: String,
+    },
     Unknown,
+    /// Only for an extra channel, which is not worth the place it would take.
+    NoRoom,
 }
+
+/// What the master is asked to open, and whether that can wait.
+type OpenRequest = (ChannelOpen, bool);
 
 async fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
     let local::Frame::Data(frame) = local::read(stream).await? else {
@@ -61,10 +69,15 @@ impl Shared {
         }
     }
 
-    async fn open(&self, open: &ChannelOpen) -> Result<Channel> {
+    async fn open(&self, open: &ChannelOpen, extra: bool) -> Result<Channel> {
         ensure!(!self.admission.is_expired(), "login expired");
-        let request = quish_proto::encode(open)?;
-        let mut stream = (self.dial)().await?;
+        let request = quish_proto::encode(&(open, extra))?;
+        let mut stream = match (self.dial)().await {
+            // The master may not have cleaned up our last channel yet, so it still
+            // counts. If the master is gone, our other channels say so.
+            Err(error) if extra => return Err(error.context(NoRoom)),
+            dialed => dialed?,
+        };
         let reply = async {
             stream.write_all(&request).await?;
             receive::<OpenReply>(&mut stream).await
@@ -79,7 +92,16 @@ impl Shared {
                 }
                 bail!("channel open rejected: {message}");
             }
+            OpenReply::NoRoom => Err(anyhow::Error::msg(NoRoom)),
             OpenReply::Opened => Ok(local::channel(stream)),
+        }
+    }
+
+    async fn open_or_close(&self, open: &ChannelOpen, extra: bool) -> Result<Channel> {
+        tokio::select! {
+            biased;
+            _ = self.closed() => bail!("master closed during channel open; outcome unknown"),
+            result = self.open(open, extra) => result,
         }
     }
 }
@@ -98,11 +120,11 @@ impl Connection for Shared {
     }
 
     async fn open_channel(&self, open: &ChannelOpen) -> Result<Channel> {
-        tokio::select! {
-            biased;
-            _ = self.closed() => bail!("master closed during channel open; outcome unknown"),
-            result = self.open(open) => result,
-        }
+        self.open_or_close(open, false).await
+    }
+
+    async fn open_extra(&self, open: &ChannelOpen) -> Result<Channel> {
+        self.open_or_close(open, true).await
     }
 }
 
@@ -114,11 +136,15 @@ pub(super) async fn serve(
     sequence: u64,
 ) -> Result<()> {
     wire::send(&mut stream, &wire::Reply::Ok).await?;
-    let open = timeout(HANDSHAKE, receive::<ChannelOpen>(&mut stream))
+    let (open, extra) = timeout(HANDSHAKE, receive::<OpenRequest>(&mut stream))
         .await
         .context("incomplete local channel open")??;
     let admit = async {
-        let permit = limits.admit(&open).await?;
+        let permit = if extra {
+            limits.admit_extra().context(NoRoom)?
+        } else {
+            limits.admit(&open).await?
+        };
         if let ChannelOpen::RemoteForwardData { conn_ref } = open {
             claims.take(conn_ref)?;
         }
@@ -139,6 +165,8 @@ pub(super) async fn serve(
             // replacing a possibly ambiguous outcome with a rejection.
             let reply = if error.is::<crate::connection::OpenOutcomeUnknown>() {
                 OpenReply::Unknown
+            } else if error.is::<NoRoom>() {
+                OpenReply::NoRoom
             } else {
                 OpenReply::Rejected {
                     expired: conn.admission().is_expired(),

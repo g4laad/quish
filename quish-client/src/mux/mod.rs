@@ -316,6 +316,12 @@ impl Connection for Session<'_> {
             Self::Shared(c) => c.open_channel(open).await,
         }
     }
+    async fn open_extra(&self, open: &quish_proto::ChannelOpen) -> Result<Channel> {
+        match self {
+            Self::Direct(c) => c.open_extra(open).await,
+            Self::Shared(c) => c.open_extra(open).await,
+        }
+    }
 }
 
 pub(crate) async fn run(

@@ -481,7 +481,8 @@ mod tests {
             let open = quish_proto::ChannelOpen::Exec {
                 command: "true".into(),
             };
-            channel.write_all(&quish_proto::encode(&open)?).await?;
+            let request = quish_proto::encode(&(open, false))?;
+            channel.write_all(&request).await?;
             let mut pending = remote.recv().await.unwrap();
             assert!(matches!(
                 quish_client::local::read(&mut pending).await?,

@@ -576,6 +576,54 @@ async fn exec_after_eof(home: &Path) {
     }
 }
 
+/// A folder copy uses free places of a shared login, but not those that others need.
+#[tokio::test]
+#[ignore]
+async fn folder_copies_share_a_login_with_other_copies_and_a_forward() {
+    use std::fs;
+    lifecycle::bounded(async {
+        let home = private_home();
+        let home = home.path();
+        let server = persistent_forward_server(home);
+        for dir in ["one", "two"] {
+            fs::create_dir_all(home.join(dir).join("sub")).unwrap();
+            for i in 0..150 {
+                let name = format!("{dir}/{}{i}", if i % 3 == 0 { "sub/" } else { "" });
+                fs::write(home.join(&name), &name).unwrap();
+            }
+        }
+        let target = format!("testuser@{}", server.addr);
+        ok(client(home).args(["work", "true"]));
+        let (mut forwarding, _caller, _peer) = forward(home, "-L").await;
+        let path = |name: &str| home.join(name).display().to_string();
+        let mut copies = Vec::new();
+        let mut copy = |src: String, dst: String| {
+            copies.push(foreground(home).arg("cp").args([src, dst]).spawn().unwrap());
+        };
+        copy(path("one"), format!("work:{}", path("up")));
+        copy(format!("work:{}", path("two")), path("down"));
+        for i in 0..9 {
+            let name = format!("one/{}", i * 3 + 1);
+            copy(path(&name), format!("work:{}", path(&format!("single{i}"))));
+        }
+        for copy in copies {
+            let output = copy.wait_with_output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        for (from, to) in [("one", "up"), ("two", "down")] {
+            for i in 0..150 {
+                let name = format!("{}{i}", if i % 3 == 0 { "sub/" } else { "" });
+                let copied = fs::read_to_string(home.join(to).join(&name)).unwrap();
+                assert_eq!(copied, format!("{from}/{name}"));
+            }
+        }
+        assert!(forwarding.try_wait().unwrap().is_none());
+        forwarding.kill().await.unwrap();
+        assert_eq!(server.logins.load(Ordering::Relaxed), 1, "{target}");
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn shared_pty_exec_and_forwards_survive_a_stalled_copy() {

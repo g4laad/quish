@@ -684,7 +684,8 @@ Forwards belong only to the invocation that requested them. When admission
 expires, listeners release their ports while established bridges drain.
 A master allows 16 simultaneous channels, at most eight per invocation.
 Copies and forwards share up to 12 of those slots, including at most six
-remote listeners. A busy master can refuse new channels; it never falls
+remote listeners. A folder copy uses several, but leaves some free for others. If
+none is free for five seconds, a busy master refuses the new channel; it never falls
 back to another login.
 
 ## File transfer
@@ -726,10 +727,11 @@ cancels the copy with status 130, SIGHUP and SIGTERM with 129 and 143.
 An unfinished download leaves nothing behind. A byte count is not a publication
 receipt.
 
-Copies publish **one file at a time**, not a whole directory tree. Recursive
-copies visit names in sorted order, parents before children. A later read error, such
-as a file you may not read, or a name that is not UTF-8 stops the copy without undoing
-earlier files. For a single local file with a non-UTF-8 name, specify an explicit
+Each file is published **on its own**, not the whole directory tree at once. Recursive
+copies handle up to eight files at a time. They start in sorted order, parents before
+children, but may finish in another. After a failure, such as a file you may not read or
+a name that is not UTF-8, nothing new starts. Files already under way still finish, and
+earlier ones stay. For a single local file with a non-UTF-8 name, specify an explicit
 UTF-8 remote filename. New folders take the source folder's mode subject to
 umask, but always give their owner full access, so that read-only folders can be
 filled. Set a stricter mode after the copy if you need one. Files in a downloaded

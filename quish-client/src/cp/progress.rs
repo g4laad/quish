@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
@@ -5,106 +7,166 @@ use crate::terminal::notice;
 
 const INTERVAL: Duration = Duration::from_millis(200);
 
+/// What a copy shows on a terminal. Shared by the files that are copied at once.
 pub(super) struct Progress {
     enabled: bool,
+    state: RefCell<State>,
+}
+
+#[derive(Default)]
+struct State {
     last_draw: Option<Instant>,
+    tree: Option<Tree>,
+    /// Uploads that were sent, but whose result is not known yet.
+    unconfirmed: BTreeSet<String>,
+}
+
+struct Tree {
     started: Instant,
-    operation: &'static str,
-    path: String,
-    size: Option<u64>,
-    bytes: u64,
-    tree: Option<Instant>,
     files: u64,
-    total: u64,
-    pub(super) awaiting_publication: bool,
+    /// Including those of unfinished files.
+    bytes: u64,
+}
+
+/// One file of a copy.
+pub(super) struct Transfer<'a> {
+    progress: &'a Progress,
+    operation: &'static str,
+    path: &'a str,
+    size: Option<u64>,
+    started: Instant,
+    bytes: u64,
 }
 
 impl Progress {
     pub(super) fn new(quiet: bool) -> Self {
         Self {
             enabled: !quiet && io::stderr().is_terminal(),
-            last_draw: None,
+            state: RefCell::default(),
+        }
+    }
+
+    pub(super) fn start_tree(&self) {
+        self.state.borrow_mut().tree = Some(Tree {
             started: Instant::now(),
-            operation: "",
-            path: String::new(),
-            size: None,
-            bytes: 0,
-            tree: None,
             files: 0,
-            total: 0,
-            awaiting_publication: false,
-        }
+            bytes: 0,
+        });
     }
 
-    pub(super) fn start_tree(&mut self) {
-        self.tree = Some(Instant::now());
+    pub(super) fn start<'a>(
+        &'a self,
+        operation: &'static str,
+        path: &'a str,
+        size: Option<u64>,
+    ) -> Transfer<'a> {
+        let mut transfer = Transfer {
+            progress: self,
+            operation,
+            path,
+            size,
+            started: Instant::now(),
+            bytes: 0,
+        };
+        transfer.advance(0);
+        transfer
     }
 
-    pub(super) fn start(&mut self, operation: &'static str, path: &str, size: Option<u64>) {
-        self.operation = operation;
-        path.clone_into(&mut self.path);
-        self.size = size;
-        self.bytes = 0;
-        self.started = Instant::now();
-        self.advance(0);
+    #[cfg(test)]
+    pub(super) fn unconfirmed(&self) -> Vec<String> {
+        self.state.borrow().unconfirmed.iter().cloned().collect()
     }
 
-    pub(super) fn advance(&mut self, bytes: usize) {
-        if !self.enabled {
-            return;
-        }
-        self.bytes += bytes as u64;
-        if self.last_draw.is_some_and(|last| last.elapsed() < INTERVAL) {
-            return;
-        }
-        self.last_draw = Some(Instant::now());
-        let mut out = io::stderr().lock();
-        let _ = write!(out, "\r\x1b[2K{} ", self.operation);
-        stats(&mut out, self.bytes, self.started, self.size);
-    }
-
-    pub(super) fn clear(&mut self) {
-        if self.last_draw.take().is_some() {
+    /// Before anything else is written to the terminal.
+    pub(super) fn clear(&self) {
+        if self.state.borrow_mut().last_draw.take().is_some() {
             let _ = write!(io::stderr(), "\r\x1b[2K");
         }
     }
 
-    pub(super) fn cancelled(&mut self) {
+    pub(super) fn cancelled(&self) {
         self.clear();
-        if self.awaiting_publication {
+        let unconfirmed = &self.state.borrow().unconfirmed;
+        for path in unconfirmed {
             notice(format_args!(
-                "cancelled; upload outcome unknown for {:?}; check the destination before retrying",
-                self.path
+                "cancelled; upload outcome unknown for {path:?}; check the destination before \
+                 retrying"
             ));
-        } else {
+        }
+        if unconfirmed.is_empty() {
             notice(format_args!("copy cancelled"));
         }
     }
 
-    pub(super) fn file_done(&mut self) {
-        if !self.enabled {
+    /// The whole copy succeeded.
+    pub(super) fn done(&self) {
+        self.clear();
+        if let Some(tree) = &self.state.borrow().tree
+            && self.enabled
+        {
+            let mut out = io::stderr().lock();
+            let _ = write!(out, "tree complete: {} files, ", tree.files);
+            stats(&mut out, tree.bytes, tree.started, None);
+            let _ = writeln!(out);
+        }
+    }
+}
+
+impl Transfer<'_> {
+    pub(super) fn advance(&mut self, bytes: usize) {
+        if !self.progress.enabled {
             return;
         }
-        self.clear();
-        self.files += 1;
-        self.total += self.bytes;
+        self.bytes += bytes as u64;
+        let mut state = self.progress.state.borrow_mut();
+        if let Some(tree) = &mut state.tree {
+            tree.bytes += bytes as u64;
+        }
+        if state
+            .last_draw
+            .is_some_and(|last| last.elapsed() < INTERVAL)
+        {
+            return;
+        }
+        state.last_draw = Some(Instant::now());
+        let mut out = io::stderr().lock();
+        let _ = write!(out, "\r\x1b[2K{} ", self.operation);
+        match &state.tree {
+            Some(tree) => {
+                let _ = write!(out, "{} files done, ", tree.files);
+                stats(&mut out, tree.bytes, tree.started, None);
+            }
+            None => stats(&mut out, self.bytes, self.started, self.size),
+        }
+    }
+
+    /// Everything was sent, so the server may publish the file even if we never
+    /// hear of it.
+    pub(super) fn unconfirmed(&self) {
+        let mut state = self.progress.state.borrow_mut();
+        state.unconfirmed.insert(self.path.to_owned());
+    }
+
+    pub(super) fn confirmed(&self) {
+        self.progress
+            .state
+            .borrow_mut()
+            .unconfirmed
+            .remove(self.path);
+    }
+
+    pub(super) fn done(self) {
+        if !self.progress.enabled {
+            return;
+        }
+        self.progress.clear();
+        if let Some(tree) = &mut self.progress.state.borrow_mut().tree {
+            tree.files += 1;
+        }
         let mut out = io::stderr().lock();
         let _ = write!(out, "{} {:?} complete: ", self.operation, self.path);
         stats(&mut out, self.bytes, self.started, self.size);
         let _ = writeln!(out);
-    }
-
-    pub(super) fn done(&mut self) {
-        if let Some(started) = self.tree {
-            if self.enabled {
-                let mut out = io::stderr().lock();
-                let _ = write!(out, "tree complete: {} files, ", self.files);
-                stats(&mut out, self.total, started, None);
-                let _ = writeln!(out);
-            }
-        } else {
-            self.file_done();
-        }
     }
 }
 

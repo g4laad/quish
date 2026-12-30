@@ -17,16 +17,18 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use quish_proto::{ChannelMessage, ChannelOpen, DirEntry, EntryKind, FileError, FrameDecoder};
 
 use crate::{
     mux,
     signals::{Ended, interruptible},
+    terminal,
 };
-use quish_client::{ChannelWriter, Connection};
+use quish_client::{Channel, ChannelWriter, Connection, NoRoom};
 
 mod progress;
-use progress::Progress;
+use progress::{Progress, Transfer};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct CpArgs {
@@ -229,8 +231,8 @@ fn resolve_cp_target(
 /// (before any network I/O), then copies a file or a tree either way.
 /// Returns the process exit code: 0, 1 for a failed copy, or that of a signal.
 pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
-    let mut progress = Progress::new(args.quiet);
-    let result = copy(args, &mut progress).await;
+    let progress = Progress::new(args.quiet);
+    let result = copy(args, &progress).await;
     if let Err(error) = &result
         && let Some(ended) = error.downcast_ref::<Ended>()
     {
@@ -244,7 +246,7 @@ pub(crate) async fn run_cp(args: CpArgs) -> Result<i32> {
     result
 }
 
-async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
+async fn copy(args: CpArgs, progress: &Progress) -> Result<i32> {
     let src = parse_cp_spec(&args.src)?;
     let dst = parse_cp_spec(&args.dst)?;
     let cfg = spawn_blocking(crate::config::load).await??;
@@ -286,9 +288,10 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
                 interruptible(async {
                     if !is_tree {
                         let code =
-                            download_one(conn, &remote, &final_path, PRIVATE, progress).await?;
+                            download_one(conn, &remote, &final_path, PRIVATE, progress, false)
+                                .await?;
                         if code != quish_proto::IS_DIRECTORY {
-                            return Ok(report(conn, Operation::Download, &remote, code));
+                            return Ok(report(conn, progress, Operation::Download, &remote, code));
                         }
                     }
                     progress.start_tree();
@@ -330,7 +333,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
                     progress.start_tree();
                     interruptible(upload_tree(conn, local, &remote, root_mode, progress)).await
                 } else {
-                    interruptible(upload_one(conn, local, &remote, progress)).await
+                    interruptible(upload_one(conn, local, &remote, progress, false)).await
                 }
             })
             .await
@@ -338,66 +341,111 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
     }
 }
 
+/// Files, directories and listings of one copy that are under way at a time. The
+/// server allows twice as many channels.
+const PARALLEL: usize = 8;
+
+/// Copy a tree, several entries at a time. `operate` copies one entry and returns
+/// what is in it, last name first, or `None` after it has reported a failure. So
+/// entries start in name order, and never before their directory exists.
+///
+/// After a failure nothing new starts, but what is under way may finish: nobody
+/// could tell what became of an upload that is cut off near its end.
+async fn copy_tree<E>(
+    root: E,
+    progress: &Progress,
+    operate: impl AsyncFn(&E, bool) -> Result<Option<Vec<E>>>,
+) -> Result<i32> {
+    let operate = &operate;
+    let mut pending = vec![root];
+    let mut running = FuturesUnordered::new();
+    let mut result = Ok(0);
+    let mut room = true;
+    loop {
+        while room
+            && matches!(result, Ok(0))
+            && running.len() < PARALLEL
+            && let Some(entry) = pending.pop()
+        {
+            // One at a time must always work.
+            let extra = !running.is_empty();
+            running.push(async move { (operate(&entry, extra).await, entry) });
+        }
+        let Some((outcome, entry)) = running.next().await else {
+            return result;
+        };
+        match outcome {
+            Ok(Some(entries)) => {
+                pending.extend(entries);
+                room = true;
+            }
+            Ok(None) => result = result.and(Ok(1)),
+            Err(error) if error.is::<NoRoom>() => {
+                pending.push(entry);
+                room = running.is_empty();
+            }
+            Err(error) if result.is_err() => {
+                progress.clear();
+                let error = terminal::printable(&format!("{error:#}"));
+                terminal::notice(format_args!("{error}"));
+            }
+            Err(error) => result = Err(error),
+        }
+    }
+}
+
+async fn open(conn: &impl Connection, open: &ChannelOpen, extra: bool) -> Result<Channel> {
+    if extra {
+        conn.open_extra(open).await
+    } else {
+        conn.open_channel(open).await
+    }
+}
+
+/// Something to upload, by its path below the root of the copy.
 struct Entry {
     path: PathBuf,
     dir_mode: Option<u32>,
 }
 
-// Hand off a sorted directory at a time, not one blocking task per file.
-// Dropping the walk discards pending siblings and schedules no more reads.
-struct Walk {
-    root: PathBuf,
-    pending: Vec<Entry>,
-}
-
-impl Walk {
-    async fn new(root: PathBuf) -> Result<Self> {
-        let mut walk = Self {
-            root,
-            pending: Vec::new(),
-        };
-        walk.descend(PathBuf::new()).await?;
-        Ok(walk)
-    }
-
-    async fn descend(&mut self, rel: PathBuf) -> Result<()> {
-        let dir = self.root.join(&rel);
-        let mut pending = std::mem::take(&mut self.pending);
-        self.pending = spawn_blocking(move || -> Result<_> {
-            let start = pending.len();
-            let context = || format!("reading local directory {dir:?}");
-            for entry in std::fs::read_dir(&dir).with_context(context)? {
-                let entry = entry.with_context(context)?;
-                let ty = entry
-                    .file_type()
-                    .with_context(|| format!("file type of {:?}", entry.path()))?;
-                let dir_mode = if ty.is_dir() {
-                    Some(
-                        entry
-                            .metadata()
-                            .with_context(|| format!("metadata of {:?}", entry.path()))?
-                            .permissions()
-                            .mode()
-                            & 0o777,
-                    )
-                } else if ty.is_file() {
-                    None
-                } else {
-                    eprintln!("quish: skipping non-regular entry {:?}", entry.path());
-                    continue;
-                };
-                let name = entry.file_name();
-                let mut path = PathBuf::with_capacity(rel.as_os_str().len() + 1 + name.len());
-                path.push(&rel);
-                path.push(name);
-                pending.push(Entry { path, dir_mode });
-            }
-            pending[start..].sort_unstable_by(|a, b| b.path.as_os_str().cmp(a.path.as_os_str()));
-            Ok(pending)
-        })
-        .await??;
-        Ok(())
-    }
+/// The files and directories in the local directory `root/rel`, last name first.
+/// Reads all of it in one blocking task, not one for each file.
+async fn local_entries(root: &Path, rel: &Path) -> Result<Vec<Entry>> {
+    let dir = root.join(rel);
+    let rel = rel.to_owned();
+    spawn_blocking(move || {
+        let mut entries = Vec::new();
+        let context = || format!("reading local directory {dir:?}");
+        for entry in std::fs::read_dir(&dir).with_context(context)? {
+            let entry = entry.with_context(context)?;
+            let ty = entry
+                .file_type()
+                .with_context(|| format!("file type of {:?}", entry.path()))?;
+            let dir_mode = if ty.is_dir() {
+                Some(
+                    entry
+                        .metadata()
+                        .with_context(|| format!("metadata of {:?}", entry.path()))?
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                )
+            } else if ty.is_file() {
+                None
+            } else {
+                eprintln!("quish: skipping non-regular entry {:?}", entry.path());
+                continue;
+            };
+            let name = entry.file_name();
+            let mut path = PathBuf::with_capacity(rel.as_os_str().len() + 1 + name.len());
+            path.push(&rel);
+            path.push(name);
+            entries.push(Entry { path, dir_mode });
+        }
+        entries.sort_unstable_by(|a, b| b.path.as_os_str().cmp(a.path.as_os_str()));
+        Ok(entries)
+    })
+    .await?
 }
 
 /// Mode of a single downloaded file, whose own mode we don't know.
@@ -449,12 +497,16 @@ fn check_listing(parent: &str, listing: Vec<DirEntry>) -> Result<(u32, Vec<Remot
     Ok((root.mode & 0o777, entries))
 }
 
-async fn list_dir(conn: &impl Connection, remote: &str) -> Result<(i32, Vec<DirEntry>)> {
-    let open = ChannelOpen::ListDir {
+async fn list_dir(
+    conn: &impl Connection,
+    remote: &str,
+    extra: bool,
+) -> Result<(i32, Vec<DirEntry>)> {
+    let request = ChannelOpen::ListDir {
         path: remote.to_string(),
     };
     let context = || format!("listing remote directory {remote:?}");
-    let (mut writer, mut reader) = conn.open_channel(&open).await.with_context(context)?;
+    let (mut writer, mut reader) = open(conn, &request, extra).await.with_context(context)?;
     writer.finish().await.with_context(context)?;
 
     let mut decoder = FrameDecoder::default();
@@ -507,20 +559,18 @@ fn create_local_dir(path: &Path, mode: u32, is_root: bool) -> Result<()> {
     }
 }
 
-/// Parents come before their contents, in name order. Like an upload, stop at
-/// the first failure and keep earlier files.
 async fn download_tree(
     conn: &impl Connection,
     remote_root: &str,
     local_root: &Path,
-    progress: &mut Progress,
+    progress: &Progress,
 ) -> Result<i32> {
-    let mut pending = vec![RemoteEntry {
+    let root = RemoteEntry {
         path: String::new(),
         is_dir: true,
         mode: 0,
-    }];
-    while let Some(entry) = pending.pop() {
+    };
+    copy_tree(root, progress, async |entry: &RemoteEntry, extra| {
         let is_root = entry.path.is_empty();
         let (remote, local) = if is_root {
             (remote_root.to_string(), local_root.to_owned())
@@ -531,26 +581,23 @@ async fn download_tree(
             )
         };
         if !entry.is_dir {
-            let code = download_one(conn, &remote, &local, entry.mode, progress).await?;
-            if code != 0 {
-                return Ok(report(conn, Operation::Download, &remote, code));
-            }
-            progress.file_done();
-            continue;
+            let code = download_one(conn, &remote, &local, entry.mode, progress, extra).await?;
+            let code = report(conn, progress, Operation::Download, &remote, code);
+            return Ok((code == 0).then(Vec::new));
         }
         // List first: a missing or unreadable source must leave nothing behind.
-        let (code, listing) = list_dir(conn, &remote).await?;
+        let (code, listing) = list_dir(conn, &remote, extra).await?;
         if code == quish_proto::NOT_DIRECTORY {
             bail!("remote {remote:?} is not a directory; cannot copy it to {local:?} as one");
         }
-        if code != 0 {
-            return Ok(report(conn, Operation::List, &remote, code));
+        if report(conn, progress, Operation::List, &remote, code) != 0 {
+            return Ok(None);
         }
         let (mode, entries) = check_listing(&entry.path, listing)?;
         spawn_blocking(move || create_local_dir(&local, mode, is_root)).await??;
-        pending.extend(entries);
-    }
-    Ok(0)
+        Ok(Some(entries))
+    })
+    .await
 }
 
 /// Download `remote` to `final_path` without exposing partial contents. Returns
@@ -560,13 +607,13 @@ async fn download_one(
     remote: &str,
     final_path: &std::path::Path,
     mode: u32,
-    progress: &mut Progress,
+    progress: &Progress,
+    extra: bool,
 ) -> Result<i32> {
-    let open = ChannelOpen::ReadFile {
+    let request = ChannelOpen::ReadFile {
         path: remote.to_string(),
     };
-    let (mut writer, mut reader) = conn
-        .open_channel(&open)
+    let (mut writer, mut reader) = open(conn, &request, extra)
         .await
         .with_context(|| format!("opening remote download {remote:?}"))?;
     writer
@@ -574,12 +621,12 @@ async fn download_one(
         .await
         .with_context(|| format!("requesting download {remote:?}"))?;
 
-    progress.start("download", remote, None);
+    let mut transfer = progress.start("download", remote, None);
     let code = receive_download(
         async || {
             let message = reader.next().await?;
             if let Some(ChannelMessage::Data(data)) = &message {
-                progress.advance(data.len());
+                transfer.advance(data.len());
             }
             Ok(message)
         },
@@ -588,7 +635,9 @@ async fn download_one(
     )
     .await
     .with_context(|| format!("download of {remote:?} to local file {final_path:?}"))?;
-    progress.clear();
+    if code == 0 {
+        transfer.done();
+    }
     Ok(code)
 }
 
@@ -602,10 +651,17 @@ enum Operation {
 
 /// Explain a remote status, if it is a failure. Returns our own exit status: the
 /// remote number could look like that of a signal.
-fn report(conn: &impl Connection, operation: Operation, remote: &str, code: i32) -> i32 {
+fn report(
+    conn: &impl Connection,
+    progress: &Progress,
+    operation: Operation,
+    remote: &str,
+    code: i32,
+) -> i32 {
     if code == 0 {
         return 0;
     }
+    progress.clear();
     let what = match operation {
         Operation::Download => "download",
         Operation::Upload => "upload to",
@@ -771,8 +827,8 @@ async fn send_source(
     writer: &mut ChannelWriter,
     mut rx: mpsc::Receiver<Chunk>,
     source: JoinHandle<Result<u64>>,
+    transfer: &mut Transfer<'_>,
     remote: &str,
-    progress: &mut Progress,
 ) -> Result<Result<()>> {
     while let Some((frame, len)) = rx.recv().await {
         if let Err(error) = writer
@@ -782,7 +838,7 @@ async fn send_source(
         {
             return Ok(Err(error));
         }
-        progress.advance(len);
+        transfer.advance(len);
     }
     let bytes = source.await??;
     Ok(writer
@@ -797,24 +853,24 @@ async fn upload_one(
     conn: &impl Connection,
     local: PathBuf,
     remote: &str,
-    progress: &mut Progress,
+    progress: &Progress,
+    extra: bool,
 ) -> Result<i32> {
     let (file, meta, local) = spawn_blocking(move || -> Result<_> {
         let (file, meta) = open_source(&local)?;
         Ok((file, meta, local))
     })
     .await??;
-    let open = ChannelOpen::WriteFile {
+    let request = ChannelOpen::WriteFile {
         path: remote.to_string(),
         mode: meta.permissions().mode() & 0o777,
     };
-    let (mut writer, mut reader) = conn
-        .open_channel(&open)
+    let (mut writer, mut reader) = open(conn, &request, extra)
         .await
         .with_context(|| format!("opening remote upload {remote:?}"))?;
 
     let (tx, rx) = mpsc::channel(2);
-    progress.start("upload", remote, Some(meta.len()));
+    let mut transfer = progress.start("upload", remote, Some(meta.len()));
     let source = spawn_blocking(move || read_source(file, &local, &tx));
     let refused = || {
         format!(
@@ -830,21 +886,19 @@ async fn upload_one(
         biased;
         result = &mut response => return match result {
             Ok(0) => bail!("upload status before request FIN"),
-            Ok(code) => {
-                progress.clear();
-                Ok(report(conn, Operation::Upload, remote, code))
-            }
+            Ok(code) => Ok(report(conn, progress, Operation::Upload, remote, code)),
             Err(error) if error.is::<crate::NoStatus>() => Err(error.context(refused())),
             Err(error) => Err(error),
         },
-        result = send_source(&mut writer, rx, source, remote, progress) => result?,
+        result = send_source(&mut writer, rx, source, &mut transfer, remote) => result?,
     };
     // Once FIN is attempted the server may publish even if its reply is lost.
     let unknown =
         || format!("upload outcome unknown for {remote:?}; check the destination before retrying");
+    let sent_all = sent.is_ok();
     let sent = match sent {
         Ok(()) => {
-            progress.awaiting_publication = true;
+            transfer.unconfirmed();
             writer.finish().await.with_context(unknown)
         }
         Err(error) => Err(error),
@@ -855,10 +909,10 @@ async fn upload_one(
     // A refusal also stops the upload, and we may notice that first.
     let reply = match response.await {
         Err(error) if error.is::<quish_client::LoginExpired>() => {
-            progress.awaiting_publication = false;
+            transfer.confirmed();
             return Err(error);
         }
-        Err(error) if !progress.awaiting_publication && error.is::<crate::NoStatus>() => {
+        Err(error) if !sent_all && error.is::<crate::NoStatus>() => {
             return Err(error.context(refused()));
         }
         reply => reply,
@@ -867,63 +921,57 @@ async fn upload_one(
         sent?;
     }
     let code = reply.with_context(unknown)?;
-    progress.awaiting_publication = false;
-    progress.clear();
-    Ok(report(conn, Operation::Upload, remote, code))
+    transfer.confirmed();
+    if code == 0 {
+        transfer.done();
+    }
+    Ok(report(conn, progress, Operation::Upload, remote, code))
 }
 
 /// Create the single remote directory `remote`; the client creates parents
 /// first, so this never needs `mkdir -p`. The owner always gets full access:
 /// a copy of a read-only directory must still accept its own entries.
-async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32) -> Result<i32> {
-    let open = ChannelOpen::MkDir {
+async fn mkdir_one(conn: &impl Connection, remote: &str, mode: u32, extra: bool) -> Result<i32> {
+    let request = ChannelOpen::MkDir {
         path: remote.to_string(),
         mode: mode | 0o700,
     };
     let context = || format!("remote mkdir {remote:?}");
-    let (mut writer, mut reader) = conn.open_channel(&open).await.with_context(context)?;
+    let (mut writer, mut reader) = open(conn, &request, extra).await.with_context(context)?;
     writer.finish().await.with_context(context)?;
 
     receive_transfer(async || reader.next().await, no_data)
         .await
         .with_context(context)
-        .map(|code| report(conn, Operation::CreateDirectory, remote, code))
 }
-
-/// A later traversal failure does not roll back earlier files.
 async fn upload_tree(
     conn: &impl Connection,
     local_root: PathBuf,
     remote_root: &str,
     root_mode: u32,
-    progress: &mut Progress,
+    progress: &Progress,
 ) -> Result<i32> {
-    let code = mkdir_one(conn, remote_root, root_mode).await?;
-    if code != 0 {
-        return Ok(code);
-    }
-    let mut walk = Walk::new(local_root).await?;
-    while let Some(entry) = walk.pending.pop() {
-        let rel = wire_path(&entry.path)?;
-        let remote = format!("{remote_root}/{rel}");
-        let code = if let Some(mode) = entry.dir_mode {
-            let code = mkdir_one(conn, &remote, mode).await?;
-            if code == 0 {
-                walk.descend(entry.path).await?;
-            }
-            code
-        } else {
-            let code = upload_one(conn, walk.root.join(entry.path), &remote, progress).await?;
-            if code == 0 {
-                progress.file_done();
-            }
-            code
+    let root = Entry {
+        path: PathBuf::new(),
+        dir_mode: Some(root_mode),
+    };
+    copy_tree(root, progress, async |entry: &Entry, extra| {
+        let remote = match wire_path(&entry.path)? {
+            "" => remote_root.to_string(),
+            rel => format!("{remote_root}/{rel}"),
         };
-        if code != 0 {
-            return Ok(code);
+        let Some(mode) = entry.dir_mode else {
+            let local = local_root.join(&entry.path);
+            let code = upload_one(conn, local, &remote, progress, extra).await?;
+            return Ok((code == 0).then(Vec::new));
+        };
+        let code = mkdir_one(conn, &remote, mode, extra).await?;
+        if report(conn, progress, Operation::CreateDirectory, &remote, code) != 0 {
+            return Ok(None);
         }
-    }
-    Ok(0)
+        local_entries(&local_root, &entry.path).await.map(Some)
+    })
+    .await
 }
 
 /// Upload and mkdir replies are status-only.
@@ -951,8 +999,8 @@ async fn receive_transfer(
 pub(crate) async fn upload_large(conn: &impl Connection) -> Result<i32> {
     let source = tempfile::NamedTempFile::new()?;
     source.as_file().set_len(64 * 1024 * 1024)?;
-    let mut progress = Progress::new(true);
-    upload_one(conn, source.path().into(), "dst", &mut progress).await
+    let progress = Progress::new(true);
+    upload_one(conn, source.path().into(), "dst", &progress, false).await
 }
 
 #[cfg(test)]
@@ -1212,14 +1260,14 @@ mod tests {
             CpSpec::Local(invalid.into())
         );
         assert!(parse_cp_spec(OsStr::from_bytes(b"host:bad\xff")).is_err());
-        let mut walk = Walk::new(dir.path().into()).await.unwrap();
-        let first = walk.pending.pop().unwrap();
+        let mut entries = local_entries(dir.path(), Path::new("")).await.unwrap();
+        let first = entries.pop().unwrap();
         assert_eq!(wire_path(&first.path).unwrap(), literal);
         assert_eq!(
-            std::fs::read(walk.root.join(first.path)).unwrap(),
+            std::fs::read(dir.path().join(first.path)).unwrap(),
             b"literal"
         );
-        let second = walk.pending.pop().unwrap();
+        let second = entries.pop().unwrap();
         assert!(
             wire_path(&second.path)
                 .unwrap_err()
@@ -1227,42 +1275,110 @@ mod tests {
                 .contains("UTF-8")
         );
         assert_eq!(
-            std::fs::read(walk.root.join(second.path)).unwrap(),
+            std::fs::read(dir.path().join(second.path)).unwrap(),
             b"native"
         );
     }
 
+    /// A tree in which each path is a directory if others start with it.
+    async fn run_tree(
+        paths: &[&'static str],
+        operate: impl AsyncFn(&str, bool) -> Result<bool>,
+    ) -> Result<i32> {
+        let progress = Progress::new(true);
+        copy_tree("", &progress, async |entry: &&'static str, extra| {
+            if !operate(entry, extra).await? {
+                return Ok(None);
+            }
+            let is_child = |path: &&&'static str| {
+                !path.is_empty() && path.rsplit_once('/').map_or("", |(dir, _)| dir) == *entry
+            };
+            Ok(Some(paths.iter().rev().filter(is_child).copied().collect()))
+        })
+        .await
+    }
+
+    const TREE: [&str; 13] = [
+        "a", "b", "b/a", "b/b", "b/b/a", "c", "d", "e", "f", "g", "h", "i", "j",
+    ];
+
     #[tokio::test]
-    async fn walk_is_sorted_parent_first_and_reads_subdirectories_on_demand() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut deep = dir.path().join("a");
-        for _ in 0..64 {
-            deep.push("d");
+    async fn entries_start_in_order_after_their_directory_and_at_most_eight_at_once() {
+        use std::cell::{Cell, RefCell};
+        let started = RefCell::new(Vec::new());
+        let finished = RefCell::new(Vec::new());
+        let (running, most) = (Cell::new(0), Cell::new(0));
+        let code = run_tree(&TREE, async |path, extra| {
+            assert!(!extra || !path.is_empty());
+            if let Some((dir, _)) = path.rsplit_once('/') {
+                assert!(finished.borrow().iter().any(|done| done == dir), "{path}");
+            }
+            started.borrow_mut().push(path.to_owned());
+            running.set(running.get() + 1);
+            most.set(most.get().max(running.get()));
+            for _ in 0..path.len() * 3 {
+                tokio::task::yield_now().await;
+            }
+            running.set(running.get() - 1);
+            finished.borrow_mut().push(path.to_owned());
+            Ok(true)
+        })
+        .await;
+        assert_eq!(code.unwrap(), 0);
+        assert_eq!(most.get(), PARALLEL);
+        let started = started.into_inner();
+        assert_eq!(started.len(), TREE.len() + 1);
+        assert_eq!(started[..9], ["", "a", "b", "c", "d", "e", "f", "g", "h"]);
+    }
+
+    #[tokio::test]
+    async fn after_a_failure_nothing_starts_but_the_rest_finishes() {
+        use std::cell::Cell;
+        for failure in [Ok(false), Err("broken")] {
+            let (started, finished) = (Cell::new(0), Cell::new(0));
+            let result = run_tree(&TREE, async |path, _| {
+                started.set(started.get() + 1);
+                if path == "c" {
+                    return failure.map_err(anyhow::Error::msg);
+                }
+                for _ in 0..if path.is_empty() { 0 } else { 50 } {
+                    tokio::task::yield_now().await;
+                }
+                finished.set(finished.get() + 1);
+                Ok(true)
+            })
+            .await;
+            assert_eq!(started.get(), 9);
+            assert_eq!(finished.get(), 8);
+            match failure {
+                Ok(_) => assert_eq!(result.unwrap(), 1),
+                Err(text) => assert_eq!(result.unwrap_err().to_string(), text),
+            }
         }
-        std::fs::create_dir_all(&deep).unwrap();
-        for i in (0..256).rev() {
-            std::fs::write(dir.path().join(format!("b{i:03}")), []).unwrap();
+    }
+
+    #[tokio::test]
+    async fn entries_without_room_wait_and_run_later() {
+        use std::cell::{Cell, RefCell};
+        for limit in 1..4 {
+            let running = Cell::new(0);
+            let done = RefCell::new(Vec::new());
+            let run = run_tree(&TREE, async |path, extra| {
+                if extra && running.get() >= limit {
+                    return Err(anyhow::anyhow!("lease busy").context(NoRoom));
+                }
+                running.set(running.get() + 1);
+                tokio::task::yield_now().await;
+                running.set(running.get() - 1);
+                done.borrow_mut().push(path.to_owned());
+                Ok(true)
+            });
+            let run = tokio::time::timeout(std::time::Duration::from_secs(5), run);
+            assert_eq!(run.await.expect("stuck").unwrap(), 0);
+            let mut done = done.into_inner();
+            done.sort();
+            assert_eq!(done[1..], TREE);
         }
-        let mut walk = Walk::new(dir.path().into()).await.unwrap();
-        std::fs::write(deep.join("late"), []).unwrap();
-        let mut expected = PathBuf::from("a");
-        for _ in 0..65 {
-            let entry = walk.pending.pop().unwrap();
-            assert_eq!(entry.path, expected);
-            assert!(entry.dir_mode.is_some());
-            walk.descend(entry.path).await.unwrap();
-            expected.push("d");
-        }
-        assert_eq!(
-            walk.root.join(walk.pending.pop().unwrap().path),
-            deep.join("late")
-        );
-        for i in 0..256 {
-            let entry = walk.pending.pop().unwrap();
-            assert_eq!(entry.path, PathBuf::from(format!("b{i:03}")));
-            assert!(entry.dir_mode.is_none());
-        }
-        assert!(walk.pending.is_empty());
     }
 
     /// Following one could upload files from outside the chosen folder, or
@@ -1284,13 +1400,13 @@ mod tests {
             symlink("missing", parent.join("dangling")).unwrap();
         }
 
-        let mut walk = Walk::new(dir.path().into()).await.unwrap();
+        let mut pending = local_entries(dir.path(), Path::new("")).await.unwrap();
         let mut found = Vec::new();
-        while let Some(entry) = walk.pending.pop() {
-            found.push(entry.path.clone());
+        while let Some(entry) = pending.pop() {
             if entry.dir_mode.is_some() {
-                walk.descend(entry.path).await.unwrap();
+                pending.extend(local_entries(dir.path(), &entry.path).await.unwrap());
             }
+            found.push(entry.path);
         }
         assert_eq!(found, ["real", "sub", "sub/real"].map(PathBuf::from));
     }
@@ -1353,7 +1469,7 @@ mod tests {
     }
 
     async fn download(server: &Tree, dst: &Path) -> Result<i32> {
-        download_tree(server, "src", dst, &mut Progress::new(true)).await
+        download_tree(server, "src", dst, &Progress::new(true)).await
     }
 
     #[tokio::test]
@@ -1547,8 +1663,10 @@ mod tests {
             ("src/c", b"c".to_vec()),
         ]);
         assert_eq!(download(&server, &dst).await.unwrap(), 1);
+        // The others were under way already.
         assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"a");
-        assert_eq!(dst.read_dir().unwrap().count(), 1);
+        assert_eq!(std::fs::read(dst.join("c")).unwrap(), b"c");
+        assert_eq!(dst.read_dir().unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -1598,8 +1716,8 @@ mod tests {
             opened: Default::default(),
             admission: Admission::new(deadline, deadline),
         };
-        let mut progress = Progress::new(true);
-        let result = upload_tree(&server, dir.path().into(), "dst", 0o555, &mut progress).await;
+        let progress = Progress::new(true);
+        let result = upload_tree(&server, dir.path().into(), "dst", 0o555, &progress).await;
         chmod(&sub, 0o755);
         assert_eq!(result.unwrap(), 0);
         let directory = |path: &str| ChannelOpen::MkDir {
@@ -1617,6 +1735,62 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Ctrl-C must name every upload that the server may still publish.
+    #[tokio::test]
+    async fn interrupted_uploads_without_a_result_are_all_remembered() {
+        /// Creates directories, but never answers an upload.
+        struct Silent(quish_client::Admission);
+        impl Connection for Silent {
+            async fn open_channel(&self, open: &ChannelOpen) -> Result<Channel> {
+                let answers = matches!(open, ChannelOpen::MkDir { .. });
+                let (client, server) = tokio::net::UnixStream::pair()?;
+                tokio::spawn(async move {
+                    let (mut writer, mut reader) = quish_client::local::channel(server);
+                    while reader.next().await?.is_some() {}
+                    if !answers {
+                        std::future::pending::<()>().await;
+                    }
+                    writer.send(&ChannelMessage::ExitStatus(0)).await?;
+                    writer.finish().await
+                });
+                Ok(quish_client::local::channel(client))
+            }
+            async fn closed(&self) {
+                std::future::pending().await
+            }
+            fn admission(&self) -> &quish_client::Admission {
+                &self.0
+            }
+            fn capabilities(&self) -> quish_proto::Capabilities {
+                Default::default()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..PARALLEL + 2 {
+            std::fs::write(dir.path().join(i.to_string()), b"data").unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let server = Silent(quish_client::Admission::new(deadline, deadline));
+        let progress = Progress::new(true);
+        {
+            let upload = upload_tree(&server, dir.path().into(), "dst", 0o700, &progress);
+            tokio::pin!(upload);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while progress.unconfirmed().len() < PARALLEL {
+                    tokio::select! {
+                        result = &mut upload => panic!("ended without results: {result:?}"),
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let expected: Vec<_> = (0..PARALLEL).map(|i| format!("dst/{i}")).collect();
+        assert_eq!(progress.unconfirmed(), expected);
     }
 
     #[test]

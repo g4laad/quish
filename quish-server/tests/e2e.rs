@@ -741,6 +741,49 @@ fn cp_downloads_directory_recursively() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Many small files next to a large one, and a failure among them.
+#[test]
+#[ignore]
+fn cp_copies_many_files_at_once() {
+    let server = DevServer::start("testuser");
+    let port = server.addr.port().to_string();
+    let base = tempfile::tempdir().unwrap();
+    let path = |name: &str| base.path().join(name);
+    let remote = |name: &str| format!("testuser@{}:{}", server.addr.ip(), path(name).display());
+    let copy = |src: &str, dst: &str| {
+        run_client(&server, &["cp", "-P", &port, src, dst], Some("anything"))
+    };
+    std::fs::create_dir(path("src")).unwrap();
+    std::fs::create_dir(path("src/empty")).unwrap();
+    for i in 0..1000 {
+        std::fs::write(path("src").join(format!("f{i:04}")), i.to_string()).unwrap();
+    }
+    let large: Vec<u8> = (0..20_000_000u32).map(|i| (i / 7) as u8).collect();
+    std::fs::write(path("src/a-large"), &large).unwrap();
+    let out = copy(path("src").to_str().unwrap(), &remote("up"));
+    assert!(out.status.success(), "{out:?}");
+    let out = copy(&remote("up"), path("down").to_str().unwrap());
+    assert!(out.status.success(), "{out:?}");
+    for i in 0..1000 {
+        let copied = std::fs::read_to_string(path("down").join(format!("f{i:04}"))).unwrap();
+        assert_eq!(copied, i.to_string());
+    }
+    assert!(std::fs::read(path("down/a-large")).unwrap() == large);
+    assert_eq!(std::fs::read_dir(path("down")).unwrap().count(), 1002);
+
+    // A directory in the way of the third file.
+    std::fs::create_dir_all(path("bad/f0002")).unwrap();
+    let out = copy(path("src").to_str().unwrap(), &remote("bad"));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("f0002"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    // Those under way finished, whole, and the many others never started.
+    assert!(std::fs::read(path("bad/a-large")).unwrap() == large);
+    let copied = std::fs::read_dir(path("bad")).unwrap().count();
+    assert!(copied < 100, "{copied} files after a failure");
+}
+
 #[test]
 #[ignore]
 fn cp_rejects_two_remote_or_two_local() {
