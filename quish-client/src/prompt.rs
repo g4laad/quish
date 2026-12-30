@@ -15,6 +15,52 @@ use rustix::termios::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+/// Whose login a question is for. With a jump host there are two.
+#[derive(Default)]
+pub(crate) struct Asker {
+    host: Option<String>,
+    ignores_environment: bool,
+}
+
+impl Asker {
+    pub(crate) const ONLY: Self = Self {
+        host: None,
+        ignores_environment: false,
+    };
+
+    /// The environment variables are for the target. A password for it must never
+    /// reach the server in between.
+    pub(crate) fn jump_host(host: &str) -> Self {
+        Self {
+            host: Some(host.to_owned()),
+            ignores_environment: true,
+        }
+    }
+
+    pub(crate) fn through_jump(host: &str) -> Self {
+        Self {
+            host: Some(host.to_owned()),
+            ignores_environment: false,
+        }
+    }
+
+    /// An answer from an environment variable.
+    pub(crate) fn variable(&self, name: &str) -> Option<String> {
+        if self.ignores_environment {
+            return None;
+        }
+        std::env::var(name).ok()
+    }
+
+    /// Say which server a question is about, if that is not clear.
+    pub(crate) fn name(&self, question: &str) -> String {
+        match &self.host {
+            Some(host) => format!("{host}: {question}"),
+            None => question.to_owned(),
+        }
+    }
+}
+
 struct Terminal {
     tty: File,
     waiting: bool,

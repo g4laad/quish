@@ -7,7 +7,7 @@ use crate::ipc::Request;
 use anyhow::Result;
 use quish_webtransport::SendStream;
 
-fn is_broken_pipe(error: &anyhow::Error) -> bool {
+pub(super) fn is_broken_pipe(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)

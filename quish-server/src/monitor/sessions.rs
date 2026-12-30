@@ -262,6 +262,7 @@ pub(crate) fn spawn_local(request: Request) -> Result<Spawned> {
                     spawn_transfer_write(&user, &path, mode)
                 }
                 Request::SpawnMkdir { path, mode, .. } => spawn_mkdir(&user, &path, mode),
+                Request::SpawnJump { host, port, .. } => spawn_jump(&user, &host, port),
                 _ => anyhow::bail!("not a spawn request"),
             }?;
             return Ok((child, fds, None));
@@ -333,6 +334,20 @@ pub(super) fn spawn_transfer_write(
         .context("spawn upload transfer session")?;
     let i = child.stdin.take().context("no stdin")?;
     Ok((child, vec![i.into()]))
+}
+
+/// Spawn a helper that carries packets to `host:port`.
+pub(super) fn spawn_jump(user: &User, host: &str, port: u16) -> Result<(Child, Vec<OwnedFd>)> {
+    let mut child = file_command(user)
+        .env(ipc::ENV_SESS_JUMP_HOST, host)
+        .env(ipc::ENV_SESS_JUMP_PORT, port.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("spawn jump session")?;
+    let i = child.stdin.take().context("no stdin")?;
+    let o = child.stdout.take().context("no stdout")?;
+    Ok((child, vec![i.into(), o.into()]))
 }
 
 /// `--internal-run-session` command for `user`, without a program.

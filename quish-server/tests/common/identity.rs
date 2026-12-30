@@ -5,10 +5,10 @@ use nix::sys::termios::{LocalFlags, Termios, tcgetattr};
 use quish_auth::pubkey::{Identity, KeyAlgorithm, generate_keypair};
 use std::os::fd::OwnedFd;
 
-const PASSPHRASE: &str = "open sesame";
+pub(super) const PASSPHRASE: &str = "open sesame";
 
 /// A client whose controlling terminal is a new PTY.
-struct Session {
+pub(super) struct Session {
     child: Child,
     keyboard: std::fs::File,
     screen: mpsc::Receiver<Vec<u8>>,
@@ -18,11 +18,11 @@ struct Session {
 }
 
 impl Session {
-    fn start(home: &Path, args: &[&str]) -> Self {
+    pub(super) fn start(home: &Path, args: &[&str]) -> Self {
         Self::start_with(home, args, |_| {})
     }
 
-    fn start_with(home: &Path, args: &[&str], change: impl Fn(&mut Command)) -> Self {
+    pub(super) fn start_with(home: &Path, args: &[&str], change: impl Fn(&mut Command)) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
         let original = tcgetattr(&pty.slave).unwrap();
         let mut cmd = without_terminal(home, &["--ctty"], args);
@@ -50,7 +50,7 @@ impl Session {
     }
 
     /// Wait for a question, then answer it.
-    fn reply(&mut self, question: &str, answer: &str) {
+    pub(super) fn reply(&mut self, question: &str, answer: &str) {
         while !self.seen.contains(question) {
             let chunk = self.screen.recv_timeout(Duration::from_secs(20));
             let chunk = chunk.unwrap_or_else(|_| panic!("no {question:?} in {:?}", self.seen));
@@ -65,7 +65,7 @@ impl Session {
     }
 
     /// The terminal must be as it was before, and show no further question.
-    fn finish(mut self) -> Output {
+    pub(super) fn finish(mut self) -> Output {
         let output = self.child.wait_with_output().unwrap();
         assert_eq!(tcgetattr(&self.tty).unwrap(), self.original);
         for chunk in self.screen.try_iter() {
@@ -77,7 +77,7 @@ impl Session {
 }
 
 /// `setsid` detaches the client from the terminal of whoever runs the tests.
-fn without_terminal(home: &Path, options: &[&str], args: &[&str]) -> Command {
+pub(super) fn without_terminal(home: &Path, options: &[&str], args: &[&str]) -> Command {
     let quish = client(home);
     let mut cmd = Command::new("setsid");
     cmd.args(options)
@@ -100,7 +100,7 @@ fn stderr(output: &Output) -> std::borrow::Cow<'_, str> {
 }
 
 /// Write an encrypted key to `path` and return its public line.
-fn encrypted_key(path: &Path, algorithm: KeyAlgorithm) -> String {
+pub(super) fn encrypted_key(path: &Path, algorithm: KeyAlgorithm) -> String {
     use std::os::unix::fs::OpenOptionsExt;
     let (pem, public) = generate_keypair("me", algorithm, Some(PASSPHRASE)).unwrap();
     let mut file = std::fs::File::options()
@@ -342,7 +342,7 @@ struct Agent {
 
 impl Agent {
     /// `askpass` decides about keys that need a confirmation.
-    fn start(home: &Path, askpass: &Path) -> Self {
+    pub(super) fn start(home: &Path, askpass: &Path) -> Self {
         let socket = home.join("agent");
         let child = Command::new("ssh-agent")
             .args(["-D", "-a"])

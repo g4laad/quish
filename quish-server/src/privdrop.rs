@@ -283,6 +283,11 @@ pub fn run_session_helper() -> Result<()> {
     if let Ok(path) = std::env::var(ipc::ENV_SESS_MKDIR_PATH) {
         return exit_with_reason(run_mkdir_helper(path));
     }
+    if let Ok(host) = std::env::var(ipc::ENV_SESS_JUMP_HOST) {
+        // Like the other forwards, this needs no usable login shell.
+        become_user()?;
+        return crate::jump::run_helper(&host);
+    }
     let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
     let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
     let user = ipc::env(ipc::ENV_SESS_USER)?;
@@ -401,18 +406,22 @@ fn file_error(error: &anyhow::Error) -> FileError {
         .unwrap_or(FileError::Other)
 }
 
-/// Become the authenticated user for a file operation, in their home directory.
-/// This must come before any access to the requested path, so that the kernel
-/// applies the user's permissions.
-fn become_file_user() -> Result<()> {
+/// Become the authenticated user, in their home directory.
+fn become_user() -> Result<()> {
     let uid = Uid::from_raw(ipc::env_u32(ipc::ENV_SESS_UID)?);
     let gid = Gid::from_raw(ipc::env_u32(ipc::ENV_SESS_GID)?);
+    drop_to_session(&ipc::env(ipc::ENV_SESS_USER)?, uid, gid)?;
+    let _ = chdir(ipc::env(ipc::ENV_SESS_HOME)?.as_str());
+    Ok(())
+}
+
+/// Like [`become_user`], for a file operation. This must come before any access to
+/// the requested path, so that the kernel applies the user's permissions.
+fn become_file_user() -> Result<()> {
+    become_user()?;
     let user = ipc::env(ipc::ENV_SESS_USER)?;
     let home = ipc::env(ipc::ENV_SESS_HOME)?;
     let shell = ipc::env(ipc::ENV_SESS_SHELL)?;
-
-    drop_to_session(&user, uid, gid)?;
-    let _ = chdir(home.as_str());
     ensure_shell_runs_commands(&user, &home, &shell).context(FileError::NoShell)
 }
 

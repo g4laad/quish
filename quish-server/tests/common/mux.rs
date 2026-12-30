@@ -3,6 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 
 #[path = "identity.rs"]
 mod identity;
+#[path = "jump.rs"]
+mod jump;
 #[path = "mux_descriptors.rs"]
 mod mux_descriptors;
 

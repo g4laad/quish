@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Target, connect, known_hosts::Host, mux, prompt};
+use crate::{Target, connect, jump::Tunnel, known_hosts::Host, mux, prompt};
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection};
 
 struct Transport {
@@ -51,17 +51,26 @@ async fn finish(connection: quish_webtransport::Connection, endpoint: &quinn::En
 }
 
 impl Driver {
+    /// Log in to `target`, through `tunnel` if there is one.
     pub(crate) async fn connect(
         target: &Target,
         credentials: mux::Credentials<'_>,
+        tunnel: Option<&Tunnel>,
     ) -> Result<(Self, Arc<Host>)> {
         let shared = matches!(credentials, mux::Credentials::Bootstrap(_));
         let host_key = socket_target(&target.host, target.port);
-        let addrs: Vec<_> = tokio::net::lookup_host(&host_key)
-            .await
-            .context("resolving host")?
-            .collect();
+        let addrs = match tunnel {
+            Some(tunnel) => tunnel.addresses().collect(),
+            None => {
+                let lookup = tokio::net::lookup_host(&host_key).await;
+                Vec::from_iter(lookup.context("resolving host")?)
+            }
+        };
         ensure!(!addrs.is_empty(), "no address for {host_key}");
+        let endpoint = |addr| match tunnel {
+            Some(tunnel) => Ok(tunnel.endpoint()),
+            None => connect::endpoint(addr),
+        };
         let url = session_url(&host_key, &target.path)?;
         let host = || Host::for_target(&host_key);
         let approve = async |host: &str, fp: &str| {
@@ -73,7 +82,8 @@ impl Driver {
             }
         };
         let name = target.host.as_str();
-        let (endpoint, addr, first) = reach(&addrs, name, host, connect::HANDSHAKE_TIMEOUT).await?;
+        let limit = connect::HANDSHAKE_TIMEOUT;
+        let (endpoint, addr, first) = reach(&addrs, name, endpoint, host, limit).await?;
         let (mut transport, mut host) = establish(&endpoint, addr, name, first, approve).await?;
         info!(%addr, "connected");
 
@@ -102,6 +112,7 @@ impl Driver {
             url,
             authorization,
             shared.then_some(target.user.as_str()),
+            credentials.asker(),
         )
         .await?;
         Ok((driver, host))
@@ -113,12 +124,13 @@ impl Driver {
         url: Url,
         authorization: HeaderValue,
         shared_user: Option<&str>,
+        asker: &prompt::Asker,
     ) -> Result<Self> {
         let connection = quish_webtransport::Connection::new(socket.transport.clone())
             .await
             .context("HTTP/3 handshake")?;
         let (session, earliest, deadline, capabilities) =
-            match login(&connection, host, &url, authorization, shared_user).await {
+            match login(&connection, host, &url, authorization, shared_user, asker).await {
                 Ok(login) => login,
                 Err(error) => {
                     finish(connection, &socket.endpoint).await;
@@ -188,6 +200,7 @@ const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 async fn reach(
     addrs: &[SocketAddr],
     name: &str,
+    endpoint: impl Fn(SocketAddr) -> Result<quinn::Endpoint>,
     host: impl Fn() -> Result<Host>,
     limit: Duration,
 ) -> Result<(quinn::Endpoint, SocketAddr, Handshake)> {
@@ -201,7 +214,7 @@ async fn reach(
         } else {
             (left / (others + 1)).min(ADDRESS_TIMEOUT)
         };
-        let endpoint = match connect::endpoint(addr) {
+        let endpoint = match endpoint(addr) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 failure = error;
@@ -278,7 +291,13 @@ async fn handshake(
         .await
         .unwrap_or(Err(quinn::ConnectionError::TimedOut))
         .inspect_err(|_| tracing::debug!(failure_category = "transport", "QUIC handshake failed"))
-        .with_context(|| format!("transport connection to {addr} failed"))?;
+        .with_context(|| {
+            if crate::jump::is_stand_in(addr) {
+                format!("transport connection to {name} through the jump host failed")
+            } else {
+                format!("transport connection to {addr} failed")
+            }
+        })?;
     if tracing::enabled!(tracing::Level::DEBUG) {
         // Snapshot Quinn before HTTP/3 starts. These are UDP payload counters,
         // including retransmissions, not a count of TLS message bytes.
@@ -304,6 +323,7 @@ async fn login(
     url: &Url,
     authorization: HeaderValue,
     shared_user: Option<&str>,
+    asker: &prompt::Asker,
 ) -> Result<(Session, Instant, Instant, Capabilities)> {
     let mut answer = None;
     for round in 0..=MAX_CHALLENGE_ROUNDS {
@@ -351,7 +371,7 @@ async fn login(
                     if shared_user.is_some() {
                         mux::challenge(prompt)
                     } else {
-                        read_prompt(prompt).await
+                        read_prompt(prompt, asker).await
                     }
                 };
                 answer = Some(build_challenge_answer(challenge, read).await?);
@@ -427,6 +447,9 @@ impl Connection for Direct {
             })?,
         };
         let mut writer = ChannelWriter::direct(send);
+        if matches!(open, ChannelOpen::Jump { .. }) {
+            writer.keep_queue_short();
+        }
         writer.send(open).await.context(OpenOutcomeUnknown)?;
         Ok((writer, ChannelReader::direct(recv, self.admission.clone())))
     }
@@ -511,11 +534,15 @@ async fn build_challenge_answer(
     sensitive(encoded?)
 }
 
-pub(crate) async fn read_prompt(prompt: &quish_proto::Prompt) -> Result<String> {
-    if let Ok(v) = std::env::var("QUISH_TOTP") {
-        return Ok(v);
+pub(crate) async fn read_prompt(
+    prompt: &quish_proto::Prompt,
+    asker: &prompt::Asker,
+) -> Result<String> {
+    if let Some(code) = asker.variable("QUISH_TOTP") {
+        return Ok(code);
     }
-    let mut answer = prompt::ask(&prompt.message, prompt.echo)
+    let question = asker.name(&prompt.message);
+    let mut answer = prompt::ask(&question, prompt.echo)
         .await
         .context("reading challenge response")?;
     Ok(std::mem::take(&mut answer))

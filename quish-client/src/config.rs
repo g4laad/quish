@@ -38,6 +38,8 @@ pub(crate) struct HostBlock {
     pub port: Option<u16>,
     pub user: Option<String>,
     pub path: Option<String>,
+    /// Another server to go through, as an alias or `[user@]host[:port][/path]`.
+    pub jump: Option<String>,
     pub identity: Option<String>,
     pub escape: Option<crate::escape::Escape>,
     #[serde(default)]

@@ -11,12 +11,13 @@
 
 mod exec;
 mod forward;
+mod jump;
 mod shell;
 mod transfer;
 
 use crate::ipc::Request;
 use crate::registered_fd::RegisteredFd;
-use crate::worker::MonitorClient;
+use crate::transport::Backend;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 pub(crate) use forward::ForwardManager;
@@ -43,14 +44,21 @@ fn spawn_arg_ok(len: usize) -> bool {
 
 /// Where sessions come from: the monitor, or this process in dev mode.
 struct Resources<'a> {
-    client: Option<&'a Arc<MonitorClient>>,
+    backend: &'a Backend,
     grant: crate::ipc::Grant,
 }
 
 impl Resources<'_> {
     async fn spawn<const N: usize>(&self, request: Request) -> Result<(Session, [OwnedFd; N])> {
-        if let Some(client) = self.client {
-            return client.spawn(request).await;
+        let jump_targets = match self.backend {
+            Backend::Privsep { client } => return client.spawn(request).await,
+            Backend::Dev { jump_targets, .. } => jump_targets,
+        };
+        // Otherwise the monitor checks this.
+        if let Request::SpawnJump { host, port, .. } = &request
+            && jump_targets.matching(host, *port).is_none()
+        {
+            anyhow::bail!(crate::worker::NotAllowed);
         }
         let (child, fds, output) = crate::monitor::spawn_local(request)?;
         let session = Session::local(child.id(), output);
@@ -69,18 +77,18 @@ fn expired(mut send: SendStream) -> Result<()> {
 
 pub(crate) async fn serve(
     stream: Stream,
-    backend: &crate::transport::Backend,
+    backend: &Backend,
     grant: crate::ipc::Grant,
     forwards: &ForwardManager,
     deadline: crate::transport::Deadline,
 ) -> Result<()> {
-    use crate::transport::{Admission, Backend};
+    use crate::transport::Admission;
     let conn_id = grant.conn_id;
     let client = match backend {
         Backend::Dev { .. } => None,
         Backend::Privsep { client } => Some(client),
     };
-    let resources = Resources { client, grant };
+    let resources = Resources { backend, grant };
     let Stream { send, recv, .. } = stream;
     let mut reader = FrameReader::new(recv);
 
@@ -111,6 +119,7 @@ pub(crate) async fn serve(
         ChannelOpen::ExecTerminal { command, term, .. } => command.len() + term.len(),
         ChannelOpen::Forward { host, .. } => host.len(),
         ChannelOpen::RemoteForwardListen { bind, .. } => bind.len(),
+        ChannelOpen::Jump { host, .. } => host.len(),
         ChannelOpen::RemoteForwardData { .. } => 0,
         ChannelOpen::ReadFile { path }
         | ChannelOpen::ListDir { path }
@@ -184,6 +193,9 @@ pub(crate) async fn serve(
             transfer::upload(resources, reader, path, mode).await
         }
         ChannelOpen::MkDir { path, mode } => transfer::mkdir(resources, reader, path, mode).await,
+        ChannelOpen::Jump { host, port } => {
+            jump::run(resources, &mut send, reader, host, port).await
+        }
     };
     let code = match code {
         Err(err) if err.is::<crate::worker::Expired>() => return expired(send),

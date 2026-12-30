@@ -52,13 +52,14 @@ A server lists its optional features in the answer to a successful login, never 
 refusal:
 
 ```http
-quish-capabilities: exec-terminal,copy-errors
+quish-capabilities: exec-terminal,copy-errors,jump
 ```
 
 | Name | Since | Meaning |
 | --- | --- | --- |
 | `exec-terminal` | 0.5.0 | Commands can have a terminal (`-t`) |
 | `copy-errors` | 0.6.0 | A failed file operation ends with a number that says why |
+| `jump` | 0.6.0 | The server can be a [jump host](#jump-hosts). Whether its settings allow it is a separate question |
 
 The names are lowercase and separated by commas, at most 1 KiB altogether. A client
 ignores names that it does not know. Without the header, as from every server before
@@ -620,6 +621,7 @@ port = 4433                     # optional
 user = "alice"                  # optional
 path = "/quish"                 # optional secret path
 identity = "~/.config/quish/id_prod"      # optional; overrides [defaults]
+jump = "bastion"                # optional; a jump host, see "Jump hosts"
 local_forward = ["5432:127.0.0.1:5432"]   # optional; same syntax as -L
 remote_forward = []                        # optional; same syntax as -R
 ```
@@ -795,6 +797,62 @@ warning; with `-N` it is an error. When the shell or command ends, `quish` stops
 listening, waits for connections already forwarded to finish, then exits with its
 status. Ctrl-C ends that wait. Always use `-N` in services and cron jobs: a shell
 without a terminal ends as soon as its input does, and the forwards with it.
+
+## Jump hosts
+
+Reach a server that only another server can reach:
+
+```sh
+quish -J bastion alice@web.internal
+quish cp -J bastion report alice@web.internal:
+```
+
+`-J` takes an alias or `[user@]host[:port][/path]`. A host block can set it as
+`jump = "bastion"`, and `-J none` overrides that. There can be one jump host, not a
+chain.
+
+You log in to the jump host, and then through it **directly to the target**. That
+second connection is encrypted and verified from end to end. The jump host sees the
+target's address and how much data flows, but no content and no credentials.
+
+- **Host keys:** both servers are checked against `known_hosts`. The target has its
+  entry under its own `host:port`, whichever way you reach it.
+- **Credentials:** each login has its own. `-i`, `QUISH_PASSWORD`, `QUISH_TOTP` and
+  `QUISH_OIDC_TOKEN` are for the target and never go to the jump host. That one uses
+  the key from its host block or `[defaults]`, or asks. Questions name the host.
+- **Names:** the jump host looks up the target's name, not your computer.
+- **Shared logins:** the login to the jump host [can be shared](#sharing-a-login-linux),
+  the one to the target cannot. With `auto` it is a login of its own.
+
+### Allow jumps
+
+**Off by default.** List the targets in the jump host's `server.toml`:
+
+```toml
+allow_jump_to = ["web.internal:4433", "10.0.0.5:*"]
+```
+
+| Entry | Allows |
+| --- | --- |
+| `web.internal:4433` | This name and port |
+| `web.internal:*` | Every port of this name |
+| `[2001:db8::5]:4433` | An IPv6 address |
+| `*:4433` | This port on every host |
+| `*` | Every target |
+
+- The name must be the one that the client uses, in upper or lower case.
+  `web.internal` does not allow its address, and the other way round.
+- **`*` includes the jump host itself and every UDP service that it can reach**, not
+  only quish. Prefer a list.
+- Every account that may log in may jump, also one whose shell is `nologin`. That makes
+  accounts possible that can do nothing else.
+- Connections come from a process of the logged-in user, so firewall rules for users
+  apply.
+- The target sees the jump host's address. Its [limits](#connection-limits) for each
+  source and its delay after failed logins then apply to all who jump together.
+- The log has the [start and end](#login-records) of each jump.
+
+Only the jump host needs 0.6.0. The target can be older.
 
 ## Deployment
 
@@ -982,8 +1040,9 @@ the client). Both dev and privsep modes.
 
 An account whose shell runs no commands, such as `/usr/sbin/nologin` or
 `/bin/false`, can use neither a shell nor commands nor `quish cp`. As with
-OpenSSH, it can still log in and use port forwards where those are enabled. Use
-`deny_users` or `allow_users` to keep such accounts out entirely.
+OpenSSH, it can still log in and use port forwards and [jumps](#jump-hosts) where
+those are enabled. Use `deny_users` or `allow_users` to keep such accounts out
+entirely.
 
 The network-facing worker is privilege-separated: it binds as root, then
 `chroot`s to an empty dir, `setuid`s to the unprivileged `quish` account, and
@@ -1007,7 +1066,7 @@ packaged service, use `journalctl -u quishd`. Lines of one connection share its
 | `authentication denied` | `conn_id`, `peer`, `failure_category`; `auth_algorithm` and `user` if known |
 | `authentication accepted` | `conn_id`, `peer`, `user`, `auth_algorithm`, `backend`, `mfa` |
 | `authenticated` | `conn_id`, `peer`, `user` |
-| `session started`, `session ended` | `session_id`, `conn_id`, `user`, `kind` (`shell` or `command`); `exit_code` at the end |
+| `session started`, `session ended` | `session_id`, `conn_id`, `user`, `kind` (`shell`, `command` or `jump`); `exit_code` at the end. For a jump also `target`, the entry of `allow_jump_to` |
 
 `accepted` means that the credentials and account policy passed, `authenticated`
 that the connection is now logged in. A denied login names the account only if its

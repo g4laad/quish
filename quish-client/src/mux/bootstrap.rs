@@ -49,6 +49,7 @@ pub(super) async fn start(
     target: &Target,
     method: &Method,
     source: &Source,
+    asker: &crate::prompt::Asker,
     persist: Duration,
 ) -> Result<UnixStream> {
     let (parent, child) = Socket::pair()?;
@@ -87,12 +88,17 @@ pub(super) async fn start(
         },
     )
     .await?;
-    answer(&mut socket, target, source).await?;
+    answer(&mut socket, target, source, asker).await?;
     Ok(socket)
 }
 
 /// Answer the master's questions until it is ready.
-async fn answer(socket: &mut UnixStream, target: &Target, source: &Source) -> Result<()> {
+async fn answer(
+    socket: &mut UnixStream,
+    target: &Target,
+    source: &Source,
+    asker: &crate::prompt::Asker,
+) -> Result<()> {
     let mut secret = None;
     loop {
         let prompt = wire::recv(socket)
@@ -111,12 +117,13 @@ async fn answer(socket: &mut UnixStream, target: &Target, source: &Source) -> Re
                 // The master asks again if it had to reconnect meanwhile.
                 let secret = match &secret {
                     Some(secret) => secret,
-                    None => secret.insert(source.read(&user).await?),
+                    None => secret.insert(source.read(&user, asker).await?),
                 };
                 secret.credential(&user, &binding).await?
             }
             Prompt::Challenge(prompt) => {
-                Zeroizing::new(crate::connection::read_prompt(&prompt).await?.into_bytes())
+                let answer = crate::connection::read_prompt(&prompt, asker).await?;
+                Zeroizing::new(answer.into_bytes())
             }
             Prompt::Ready => return Ok(()),
             Prompt::Failed(error) => bail!(error),
@@ -246,7 +253,8 @@ pub(crate) fn master() -> Result<()> {
         .build()?
         .block_on(async {
             let mut listener = report(&mut socket, runtime.bind(&id, lock))?;
-            let login = Driver::connect(&start.target, Credentials::Bootstrap(&start.method));
+            let credentials = Credentials::Bootstrap(&start.method);
+            let login = Driver::connect(&start.target, credentials, None);
             // Observe socket hangup even if the starter cancels without exiting.
             // A separate task can interrupt our synchronous prompt I/O.
             let mut watchdog = tokio::spawn(watch_starter(socket.try_clone()?));
@@ -314,7 +322,12 @@ mod tests {
                 wire::send(&mut master, &request).await?;
             }
             let source = Source::Key(path);
-            assert!(answer(&mut starter, &target, &source).await.is_err());
+            let asker = Default::default();
+            assert!(
+                answer(&mut starter, &target, &source, &asker)
+                    .await
+                    .is_err()
+            );
             drop(starter);
 
             // Everything that ever went to the master. A proof has no room for

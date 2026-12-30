@@ -121,6 +121,7 @@ pub(crate) const DEFAULT_MAX_AUTH_FAILS: u32 = 6;
 const CAPABILITIES: Capabilities = Capabilities {
     exec_terminal: true,
     copy_errors: true,
+    jump: true,
 };
 
 /// CLOCK_MONOTONIC pauses during suspend. Keep the verified absolute expiry
@@ -279,6 +280,7 @@ pub enum Backend {
         registry: Arc<Registry>,
         challenges: ChallengeStore,
         admission_lifetime: Duration,
+        jump_targets: crate::jump::Targets,
     },
     /// Privsep worker: everything goes to the monitor over RPC.
     Privsep { client: Arc<MonitorClient> },
@@ -316,6 +318,7 @@ impl Backend {
                 registry,
                 challenges,
                 admission_lifetime,
+                ..
             } => {
                 let mut conn = conn.clone();
                 // Resume a parked challenge if this request answers one.

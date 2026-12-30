@@ -51,6 +51,7 @@ pub struct Config {
     pub max_connections_per_user: u32,
     pub allow_forward: bool,
     pub allow_remote_forward: bool,
+    pub jump_targets: crate::jump::Targets,
     pub no_seccomp: bool,
     pub totp: bool,
     pub pubkey_totp: bool,
@@ -172,7 +173,7 @@ pub fn run(prepared: Prepared) -> Result<()> {
                 biased;
                 _ = term.recv() => Ok(()),
                 _ = interrupt.recv() => Ok(()),
-                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime, cfg.max_connections_per_user) => result,
+                result = serve_control(ctrl_listener, registry, pid, cfg.admission_lifetime, cfg.max_connections_per_user, cfg.jump_targets) => result,
             }
         }).await;
         // Closing control revokes all sessions. Let the worker send QUIC

@@ -10,13 +10,14 @@
 //!   * **login helper** (`--internal-login-session`): root parent of one shell or
 //!     command; holds its PAM session (see `monitor/login.rs`).
 //!   * **session helper** (`--internal-run-session`): setuids to the target user
-//!     and execs their shell (see `privdrop.rs`).
+//!     and execs their shell, copies a file or carries a jump (see `privdrop.rs`).
 //!   * **dev** (`--dev-insecure-user`): single process, in-process auth, no
 //!     privilege drop — for root-free local e2e.
 
 mod channel;
 mod config;
 mod ipc;
+mod jump;
 mod monitor;
 mod nofile;
 mod privdrop;
@@ -216,6 +217,7 @@ fn main() -> anyhow::Result<()> {
         max_connections_per_user: settings.max_connections_per_user,
         allow_forward: settings.allow_forward,
         allow_remote_forward: settings.allow_remote_forward,
+        jump_targets: settings.jump_targets,
         no_seccomp: settings.no_seccomp,
         totp: settings.totp,
         pubkey_totp: settings.pubkey_totp,
@@ -242,6 +244,7 @@ struct Settings {
     max_connections_per_user: u32,
     allow_forward: bool,
     allow_remote_forward: bool,
+    jump_targets: jump::Targets,
     no_seccomp: bool,
     totp: bool,
     pubkey_totp: bool,
@@ -327,6 +330,7 @@ impl Settings {
             allow_forward: args.allow_forward || file.allow_forward.unwrap_or(false),
             allow_remote_forward: args.allow_remote_forward
                 || file.allow_remote_forward.unwrap_or(false),
+            jump_targets: jump::Targets::parse(file.allow_jump_to.unwrap_or_default())?,
             no_seccomp: args.no_seccomp || file.no_seccomp.unwrap_or(false),
             totp: args.totp || file.totp.unwrap_or(false),
             pubkey_totp,
@@ -386,6 +390,7 @@ fn run_dev(
         registry,
         challenges: transport::ChallengeStore::default(),
         admission_lifetime: settings.admission_lifetime,
+        jump_targets: settings.jump_targets,
     });
     let forwards =
         channel::ForwardManager::new(settings.allow_forward, settings.allow_remote_forward);

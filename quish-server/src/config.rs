@@ -41,6 +41,9 @@ pub struct FileConfig {
     /// `--allow-remote-forward` CLI flag. Takes effect in both dev and privsep
     /// (daemon) modes.
     pub allow_remote_forward: Option<bool>,
+    /// Targets that logged-in users may reach through this server (`-J`), as
+    /// `host:port`. OFF by default. See [`crate::jump::Targets`].
+    pub allow_jump_to: Option<Vec<String>>,
     /// Disable the worker's seccomp-bpf syscall filter (privsep mode only). OFF
     /// by default (`false` = the filter is enforcing). An escape hatch for a
     /// kernel/glibc/tokio version where the allowlist starts SIGSYS-killing the

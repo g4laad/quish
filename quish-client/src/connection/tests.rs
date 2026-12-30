@@ -264,7 +264,15 @@ async fn run_session(
     authorization: HeaderValue,
     operation: impl AsyncFnOnce(&Direct) -> Result<i32>,
 ) -> Result<i32> {
-    let driver = Driver::authenticate(transport, &host, url, authorization, None).await?;
+    let driver = Driver::authenticate(
+        transport,
+        &host,
+        url,
+        authorization,
+        None,
+        &Default::default(),
+    )
+    .await?;
     driver.run(operation).await
 }
 
@@ -451,25 +459,39 @@ async fn other_addresses_are_tried_only_until_a_server_shows_a_certificate() {
     let limit = Duration::from_secs(1);
 
     let (good, _) = serve(config.clone());
-    let (_, addr, (result, _)) = reach(&[silent.0, good], "localhost", host, limit)
-        .await
-        .unwrap();
+    let (_, addr, (result, _)) = reach(
+        &[silent.0, good],
+        "localhost",
+        connect::endpoint,
+        host,
+        limit,
+    )
+    .await
+    .unwrap();
     result.unwrap();
     assert_eq!(addr, good);
 
     let (good, reached) = serve(config);
     let (bad, _) = serve(other);
     let (_, addr, (result, host_seen)) =
-        reach(&[bad, good], "localhost", host, limit).await.unwrap();
+        reach(&[bad, good], "localhost", connect::endpoint, host, limit)
+            .await
+            .unwrap();
     assert!(format!("{:#}", result.unwrap_err()).contains("host key mismatch"));
     assert!(addr == bad && host_seen.unknown().is_none());
     assert!(!reached.load(std::sync::atomic::Ordering::Relaxed));
 
     let started = Instant::now();
-    let error = reach(&[silent.0, silent.0], "localhost", host, limit)
-        .await
-        .err()
-        .unwrap();
+    let error = reach(
+        &[silent.0, silent.0],
+        "localhost",
+        connect::endpoint,
+        host,
+        limit,
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(
         error.to_string().contains("none of 2 addresses"),
         "{error:#}"
@@ -508,7 +530,8 @@ async fn unknown_host_is_approved_between_handshakes_and_only_for_that_certifica
             accepted
         };
         let connect = async {
-            let (client, addr, first) = reach(&[addr], "localhost", host, DEADLINE).await?;
+            let (client, addr, first) =
+                reach(&[addr], "localhost", connect::endpoint, host, DEADLINE).await?;
             establish(&client, addr, "localhost", first, approve).await
         };
         let result = timeout(DEADLINE, connect).await.unwrap();
@@ -614,8 +637,17 @@ async fn login_reads_the_capabilities_or_their_absence() {
         (Some("Exec-Terminal"), None),
     ] {
         let (transport, host, mut peer) = pair().await;
-        let client =
-            async { Driver::authenticate(transport, &host, url(), authorization(), None).await };
+        let client = async {
+            Driver::authenticate(
+                transport,
+                &host,
+                url(),
+                authorization(),
+                None,
+                &Default::default(),
+            )
+            .await
+        };
         let server = async {
             let mut response = login_response("60000");
             if let Some(value) = value {
@@ -1075,9 +1107,16 @@ async fn cancelling_one_operation_leaves_sibling_and_next_open_usable() {
                 Ok(())
             }
             let client = async {
-                let driver = Driver::authenticate(socket, &host, url(), authorization(), None)
-                    .await
-                    .unwrap();
+                let driver = Driver::authenticate(
+                    socket,
+                    &host,
+                    url(),
+                    authorization(),
+                    None,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
                 let direct = driver.channels();
                 if relayed {
                     mux::with_lease(direct, async |shared| operations(shared).await)

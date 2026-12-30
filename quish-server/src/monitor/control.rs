@@ -20,8 +20,8 @@ use super::attempts::{Attempts, Event};
 use super::login::{self, Opening, Start};
 use super::lookups::{self, Lookups};
 use super::sessions::{
-    Program, observe_exit, spawn_list, spawn_mkdir, spawn_transfer, spawn_transfer_write,
-    supervise_child,
+    Program, observe_exit, spawn_jump, spawn_list, spawn_mkdir, spawn_transfer,
+    spawn_transfer_write, supervise_child,
 };
 use crate::ipc::{self, Grant, Request, Response};
 use crate::transport::{Deadline, login_span};
@@ -60,6 +60,8 @@ type SpawnFile = Box<dyn FnOnce(&User) -> Result<(Child, Vec<OwnedFd>)>>;
 enum Operation {
     Session(Program),
     File(SpawnFile),
+    /// With the entry of the settings that allows it, for the log.
+    Jump(SpawnFile, String),
 }
 
 /// A spawn request waiting for its account lookup.
@@ -85,21 +87,25 @@ pub(super) fn supervise(
     exit
 }
 
-/// Record a shell or command from start to end, however it ends. Never record
+/// Record a shell, command or jump from start to end, however it ends. Never record
 /// the command itself: it can contain secrets.
 fn record_session(
     session_id: u64,
     conn_id: u64,
     user: String,
     kind: &'static str,
+    target: Option<String>,
     exit: oneshot::Receiver<i32>,
 ) -> oneshot::Receiver<i32> {
-    info!(session_id, conn_id, user, kind, "session started");
+    info!(session_id, conn_id, user, kind, target, "session started");
     let (done, recorded) = oneshot::channel();
     tokio::task::spawn_local(async move {
         // Without a code, supervision failed and has logged why.
         let exit_code = exit.await.ok();
-        info!(session_id, conn_id, user, kind, exit_code, "session ended");
+        info!(
+            session_id,
+            conn_id, user, kind, target, exit_code, "session ended"
+        );
         if let Some(code) = exit_code {
             let _ = done.send(code);
         }
@@ -112,6 +118,7 @@ pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_USER: u32 = 256;
 
 struct State {
     max_connections_per_user: u32,
+    jump_targets: crate::jump::Targets,
     logins: HashMap<u64, Login>,
     /// Inclusive ranges of closed IDs. IDs are allocated consecutively, so
     /// only still-live connections can leave gaps in this history.
@@ -126,6 +133,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             max_connections_per_user: DEFAULT_MAX_CONNECTIONS_PER_USER,
+            jump_targets: Default::default(),
             logins: HashMap::new(),
             closed: BTreeMap::new(),
             sessions: HashMap::new(),
@@ -142,6 +150,7 @@ pub(super) async fn serve_control(
     worker: process::Pid,
     lifetime: Duration,
     max_connections_per_user: u32,
+    jump_targets: crate::jump::Targets,
 ) -> Result<()> {
     // A worker that dies before connecting will never produce a socket EOF.
     let sock = tokio::select! {
@@ -153,6 +162,7 @@ pub(super) async fn serve_control(
     };
     let state = State {
         max_connections_per_user,
+        jump_targets,
         ..State::default()
     };
     control_loop(sock, registry, state, lifetime).await?;
@@ -316,6 +326,15 @@ async fn control_loop(
                 let spawn = Box::new(move |user: &User| spawn_mkdir(user, &path, mode));
                 st.look_up(&sock, id, grant, Operation::File(spawn)).await?;
             }
+            Request::SpawnJump { grant, host, port } => {
+                let Some(entry) = st.jump_targets.matching(&host, port).map(str::to_owned) else {
+                    reply(&sock, id, Response::NotAllowed).await?;
+                    continue;
+                };
+                let spawn = Box::new(move |user: &User| spawn_jump(user, &host, port));
+                let operation = Operation::Jump(spawn, entry);
+                st.look_up(&sock, id, grant, operation).await?;
+            }
             Request::Status { session_id } => {
                 if let Some(exit) = st.sessions.get_mut(&session_id).and_then(|s| s.exit.take()) {
                     waits.spawn(async move { (id, session_id, exit.await) });
@@ -427,7 +446,10 @@ impl State {
             Operation::Session(program) => {
                 self.open(sock, id, grant, &user, program, opening).await
             }
-            Operation::File(spawn) => self.spawn(sock, id, grant, &user, spawn).await,
+            Operation::File(spawn) => self.spawn(sock, id, grant, &user, spawn, None).await,
+            Operation::Jump(spawn, entry) => {
+                self.spawn(sock, id, grant, &user, spawn, Some(entry)).await
+            }
         }
     }
 
@@ -444,7 +466,7 @@ impl State {
         Ok(user)
     }
 
-    /// Spawn a file helper, which needs no login session.
+    /// Spawn a helper that needs no login session. For a jump, `target` is recorded.
     async fn spawn(
         &mut self,
         sock: &UnixSeqpacket,
@@ -452,6 +474,7 @@ impl State {
         grant: Grant,
         user: &User,
         spawn: impl FnOnce(&User) -> Result<(Child, Vec<OwnedFd>)>,
+        target: Option<String>,
     ) -> Result<()> {
         let (child, fds) = match spawn(user) {
             Ok(result) => result,
@@ -462,14 +485,18 @@ impl State {
         };
         let (signals, rx) = mpsc::channel(8);
         let pid = Pid::from_raw(child.id() as i32);
-        let exit = supervise(async move { Ok(supervise_child(pid, rx, None).await?) });
+        let mut exit = supervise(async move { Ok(supervise_child(pid, rx, None).await?) });
+        let session_id = self.next_session_id();
+        if target.is_some() {
+            let user = user.name.clone();
+            exit = record_session(session_id, grant.conn_id, user, "jump", target, exit);
+        }
         let session = Session {
             conn_id: grant.conn_id,
             uid: user.uid.as_raw(),
             signals,
             exit: Some(exit),
         };
-        let session_id = self.next_session_id();
         self.publish(sock, id, session_id, session, &fds).await
     }
 
@@ -544,7 +571,7 @@ impl State {
             Program::Terminal { command: None, .. } => "shell",
             Program::Terminal { .. } | Program::Exec { .. } => "command",
         };
-        let exit = record_session(session_id, grant.conn_id, user.name, kind, login.exit);
+        let exit = record_session(session_id, grant.conn_id, user.name, kind, None, login.exit);
         let session = Session {
             conn_id: grant.conn_id,
             uid: user.uid,
@@ -750,9 +777,14 @@ mod tests {
             });
             let grant = login.grant;
             local
-                .run_until(st.spawn(&monitor, 0, grant, &current_user(), |_| {
-                    Ok((child, Vec::new()))
-                }))
+                .run_until(st.spawn(
+                    &monitor,
+                    0,
+                    grant,
+                    &current_user(),
+                    |_| Ok((child, Vec::new())),
+                    None,
+                ))
                 .await
                 .unwrap();
             let ipc::Recv::Msg((0, Response::Spawned { session_id }), _) =

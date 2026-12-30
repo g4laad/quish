@@ -61,6 +61,12 @@ admission_lifetime_secs = 3600
 # Takes effect in both dev and privsep (daemon) modes.
 # allow_forward = false
 
+# Let clients reach other quish servers through this one (`quish -J`). OFF by
+# default. Lists the targets as `host:port`, exactly as clients name them; the port
+# may be `*`. "*" allows every target, which includes this server itself and every
+# UDP service that it can reach.
+# allow_jump_to = ["web.internal:4433", "10.0.0.5:4433"]
+
 # Enable remote (`-R`) TCP port forwarding. OFF by default; when enabled the
 # server binds a loopback-only listener (`127.0.0.0/8` / `::1`, port >= 1024) and
 # forwards each inbound connection back to the client, which dials the client-side

@@ -20,7 +20,7 @@ mod stream;
 pub mod wire;
 
 pub use connection::{Answer, Connection, Incoming, Pending, Request, Session, configure};
-pub use stream::{RecvStream, SendStream, Stream, StreamError};
+pub use stream::{RecvStream, SendStream, ShortQueue, Stream, StreamError};
 pub use url::Url;
 pub use web_transport_proto::{ConnectRequest, ConnectResponse};
 pub use wire::Violation;

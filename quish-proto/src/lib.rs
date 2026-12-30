@@ -52,13 +52,16 @@ pub struct Capabilities {
     pub exec_terminal: bool,
     /// `copy-errors`: file operations end with a [`FileError`].
     pub copy_errors: bool,
+    /// `jump`: the server can carry a connection to another one.
+    pub jump: bool,
 }
 
 impl Capabilities {
-    fn names(&mut self) -> [(&'static str, &mut bool); 2] {
+    fn names(&mut self) -> [(&'static str, &mut bool); 3] {
         [
             ("exec-terminal", &mut self.exec_terminal),
             ("copy-errors", &mut self.copy_errors),
+            ("jump", &mut self.jump),
         ]
     }
 
@@ -239,6 +242,14 @@ pub enum ChannelOpen {
         cols: u16,
         rows: u16,
     },
+    /// Carry UDP packets between the client and `host:port`, which the server
+    /// resolves. Only for servers with [`Capabilities::jump`].
+    ///
+    /// Both directions are a stream of bytes in `Data`, split anywhere. The server
+    /// starts with one byte, the number of addresses of `host`, at most
+    /// [`MAX_JUMP_ADDRESSES`]. Everything else are packets as [`push_packet`] writes
+    /// them. If there is no first byte, the final `ExitStatus` is a [`JumpError`].
+    Jump { host: String, port: u16 },
 }
 
 impl ChannelOpen {
@@ -295,6 +306,75 @@ impl FileError {
             203 => Self::NoShell,
             _ => return None,
         })
+    }
+}
+
+/// Why a [`ChannelOpen::Jump`] never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[repr(i32)]
+pub enum JumpError {
+    /// The settings of the server do not allow this target.
+    #[error("jump target not allowed")]
+    NotAllowed = 10,
+    #[error("jump target has no address")]
+    Unresolved = 11,
+    #[error("no route to the jump target")]
+    Unreachable = 12,
+}
+
+impl JumpError {
+    pub fn from_status(status: i32) -> Option<Self> {
+        [Self::NotAllowed, Self::Unresolved, Self::Unreachable]
+            .into_iter()
+            .find(|error| *error as i32 == status)
+    }
+}
+
+/// Addresses of a jump target that the client may try.
+pub const MAX_JUMP_ADDRESSES: usize = 8;
+
+/// The largest UDP payload that a jump carries. QUIC over the Internet stays below
+/// 1500 bytes.
+pub const MAX_PACKET_LEN: usize = 2048;
+
+const PACKET_HEADER: usize = 3;
+
+/// Append one packet of a [`ChannelOpen::Jump`]: the number of the address, the
+/// length in two bytes and the payload. Drops what is too large, as a network does.
+pub fn push_packet(out: &mut Vec<u8>, address: u8, payload: &[u8]) {
+    if payload.len() > MAX_PACKET_LEN {
+        return;
+    }
+    out.push(address);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// Finds the packets again that [`push_packet`] wrote.
+#[derive(Default)]
+pub struct PacketDecoder {
+    buf: BytesMut,
+}
+
+impl PacketDecoder {
+    pub fn feed(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// The next address and payload, once complete. Drain it after each `feed`.
+    pub fn next_packet(&mut self) -> Result<Option<(u8, Bytes)>, CodecError> {
+        let Some(&[address, high, low]) = self.buf.first_chunk() else {
+            return Ok(None);
+        };
+        let len = usize::from(u16::from_be_bytes([high, low]));
+        if len > MAX_PACKET_LEN {
+            return Err(CodecError::PacketTooLarge { len });
+        }
+        if self.buf.len() < PACKET_HEADER + len {
+            return Ok(None);
+        }
+        self.buf.advance(PACKET_HEADER);
+        Ok(Some((address, self.buf.split_to(len).freeze())))
     }
 }
 
@@ -378,6 +458,8 @@ pub enum CodecError {
     TooLarge { len: usize },
     #[error("end of stream with {buffered} bytes of an unfinished frame")]
     Truncated { buffered: usize },
+    #[error("packet of {len} bytes exceeds cap {MAX_PACKET_LEN}")]
+    PacketTooLarge { len: usize },
     #[error("{remaining} trailing bytes after postcard message")]
     TrailingBytes { remaining: usize },
     #[error("postcard: {0}")]
@@ -624,12 +706,13 @@ mod tests {
             exec_terminal: true,
             ..none
         };
-        let both = Capabilities {
+        let all = Capabilities {
             copy_errors: true,
+            jump: true,
             ..terminal
         };
         assert_eq!(terminal.encode(), "exec-terminal");
-        assert_eq!(both.encode(), "exec-terminal,copy-errors");
+        assert_eq!(all.encode(), "exec-terminal,copy-errors,jump");
         let longest = format!("exec-terminal,{}", "x".repeat(1024 - 14));
         for (value, expected) in [
             ("", Some(none)),
@@ -650,7 +733,7 @@ mod tests {
         ] {
             assert_eq!(Capabilities::parse(value), expected, "{value:?}");
         }
-        for capabilities in [none, terminal, both] {
+        for capabilities in [none, terminal, all] {
             let encoded = capabilities.encode();
             assert_eq!(Capabilities::parse(&encoded), Some(capabilities));
         }
@@ -669,6 +752,51 @@ mod tests {
         let value = http::HeaderValue::from_bytes(b"exec-terminal,\xe9").unwrap();
         headers.insert(HEADER_CAPABILITIES, value);
         assert_eq!(read(&headers), None);
+    }
+
+    #[test]
+    fn packets_survive_any_split_and_oversized_ones_are_refused() {
+        let packets: [(u8, Vec<u8>); 4] = [
+            (0, vec![1; 1200]),
+            (7, Vec::new()),
+            (1, vec![2; MAX_PACKET_LEN]),
+            (255, vec![3]),
+        ];
+        let mut bytes = Vec::new();
+        for (address, payload) in &packets {
+            push_packet(&mut bytes, *address, payload);
+        }
+        push_packet(&mut bytes, 0, &[0; MAX_PACKET_LEN + 1]);
+        for size in [1, 2, 3, 1000, bytes.len()] {
+            let mut decoder = PacketDecoder::default();
+            let mut found = Vec::new();
+            for chunk in bytes.chunks(size) {
+                decoder.feed(chunk);
+                while let Some((address, payload)) = decoder.next_packet().unwrap() {
+                    found.push((address, payload.to_vec()));
+                }
+            }
+            assert_eq!(found, packets);
+            assert!(decoder.buf.is_empty());
+        }
+        let mut decoder = PacketDecoder::default();
+        decoder.feed(&[0, 0x08, 0x01]);
+        assert!(decoder.next_packet().is_err());
+    }
+
+    #[test]
+    fn jump_errors_keep_their_numbers() {
+        for (error, status) in [
+            (JumpError::NotAllowed, 10),
+            (JumpError::Unresolved, 11),
+            (JumpError::Unreachable, 12),
+        ] {
+            assert_eq!(error as i32, status);
+            assert_eq!(JumpError::from_status(status), Some(error));
+        }
+        for status in [0, 1, 13, -1] {
+            assert_eq!(JumpError::from_status(status), None);
+        }
     }
 
     #[test]

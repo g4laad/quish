@@ -85,6 +85,9 @@ pub const ENV_SESS_MKDIR_PATH: &str = "QUISH_SESS_MKDIR_PATH";
 /// directory AFTER dropping to the target user and writes its entries to stdout.
 /// Never set together with the other path vars.
 pub const ENV_SESS_LIST_PATH: &str = "QUISH_SESS_LIST_PATH";
+/// Present only for JUMP channels: the target whose packets the helper carries.
+pub const ENV_SESS_JUMP_HOST: &str = "QUISH_SESS_JUMP_HOST";
+pub const ENV_SESS_JUMP_PORT: &str = "QUISH_SESS_JUMP_PORT";
 /// Soft descriptor limit to restore in a session (see [`crate::nofile`]).
 pub const ENV_SESS_NOFILE: &str = "QUISH_SESS_NOFILE";
 /// Client address, read by the login helper for `PAM_RHOST`.
@@ -265,6 +268,14 @@ pub enum Request {
         path: String,
         mode: u32,
     },
+    /// Carry packets to another server, if the settings allow it. The helper
+    /// resolves the name as the authenticated user (response passes the write end
+    /// of its stdin and the read end of its stdout).
+    SpawnJump {
+        grant: Grant,
+        host: String,
+        port: u16,
+    },
 }
 
 /// Control-channel response (monitor → worker).
@@ -291,6 +302,8 @@ pub enum Response {
     Spawned { session_id: u64 },
     /// Collected exit code.
     Exited(i32),
+    /// The settings do not allow this jump target.
+    NotAllowed,
     /// Request could not be served.
     Failed,
     /// Ack for `Close`, `Terminate` or `Signal`.

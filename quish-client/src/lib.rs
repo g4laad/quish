@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, FrameDecoder, ResetCode};
-use quish_webtransport::{RecvStream, SendStream, StreamError};
+use quish_webtransport::{RecvStream, SendStream, ShortQueue, StreamError};
 use tokio::{
     io::AsyncWriteExt,
     net::unix::{OwnedReadHalf, OwnedWriteHalf},
@@ -91,12 +91,22 @@ enum Output {
 
 pub struct ChannelWriter {
     output: Option<Output>,
+    queue: Option<ShortQueue>,
 }
 
 impl ChannelWriter {
     pub fn direct(send: SendStream) -> Self {
         Self {
             output: Some(Output::Direct(send)),
+            queue: None,
+        }
+    }
+
+    /// For a channel that carries another connection. While it is open, the whole
+    /// connection to the server queues little.
+    pub fn keep_queue_short(&mut self) {
+        if let Some(Output::Direct(send)) = &self.output {
+            self.queue = Some(send.short_queue());
         }
     }
 
@@ -120,10 +130,14 @@ impl ChannelWriter {
             .as_mut()
             .context("channel send already finished")?
         {
-            Output::Direct(send) => send
-                .send(frame)
-                .await
-                .context("transport interrupted while sending channel frame"),
+            Output::Direct(send) => {
+                if let Some(queue) = &self.queue {
+                    queue.refresh();
+                }
+                send.send(frame)
+                    .await
+                    .context("transport interrupted while sending channel frame")
+            }
             Output::Unix(slot) => {
                 // A cancelled write may have sent a partial frame. Close the
                 // socket direction rather than appending a reset to its body.
@@ -310,6 +324,7 @@ pub mod local {
         (
             ChannelWriter {
                 output: Some(Output::Unix(Some(tx))),
+                queue: None,
             },
             ChannelReader(Input::Unix(rx)),
         )
@@ -337,6 +352,7 @@ pub mod local {
                                 | ChannelOpen::WriteFile { .. }
                                 | ChannelOpen::Forward { .. }
                                 | ChannelOpen::RemoteForwardData { .. }
+                                | ChannelOpen::Jump { .. }
                         )
                 }
                 Some(2..=127) => match (open, decode::<ChannelMessage>(body)?) {

@@ -11,6 +11,7 @@ mod cp;
 mod escape;
 mod forward;
 mod identity;
+mod jump;
 mod known_hosts;
 mod mux;
 mod prompt;
@@ -77,6 +78,12 @@ struct ConnectArgs {
     /// and `~?` lists them. [default: ~]
     #[arg(short, long, value_name = "CHAR")]
     escape: Option<Escape>,
+
+    /// Go through another server, `[user@]host[:port][/path]` or an alias. It carries
+    /// the encrypted connection but cannot read it, and its settings must allow the
+    /// target. `none` ignores a configured one.
+    #[arg(short = 'J', long, value_name = "HOST")]
+    jump: Option<String>,
 
     /// Run no shell or command: only forward ports until interrupted.
     #[arg(short = 'N', long, conflicts_with_all = ["command", "terminal"])]
@@ -230,6 +237,8 @@ pub(crate) struct Resolved {
     /// Block identity → `[defaults]` identity, still unexpanded (`~/` intact).
     configured_identity: Option<String>,
     escape: Option<Escape>,
+    /// The jump host of the block.
+    configured_jump: Option<String>,
     pub(crate) local_forward: Vec<String>,
     pub(crate) remote_forward: Vec<String>,
 }
@@ -238,6 +247,35 @@ impl Resolved {
     /// What to log in with, given the `-i` flag.
     pub(crate) fn source(&self, flag: Option<&Path>) -> Result<mux::Source> {
         mux::Source::select(flag, self.configured_identity.as_deref())
+    }
+
+    /// The server to go through, given the `-J` flag. It is logged in to as its own
+    /// host block says: the flags and environment variables are for the target.
+    pub(crate) fn jump(
+        &self,
+        flag: Option<&str>,
+        cfg: &config::ClientConfig,
+    ) -> Result<Option<mux::Hop>> {
+        let jump = flag.or(self.configured_jump.as_deref());
+        let Some(jump) = jump.filter(|jump| *jump != "none") else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !jump.contains(','),
+            "only one jump host is supported, not `{jump}`"
+        );
+        let raw = parse_target(jump).context("jump host")?;
+        let options = mux::Options::default().resolve(&raw.host, cfg);
+        let resolved = resolve_target(raw, cfg).context("jump host")?;
+        anyhow::ensure!(
+            resolved.configured_jump.is_none_or(|other| other == "none"),
+            "the jump host `{jump}` has a jump host itself; only one is supported"
+        );
+        Ok(Some(mux::Hop {
+            target: resolved.target,
+            source: mux::Source::choose(None, None, resolved.configured_identity.as_deref())?,
+            options,
+        }))
     }
 }
 
@@ -270,6 +308,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
         .and_then(|b| b.identity.clone())
         .or_else(|| cfg.defaults.identity.clone());
     let escape = block.and_then(|b| b.escape).or(cfg.defaults.escape);
+    let configured_jump = block.and_then(|b| b.jump.clone());
     let local_forward = block.map(|b| b.local_forward.clone()).unwrap_or_default();
     let remote_forward = block.map(|b| b.remote_forward.clone()).unwrap_or_default();
     Ok(Resolved {
@@ -281,6 +320,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
         },
         configured_identity,
         escape,
+        configured_jump,
         local_forward,
         remote_forward,
     })
@@ -541,6 +581,7 @@ fn cli() -> Result<()> {
     let options = args.connect.mux.resolve(&raw.host, &cfg);
     let resolved = resolve_target(raw, &cfg)?;
     let source = resolved.source(args.connect.identity.as_deref())?;
+    let jump = resolved.jump(args.connect.jump.as_deref(), &cfg)?;
     let escape = args.connect.escape.or(resolved.escape).unwrap_or_default();
 
     // CLI `-L`/`-R` append to the block's lists (both apply; ssh semantics).
@@ -554,9 +595,12 @@ fn cli() -> Result<()> {
     // Output that belongs to the result was written before `run` returned.
     let code = block_on(
         run(
-            resolved.target,
-            source,
-            options,
+            mux::Hop {
+                target: resolved.target,
+                source,
+                options,
+            },
+            jump,
             Work {
                 command: args.connect.command,
                 terminal: args.connect.terminal,
@@ -582,12 +626,7 @@ struct Work {
     forwards: Forwards,
 }
 
-async fn run(
-    target: Target,
-    source: mux::Source,
-    options: mux::Options,
-    work: Work,
-) -> Result<i32> {
+async fn run(hop: mux::Hop, jump: Option<mux::Hop>, work: Work) -> Result<i32> {
     let Work {
         command,
         terminal,
@@ -607,7 +646,7 @@ async fn run(
         ));
     }
 
-    mux::run(&target, &source, options, async |conn| {
+    mux::run(hop, jump, async |conn| {
         if no_command {
             return forward::run(conn, forwards).await;
         }
@@ -826,6 +865,7 @@ mod tests {
             mux: Default::default(),
             user: None,
             path: None,
+            jump: None,
             identity: None,
             escape: None,
             local_forward: vec![],

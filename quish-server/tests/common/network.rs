@@ -30,19 +30,34 @@ pub(super) async fn pinned_client(
 /// port, as after a NAT rebinding, then to another IP, as from Wi-Fi to mobile data.
 /// The server's answers to the old address are lost.
 pub(super) async fn roam(server: SocketAddr, fingerprint: &str, user: &str, password: &str) {
+    let setup = async |addr| {
+        let (_, home) = pinned_client(addr, fingerprint).await;
+        (home, format!("{user}@{addr}"))
+    };
+    roam_with(server, password, setup).await;
+}
+
+/// `setup` gets the address of the relay in front of `server`. It returns the home of
+/// the client and where to log in.
+pub(super) async fn roam_with<H: AsRef<Path>>(
+    server: SocketAddr,
+    password: &str,
+    setup: impl AsyncFn(SocketAddr) -> (H, String),
+) {
     // More than the server may send before the client has proved its new address.
     const SIZE: usize = 1_000_000;
     for new_ip in ["127.0.0.1", "127.0.0.2"] {
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = relay.local_addr().unwrap();
-        let (quish, home) = pinned_client(addr, fingerprint).await;
-        let mut child = Command::new(&quish)
-            .env("HOME", home.path())
+        let (home, target) = setup(addr).await;
+        let quish = Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish");
+        let mut child = Command::new(quish)
+            .env("HOME", home.as_ref())
             .env("QUISH_PASSWORD", password)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
-            .arg(format!("{user}@{addr}"))
+            .arg(target)
             .arg(format!(
                 "read a; echo $a; read b; head -c {SIZE} /dev/zero; echo $b"
             ))

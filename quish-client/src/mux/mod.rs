@@ -12,6 +12,8 @@ use crate::{
     config::ClientConfig,
     connection::{Direct, Driver},
     identity::Signer,
+    jump::Tunnel,
+    prompt::Asker,
     signals::interruptible,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -162,15 +164,15 @@ impl Source {
         })
     }
 
-    async fn read(&self, user: &str) -> Result<Secret<'static>> {
+    async fn read(&self, user: &str, asker: &Asker) -> Result<Secret<'static>> {
         match self {
             Self::Oidc(token) => Ok(Secret::Oidc(token.clone())),
-            Self::Key(path) => Ok(Secret::Key(Signer::open(path).await?)),
+            Self::Key(path) => Ok(Secret::Key(Signer::open(path, asker).await?)),
             Self::Password => {
-                let password = match std::env::var("QUISH_PASSWORD") {
-                    Ok(password) => password,
-                    Err(_) => {
-                        let question = format!("{user}'s password: ");
+                let password = match asker.variable("QUISH_PASSWORD") {
+                    Some(password) => password,
+                    None => {
+                        let question = asker.name(&format!("{user}'s password: "));
                         let mut answer = crate::prompt::ask(&question, false)
                             .await
                             .context("reading the password")?;
@@ -230,15 +232,23 @@ impl Method {
 }
 
 pub(crate) enum Credentials<'a> {
-    Foreground(&'a Source),
+    Foreground(&'a Source, &'a Asker),
     Bootstrap(&'a Method),
 }
 
 impl<'a> Credentials<'a> {
+    /// A master passes its questions on, so it has none of its own.
+    pub(crate) fn asker(&self) -> &'a Asker {
+        match self {
+            Self::Foreground(_, asker) => asker,
+            Self::Bootstrap(_) => &Asker::ONLY,
+        }
+    }
+
     pub(crate) async fn read(&self, user: &str) -> Result<Secret<'a>> {
         match self {
             Self::Bootstrap(method) => Ok(Secret::Starter(method)),
-            Self::Foreground(source) => source.read(user).await,
+            Self::Foreground(source, asker) => source.read(user, asker).await,
         }
     }
 }
@@ -324,18 +334,75 @@ impl Connection for Session<'_> {
     }
 }
 
+/// A server and how to log in to it.
+pub(crate) struct Hop {
+    pub(crate) target: Target,
+    pub(crate) source: Source,
+    pub(crate) options: Options,
+}
+
+/// Log in and run `operation`, through the server `jump` if there is one.
 pub(crate) async fn run(
-    target: &Target,
-    source: &Source,
-    options: Options,
+    hop: Hop,
+    jump: Option<Hop>,
     operation: impl AsyncFnOnce(&Session<'_>) -> Result<i32>,
 ) -> Result<i32> {
+    let Some(jump) = jump else {
+        return run_hop(hop, &Asker::ONLY, operation).await;
+    };
+    ensure!(
+        hop.options.control_master != Some(Mode::Require),
+        "a login through a jump host cannot be shared; only the one to the jump host can"
+    );
+    let bastion = jump.target.host.clone();
+    let mut arrived = false;
+    let asker = Asker::jump_host(&bastion);
+    let result = run_hop(jump, &asker, async |conn| {
+        arrived = true;
+        let asker = Asker::through_jump(&hop.target.host);
+        let (tunnel, mut carrier) = interruptible(Tunnel::open(conn, &hop.target)).await?;
+        let work = async {
+            let credentials = Credentials::Foreground(&hop.source, &asker);
+            let login = Driver::connect(&hop.target, credentials, Some(&tunnel));
+            let (driver, _) = interruptible(login).await?;
+            driver
+                .run(async |direct| operation(&Session::Direct(direct)).await)
+                .await
+        };
+        let result = tokio::select! {
+            result = work => result,
+            error = carrier.lost() => Err(error),
+        };
+        // The target must hear that we left before the way to it is gone.
+        carrier.close().await;
+        result
+    })
+    .await;
+    result.map_err(|error| {
+        if arrived {
+            error
+        } else {
+            error.context(format!("jump host {bastion}"))
+        }
+    })
+}
+
+async fn run_hop(
+    hop: Hop,
+    asker: &Asker,
+    operation: impl AsyncFnOnce(&Session<'_>) -> Result<i32>,
+) -> Result<i32> {
+    let Hop {
+        target,
+        source,
+        options,
+    } = &hop;
     let mode = options.control_master.unwrap_or_default();
     let method = (mode != Mode::No)
-        .then(|| Method::new(source, options.oidc_profile))
+        .then(|| Method::new(source, options.oidc_profile.clone()))
         .transpose()?;
     let Some(method) = method.filter(|m| mode == Mode::Require || m.shareable()) else {
-        let login = Driver::connect(target, Credentials::Foreground(source));
+        let login = Driver::connect(target, Credentials::Foreground(source, asker), None);
         let (driver, _) = interruptible(login).await?;
         return driver
             .run(async |direct| operation(&Session::Direct(direct)).await)
@@ -351,7 +418,8 @@ pub(crate) async fn run(
                 Election::Running(lease) => (lease, false),
                 Election::Won(lock) => {
                     runtime::begin_election(&lock)?;
-                    let lease = bootstrap::start(lock, target, &method, source, persist).await?;
+                    let lease =
+                        bootstrap::start(lock, target, &method, source, asker, persist).await?;
                     (lease, true)
                 }
             };

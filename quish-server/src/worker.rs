@@ -144,6 +144,18 @@ impl std::fmt::Display for Expired {
 
 impl std::error::Error for Expired {}
 
+/// The settings do not allow this jump target.
+#[derive(Debug)]
+pub(crate) struct NotAllowed;
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("jump target not allowed")
+    }
+}
+
+impl std::error::Error for NotAllowed {}
+
 type Reply = (Response, Vec<OwnedFd>);
 
 struct Pending {
@@ -272,7 +284,8 @@ impl MonitorClient {
             | Request::SpawnTransfer { .. }
             | Request::SpawnList { .. }
             | Request::SpawnTransferWrite { .. }
-            | Request::SpawnMkdir { .. } => &self.spawns,
+            | Request::SpawnMkdir { .. }
+            | Request::SpawnJump { .. } => &self.spawns,
         };
         Ok(Some(slots.clone().acquire_owned().await?))
     }
@@ -334,6 +347,7 @@ impl MonitorClient {
             let session_id = match response {
                 Response::Spawned { session_id } => session_id,
                 Response::Expired => bail!(Expired),
+                Response::NotAllowed => bail!(NotAllowed),
                 _ => bail!("monitor refused session"),
             };
             let (signals, rx) = mpsc::channel(8);

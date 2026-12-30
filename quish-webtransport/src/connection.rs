@@ -225,7 +225,7 @@ impl Pending {
         match wire::read_head(&mut self.recv).await {
             Ok(Head::Stream(session)) => Ok(Some(Incoming::Stream(Stream {
                 session,
-                send: SendStream(self.send),
+                send: SendStream(self.send, self.shared.quic.clone()),
                 recv: RecvStream(self.recv),
             }))),
             Ok(Head::Connect(connect)) => Ok(Some(Incoming::Request(Request {
@@ -332,7 +332,8 @@ impl Session {
         let explain = |error: Error| self.shared.close_reason().unwrap_or(error);
         let opened = self.shared.quic.open_bi().await;
         let (send, recv) = opened.map_err(|e| explain(e.into()))?;
-        let (mut send, recv) = (SendStream(send), RecvStream(recv));
+        let mut send = SendStream(send, self.shared.quic.clone());
+        let recv = RecvStream(recv);
         // The window of a new stream always has room for the header.
         if send
             .send(wire::stream_header(self.id).into())

@@ -702,6 +702,7 @@ fn check_config_refuses_what_a_start_refuses_privsep() {
     assert!(stdout.ends_with("configuration OK\n"), "{stdout}");
 
     Startup::new("no_such_key = 1").assert_refused("no_such_key");
+    Startup::new("allow_jump_to = ['web.internal']").assert_refused("allow_jump_to");
     Startup::new("privsep_user = 'nosuchuser'").assert_refused("no such user: nosuchuser");
     Startup::new("privsep_user = 'root'").assert_refused("as root user");
     Startup::new("require_composite_users = ['nosuchuser']").assert_refused("no such user");
@@ -794,6 +795,92 @@ async fn sessions_survive_a_change_of_the_client_address_privsep() {
         &test_password(),
     )
     .await;
+}
+
+/// The helper of a jump is an ordinary process of the user, for whom no shell starts.
+#[test]
+#[ignore]
+fn jump_helper_runs_as_the_user_and_ends_with_the_client_or_the_server_privsep() {
+    let _shell = LoginShell::set("/usr/sbin/nologin");
+    let dir = private_dir();
+    let config = dir.path().join("jump.toml");
+    std::fs::write(&config, "allow_jump_to = ['127.0.0.1:*']\n").unwrap();
+    let mut server = PrivsepServer::start_with_args(&["--config", config.to_str().unwrap()]);
+    let login = TestKey::authorize();
+    let key = login.dir.path().join("id");
+    let bastion = format!("{}@{}", test_user(), server.addr);
+    // A target that never answers, so that the jump stays open.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let home = server.client_home();
+    let config_dir = home.join(".config/quish");
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!("[defaults]\nidentity = '{}'\n", key.display()),
+    )
+    .unwrap();
+    let port = silent.local_addr().unwrap().port();
+    // Both servers are pinned, but nobody ever answers for the second.
+    let pinned = Command::new(quish_client())
+        .env("HOME", &home)
+        .args([
+            "known-hosts",
+            "add",
+            &format!("127.0.0.1:{port}"),
+            &server.fingerprint,
+        ])
+        .status()
+        .unwrap();
+    assert!(pinned.success());
+    for ends_first in ["client", "server"] {
+        let mut client = Command::new(quish_client())
+            .env("HOME", &home)
+            .args(["-J", &bastion, &format!("nobody@127.0.0.1:{port}"), "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (_, from) = silent.recv_from(&mut [0; 2048]).unwrap();
+        // The socket belongs to the user, not to root and not to the worker.
+        let owner = |port: u16| {
+            std::fs::read_to_string("/proc/net/udp")
+                .unwrap()
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    let local = fields[1].rsplit_once(':')?.1;
+                    (u16::from_str_radix(local, 16).unwrap() == port)
+                        .then(|| fields[7].parse::<u32>().unwrap())
+                })
+        };
+        let user = nix::unistd::User::from_name(&test_user()).unwrap().unwrap();
+        assert_eq!(owner(from.port()), Some(user.uid.as_raw()));
+        if ends_first == "client" {
+            let pid = nix::unistd::Pid::from_raw(client.id() as i32);
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        } else {
+            server.child.kill().unwrap();
+            server.child.wait().unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while owner(from.port()).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "helper outlived the {ends_first}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = client.kill();
+        client.wait().unwrap();
+        // Packets of the first round must not count for the second.
+        silent.set_nonblocking(true).unwrap();
+        while silent.recv_from(&mut [0; 2048]).is_ok() {}
+        silent.set_nonblocking(false).unwrap();
+    }
 }
 
 fn lifecycle_server() -> PrivsepServer {

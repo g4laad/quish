@@ -53,6 +53,10 @@ pub(crate) struct CpArgs {
     /// Secret HTTP/3 connect path. [default: host block `path`, else /quish]
     #[arg(long)]
     pub(crate) connect_path: Option<String>,
+    /// Go through another server, `[user@]host[:port][/path]` or an alias; `none`
+    /// ignores a configured one.
+    #[arg(short = 'J', long, value_name = "HOST")]
+    pub(crate) jump: Option<String>,
 }
 
 /// One side of a `quish cp` invocation.
@@ -205,7 +209,7 @@ fn wire_path(path: &Path) -> Result<&str> {
 
 /// Resolve a cp remote spec (`user`/`host` + `--port`) through the config
 /// aliases (the same merge matrix as the connect path), and choose what to log
-/// in with (see [`mux::Source`]).
+/// in with (see [`mux::Source`]) and where to jump.
 /// `--port` is `Option<u16>` so a missing flag lets a host block's `port` win,
 /// with 4433 as the final fallback. `--connect-path` is `Option<String>` for the
 /// same reason: a missing flag lets a host block's `path` win, with `/quish` as
@@ -215,7 +219,8 @@ fn resolve_cp_target(
     host: String,
     args: &CpArgs,
     cfg: &crate::config::ClientConfig,
-) -> Result<(crate::Target, mux::Source)> {
+) -> Result<(mux::Hop, Option<mux::Hop>)> {
+    let options = args.mux.resolve(&host, cfg);
     let raw = crate::RawTarget {
         user,
         host,
@@ -224,7 +229,13 @@ fn resolve_cp_target(
     };
     let resolved = crate::resolve_target(raw, cfg)?;
     let source = resolved.source(args.identity.as_deref())?;
-    Ok((resolved.target, source))
+    let jump = resolved.jump(args.jump.as_deref(), cfg)?;
+    let hop = mux::Hop {
+        target: resolved.target,
+        source,
+        options,
+    };
+    Ok((hop, jump))
 }
 
 /// Entry point from `main()`. Parses both specs, enforces exactly-one-remote
@@ -264,8 +275,7 @@ async fn copy(args: CpArgs, progress: &Progress) -> Result<i32> {
             },
             CpSpec::Local(local),
         ) => {
-            let options = args.mux.resolve(&host, &cfg);
-            let (target, source) = resolve_cp_target(user, host, &args, &cfg)?;
+            let (hop, jump) = resolve_cp_target(user, host, &args, &cfg)?;
             let (remote, final_path, is_tree) = spawn_blocking(move || -> Result<_> {
                 let remote = if remote.is_empty() {
                     ".".into()
@@ -284,7 +294,7 @@ async fn copy(args: CpArgs, progress: &Progress) -> Result<i32> {
                 Ok((remote, final_path, is_tree))
             })
             .await??;
-            mux::run(&target, &source, options, async |conn| {
+            mux::run(hop, jump, async |conn| {
                 interruptible(async {
                     if !is_tree {
                         let code =
@@ -325,9 +335,8 @@ async fn copy(args: CpArgs, progress: &Progress) -> Result<i32> {
                 Ok((local, meta, remote))
             })
             .await??;
-            let options = args.mux.resolve(&host, &cfg);
-            let (target, source) = resolve_cp_target(user, host, &args, &cfg)?;
-            mux::run(&target, &source, options, async |conn| {
+            let (hop, jump) = resolve_cp_target(user, host, &args, &cfg)?;
+            mux::run(hop, jump, async |conn| {
                 if meta.is_dir() {
                     let root_mode = meta.permissions().mode() & 0o777;
                     progress.start_tree();
@@ -1960,6 +1969,7 @@ mod tests {
             identity: None,
             port,
             connect_path,
+            jump: None,
         }
     }
 
@@ -1971,6 +1981,7 @@ mod tests {
             port: None,
             user: None,
             path: Some(path.into()),
+            jump: None,
             identity: None,
             escape: None,
             local_forward: vec![],
@@ -1985,9 +1996,9 @@ mod tests {
         cfg.hosts
             .insert("box".into(), block_with_path("host.example.com", "/custom"));
         let args = cp_args(None, None);
-        let (target, _) = resolve_cp_target(None, "box".into(), &args, &cfg).unwrap();
-        assert_eq!(target.host, "host.example.com");
-        assert_eq!(target.path, "/custom");
+        let (hop, _) = resolve_cp_target(None, "box".into(), &args, &cfg).unwrap();
+        assert_eq!(hop.target.host, "host.example.com");
+        assert_eq!(hop.target.path, "/custom");
     }
 
     // An explicit --connect-path still overrides a block's `path`.
@@ -1997,8 +2008,8 @@ mod tests {
         cfg.hosts
             .insert("box".into(), block_with_path("host.example.com", "/custom"));
         let args = cp_args(None, Some("/flag".into()));
-        let (target, _) = resolve_cp_target(None, "box".into(), &args, &cfg).unwrap();
-        assert_eq!(target.path, "/flag");
+        let (hop, _) = resolve_cp_target(None, "box".into(), &args, &cfg).unwrap();
+        assert_eq!(hop.target.path, "/flag");
     }
 
     #[test]
@@ -2014,7 +2025,7 @@ mod tests {
             let error = resolve(flag).err().unwrap().to_string();
             assert!(error.contains("must start with '/'"), "{error}");
         }
-        assert_eq!(resolve(Some("/flag")).unwrap().0.path, "/flag");
+        assert_eq!(resolve(Some("/flag")).unwrap().0.target.path, "/flag");
     }
 
     // No flag and no block: the built-in default.
@@ -2022,8 +2033,7 @@ mod tests {
     fn cp_defaults_to_quish_path() {
         let cfg = crate::config::ClientConfig::default();
         let args = cp_args(None, None);
-        let (target, _) =
-            resolve_cp_target(None, "literal.example.com".into(), &args, &cfg).unwrap();
-        assert_eq!(target.path, quish_proto::DEFAULT_PATH);
+        let (hop, _) = resolve_cp_target(None, "literal.example.com".into(), &args, &cfg).unwrap();
+        assert_eq!(hop.target.path, quish_proto::DEFAULT_PATH);
     }
 }

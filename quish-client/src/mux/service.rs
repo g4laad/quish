@@ -349,6 +349,7 @@ mod tests {
         let supported = Capabilities {
             exec_terminal: true,
             copy_errors: true,
+            jump: true,
         };
         for stopped in [false, true] {
             let dir = tempfile::tempdir_in("/tmp")?;

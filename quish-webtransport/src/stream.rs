@@ -1,8 +1,12 @@
 //! Streams of a session. Application codes are mapped into the range that
 //! WebTransport reserves in the HTTP/3 error space (section 4.4).
 
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
 use bytes::Bytes;
 use quinn::VarInt;
+use tokio::task::JoinSet;
 
 /// Why a stream direction ended early. `None` is a code outside the application
 /// range, for example because the whole session is gone.
@@ -26,11 +30,76 @@ fn decode(code: VarInt) -> Option<u32> {
     web_transport_proto::error_from_http3(code.into_inner())
 }
 
+/// What Quinn allows by default. Enough for 100 ms at 800 Mbit/s.
+const SEND_WINDOW: u64 = 10_000_000;
+
+/// While it exists, the whole connection holds back only about as much data as the
+/// network takes in one round trip. For streams that carry another connection:
+/// that one only notices congestion if its packets do not wait here.
+#[derive(Debug)]
+pub struct ShortQueue {
+    quic: quinn::Connection,
+    /// The task may be in the middle of a refresh when this ends.
+    ended: Arc<Mutex<bool>>,
+    _refresh: JoinSet<()>,
+}
+
+impl ShortQueue {
+    fn new(quic: quinn::Connection) -> Self {
+        let mut refresh = JoinSet::new();
+        let connection = quic.clone();
+        let ended = Arc::new(Mutex::new(false));
+        let seen = ended.clone();
+        // Other streams may send while the one that this is for is idle.
+        refresh.spawn(async move {
+            loop {
+                {
+                    let ended = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *ended {
+                        return;
+                    }
+                    shorten(&connection);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        Self {
+            quic,
+            ended,
+            _refresh: refresh,
+        }
+    }
+
+    /// Follow the network. Call it before sending.
+    pub fn refresh(&self) {
+        shorten(&self.quic);
+    }
+}
+
+impl Drop for ShortQueue {
+    fn drop(&mut self) {
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        *ended = true;
+        // Another one on the same connection sets it again soon.
+        self.quic.set_send_window(SEND_WINDOW);
+    }
+}
+
+/// One congestion window is on its way, and one more is ready to follow it.
+fn shorten(quic: &quinn::Connection) {
+    let window = quic.stats().path.cwnd.saturating_mul(2);
+    quic.set_send_window(window.clamp(32 * 1024, SEND_WINDOW));
+}
+
 /// Dropping it finishes the stream, as in Quinn. Reset it to report a failure.
 #[derive(Debug)]
-pub struct SendStream(pub(crate) quinn::SendStream);
+pub struct SendStream(pub(crate) quinn::SendStream, pub(crate) quinn::Connection);
 
 impl SendStream {
+    pub fn short_queue(&self) -> ShortQueue {
+        ShortQueue::new(self.1.clone())
+    }
+
     /// Not cancel-safe: part of `data` may already be queued.
     pub async fn send(&mut self, data: Bytes) -> Result<(), StreamError> {
         self.0.write_chunk(data).await.map_err(|error| match error {

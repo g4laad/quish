@@ -305,6 +305,7 @@ fn serve_with(
         registry: Arc::new(registry),
         challenges: Default::default(),
         admission_lifetime: Duration::from_secs(60),
+        jump_targets: Default::default(),
     };
     let limiter = super::RateLimiter::new(limits, Duration::ZERO, Duration::ZERO);
     let server = shared(backend, limiter, login_deadline);
@@ -569,6 +570,7 @@ async fn dev_admission_rejects_wall_expiry_even_with_a_live_monotonic_timer() {
         )),
         challenges: ChallengeStore::default(),
         admission_lifetime: Duration::from_secs(60),
+        jump_targets: Default::default(),
     };
     let deadline = Deadline::from_remaining(Duration::from_secs(60), Some(SystemTime::UNIX_EPOCH));
     let grant = Grant::issue(1).unwrap();

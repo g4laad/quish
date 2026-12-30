@@ -7,7 +7,10 @@ use quish_auth::pubkey::{Identity, KeyFile};
 use tokio::task::spawn_blocking;
 use zeroize::Zeroizing;
 
-use crate::{agent::Agent, prompt};
+use crate::{
+    agent::Agent,
+    prompt::{self, Asker},
+};
 
 const ATTEMPTS: usize = 3;
 
@@ -20,13 +23,13 @@ pub(crate) enum Signer {
 impl Signer {
     /// Read the file. If its private key is encrypted or absent, look for the key in
     /// the SSH agent before asking for a passphrase.
-    pub(crate) async fn open(path: &Path) -> Result<Self> {
+    pub(crate) async fn open(path: &Path, asker: &Asker) -> Result<Self> {
         let name = path.display();
         match read(path)? {
             KeyFile::Private(identity) if !identity.is_locked() => Ok(Self::File(identity)),
             KeyFile::Private(identity) => match Agent::with_key(identity.public()).await {
                 Ok(agent) => Ok(Self::Agent(agent)),
-                Err(reason) => unlock(identity, path)
+                Err(reason) => unlock(identity, path, asker)
                     .await
                     .map(Self::File)
                     // Without a terminal, the agent was the only chance.
@@ -53,8 +56,8 @@ pub(crate) fn read(path: &Path) -> Result<KeyFile> {
     KeyFile::from_openssh(&contents).with_context(|| format!("identity {}", path.display()))
 }
 
-async fn unlock(mut identity: Box<Identity>, path: &Path) -> Result<Box<Identity>> {
-    let question = format!("Passphrase for {}: ", path.display());
+async fn unlock(mut identity: Box<Identity>, path: &Path, asker: &Asker) -> Result<Box<Identity>> {
+    let question = asker.name(&format!("Passphrase for {}: ", path.display()));
     for _ in 0..ATTEMPTS {
         let passphrase = prompt::ask(&question, false)
             .await
