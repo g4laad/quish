@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+use quish_proto::Capabilities;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::Duration;
 use tokio::{
@@ -26,7 +27,7 @@ pub(super) enum Request {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
-    Attached(Token, u64, Duration),
+    Attached(Token, u64, Duration, Capabilities),
     Status(Status),
     Untrusted,
     Refused,

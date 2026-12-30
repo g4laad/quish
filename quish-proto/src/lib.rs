@@ -33,6 +33,71 @@ pub const HEADER_LIFETIME_MS: &str = "quish-lifetime-ms";
 /// Successful login response: authenticated account, encoded by [`account_header`].
 pub const HEADER_ACCOUNT: &str = "quish-account";
 
+/// Successful login response: the server's [`Capabilities`]. Never sent with a
+/// refusal, which must not reveal anything about the server.
+pub const HEADER_CAPABILITIES: &str = "quish-capabilities";
+
+/// Limit for the value of [`HEADER_CAPABILITIES`].
+const MAX_CAPABILITIES_LEN: usize = 1024;
+
+/// Optional features of a server, which it lists by name. They only add
+/// something: an incompatible change bumps [`PROTOCOL`] instead. A client checks
+/// for a feature before it opens a channel that needs it.
+///
+/// The process behind a shared login passes this on as it is, so a new field also
+/// changes the client's local protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// `exec-terminal`: commands can have a terminal.
+    pub exec_terminal: bool,
+}
+
+impl Capabilities {
+    const EXEC_TERMINAL: &str = "exec-terminal";
+
+    /// The value of [`HEADER_CAPABILITIES`].
+    pub fn encode(self) -> String {
+        let names = [(self.exec_terminal, Self::EXEC_TERMINAL)];
+        let supported: Vec<_> = names
+            .into_iter()
+            .filter_map(|(supported, name)| supported.then_some(name))
+            .collect();
+        supported.join(",")
+    }
+
+    /// Without the header, a server has none, like all before 0.5.0. `None` if it
+    /// is malformed or repeated.
+    pub fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
+        if !headers.contains_key(HEADER_CAPABILITIES) {
+            return Some(Self::default());
+        }
+        Self::parse(single_header(headers, HEADER_CAPABILITIES)?)
+    }
+
+    /// Lowercase names separated by commas, which spaces may surround. Unknown
+    /// names are ignored: the server may be newer.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut capabilities = Self::default();
+        if value.is_empty() {
+            return Some(capabilities);
+        }
+        if value.len() > MAX_CAPABILITIES_LEN {
+            return None;
+        }
+        for name in value.split(',') {
+            let name = name.trim_matches(' ');
+            let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+            if name.is_empty() || !name.bytes().all(valid) {
+                return None;
+            }
+            if name == Self::EXEC_TERMINAL {
+                capabilities.exec_terminal = true;
+            }
+        }
+        Some(capabilities)
+    }
+}
+
 /// Why a channel stream was reset, or is no longer read. These are WebTransport
 /// application error codes; 0 is left for streams that end without a reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +542,54 @@ mod tests {
     #[test]
     fn account_header_preserves_utf8_and_case() {
         assert_eq!(account_header("Zoë"), "5a6fc3ab");
+    }
+
+    #[test]
+    fn capabilities_ignore_unknown_names_and_refuse_malformed_lists() {
+        let none = Capabilities::default();
+        let terminal = Capabilities {
+            exec_terminal: true,
+        };
+        assert_eq!(terminal.encode(), "exec-terminal");
+        let longest = format!("exec-terminal,{}", "x".repeat(1024 - 14));
+        for (value, expected) in [
+            ("", Some(none)),
+            ("exec-terminal", Some(terminal)),
+            ("other,exec-terminal,sha3-512", Some(terminal)),
+            (" other , exec-terminal ", Some(terminal)),
+            ("exec-terminal,exec-terminal", Some(terminal)),
+            ("exec-terminals,exec", Some(none)),
+            (&longest, Some(terminal)),
+            (&format!("{longest}x"), None),
+            (",", None),
+            (" ", None),
+            ("exec-terminal,", None),
+            ("Exec-Terminal", None),
+            ("exec terminal", None),
+            ("exec-terminal;q=1", None),
+            ("exec-términal", None),
+        ] {
+            assert_eq!(Capabilities::parse(value), expected, "{value:?}");
+        }
+        for capabilities in [none, terminal] {
+            let encoded = capabilities.encode();
+            assert_eq!(Capabilities::parse(&encoded), Some(capabilities));
+        }
+    }
+
+    #[test]
+    fn capabilities_come_from_at_most_one_ascii_header() {
+        let mut headers = http::HeaderMap::new();
+        let read = Capabilities::from_headers;
+        assert_eq!(read(&headers), Some(Capabilities::default()));
+        let value = http::HeaderValue::from_static("exec-terminal");
+        headers.insert(HEADER_CAPABILITIES, value.clone());
+        assert!(read(&headers).unwrap().exec_terminal);
+        headers.append(HEADER_CAPABILITIES, value);
+        assert_eq!(read(&headers), None);
+        let value = http::HeaderValue::from_bytes(b"exec-terminal,\xe9").unwrap();
+        headers.insert(HEADER_CAPABILITIES, value);
+        assert_eq!(read(&headers), None);
     }
 
     #[test]

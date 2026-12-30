@@ -13,7 +13,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Buf;
 use quish_client::{Admission, Channel, ChannelReader, ChannelWriter, Connection, local};
-use quish_proto::{ChannelMessage, ChannelOpen, LEN_PREFIX};
+use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, LEN_PREFIX};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -26,6 +26,7 @@ type Dial = Pin<Box<dyn Future<Output = Result<UnixStream>> + Send>>;
 
 pub(crate) struct Shared {
     admission: Admission,
+    capabilities: Capabilities,
     dial: Box<dyn Fn() -> Dial + Send + Sync>,
     closed: watch::Receiver<bool>,
 }
@@ -48,11 +49,13 @@ async fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
 impl Shared {
     pub(crate) fn new(
         admission: Admission,
+        capabilities: Capabilities,
         dial: impl Fn() -> Dial + Send + Sync + 'static,
         closed: watch::Receiver<bool>,
     ) -> Self {
         Self {
             admission,
+            capabilities,
             dial: Box::new(dial),
             closed,
         }
@@ -84,6 +87,10 @@ impl Shared {
 impl Connection for Shared {
     fn admission(&self) -> &Admission {
         &self.admission
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
     }
 
     async fn closed(&self) {

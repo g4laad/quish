@@ -1253,6 +1253,9 @@ mod tests {
         fn admission(&self) -> &quish_client::Admission {
             &self.admission
         }
+        fn capabilities(&self) -> quish_proto::Capabilities {
+            Default::default()
+        }
     }
 
     fn listing(mode: u32, entries: &[(&[u8], EntryKind, u32)]) -> Vec<u8> {
@@ -1491,6 +1494,9 @@ mod tests {
             }
             fn admission(&self) -> &Admission {
                 &self.admission
+            }
+            fn capabilities(&self) -> quish_proto::Capabilities {
+                Default::default()
             }
         }
 

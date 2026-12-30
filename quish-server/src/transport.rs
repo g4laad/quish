@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use http::{HeaderName, HeaderValue, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quish_auth::{ChallengeResponse, ConnInfo, Registry, Verdict};
-use quish_proto::{ResetCode, single_header};
+use quish_proto::{Capabilities, ResetCode, single_header};
 use quish_webtransport::{ConnectResponse, Incoming, Pending, Request, Session, Stream};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -116,6 +116,11 @@ const DELIVERY_QUIET: Duration = Duration::from_millis(500);
 /// rejected (the connection stays up; anti-enumeration is preserved). Overridable
 /// via config file / `--max-auth-fails`; this is the built-in fallback.
 pub(crate) const DEFAULT_MAX_AUTH_FAILS: u32 = 6;
+
+/// What this program can do, whatever its settings allow.
+const CAPABILITIES: Capabilities = Capabilities {
+    exec_terminal: false,
+};
 
 /// CLOCK_MONOTONIC pauses during suspend. Keep the verified absolute expiry
 /// too, and check both clocks before admitting work.
@@ -713,6 +718,10 @@ impl Connection {
             .with_header(
                 HeaderName::from_static(quish_proto::HEADER_LIFETIME_MS),
                 remaining.to_string().try_into()?,
+            )
+            .with_header(
+                HeaderName::from_static(quish_proto::HEADER_CAPABILITIES),
+                CAPABILITIES.encode().try_into()?,
             );
         let ready = Login::Ready {
             grant,

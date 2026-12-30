@@ -179,6 +179,16 @@ fn unauthorized(challenge: Option<&quish_proto::Challenge>) -> ConnectResponse {
     response
 }
 
+/// What a server of version 0.4 answers.
+fn login_response(lifetime_ms: &'static str) -> ConnectResponse {
+    ConnectResponse::default()
+        .with_protocol(quish_proto::PROTOCOL)
+        .with_header(
+            HeaderName::from_static(quish_proto::HEADER_LIFETIME_MS),
+            HeaderValue::from_static(lifetime_ms),
+        )
+}
+
 impl Peer {
     fn retire(&self) -> Result<()> {
         Action::Retire {
@@ -221,12 +231,7 @@ impl Peer {
 
     async fn login_for(&mut self, token: Option<&str>, lifetime_ms: &'static str) {
         let request = self.accept_login(token).await;
-        let response = ConnectResponse::default()
-            .with_protocol(quish_proto::PROTOCOL)
-            .with_header(
-                HeaderName::from_static(quish_proto::HEADER_LIFETIME_MS),
-                HeaderValue::from_static(lifetime_ms),
-            );
+        let response = login_response(lifetime_ms);
         self.session = Some(request.accept(response).await.unwrap());
     }
 
@@ -597,6 +602,42 @@ async fn login_without_our_protocol_cannot_confirm_a_rotated_pin() {
     })
     .await
     .unwrap();
+}
+
+/// Every server before 0.5.0 sends none. Whatever a server sends must be valid.
+#[tokio::test]
+async fn login_reads_the_capabilities_or_their_absence() {
+    let name = HeaderName::from_static(quish_proto::HEADER_CAPABILITIES);
+    for (value, supported) in [
+        (None, Some(false)),
+        (Some("new-feature,exec-terminal"), Some(true)),
+        (Some("Exec-Terminal"), None),
+    ] {
+        let (transport, host, mut peer) = pair().await;
+        let client =
+            async { Driver::authenticate(transport, &host, url(), authorization(), None).await };
+        let server = async {
+            let mut response = login_response("60000");
+            if let Some(value) = value {
+                response = response.with_header(name.clone(), HeaderValue::from_static(value));
+            }
+            let request = peer.accept_login(None).await;
+            peer.session = Some(request.accept(response).await.unwrap());
+        };
+        let (driver, ()) = timeout(DEADLINE, async { tokio::join!(client, server) })
+            .await
+            .unwrap();
+        match supported {
+            Some(supported) => {
+                let capabilities = driver.unwrap().channels().capabilities();
+                assert_eq!(capabilities.exec_terminal, supported, "{value:?}");
+            }
+            None => {
+                let error = driver.err().expect("malformed list accepted");
+                assert!(error.to_string().contains("capabilities"), "{error:#}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

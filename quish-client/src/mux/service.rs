@@ -149,11 +149,9 @@ impl<C: Connection> Master<'_, C> {
         mut socket: UnixStream,
         id: u64,
     ) -> Result<(mpsc::Sender<Incoming>, impl Future<Output = u64>)> {
-        wire::send(
-            &mut socket,
-            &Reply::Attached(self.generation, id, self.conn.admission().remaining()),
-        )
-        .await?;
+        let remaining = self.conn.admission().remaining();
+        let reply = Reply::Attached(self.generation, id, remaining, self.conn.capabilities());
+        wire::send(&mut socket, &reply).await?;
         let (tx, rx) = mpsc::channel(PER_LEASE);
         Ok((tx, self.lease(socket, id, rx)))
     }
@@ -306,6 +304,7 @@ pub(crate) async fn with_lease(
     let deadline = Instant::now() + conn.admission().remaining();
     let shared = relay::Shared::new(
         quish_client::Admission::new(deadline, deadline),
+        conn.capabilities(),
         move || {
             let dispatch = dispatch.clone();
             let tickets = tickets.clone();
@@ -338,6 +337,7 @@ mod tests {
     use super::super::Runtime;
     use super::*;
     use quish_client::Admission;
+    use quish_proto::Capabilities;
 
     /// A lease that outlives its login must not block the next login, unless the
     /// user stopped the master to keep new ones out.
@@ -346,6 +346,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let key = "a".repeat(64);
+        let supported = Capabilities {
+            exec_terminal: true,
+        };
         for stopped in [false, true] {
             let dir = tempfile::tempdir_in("/tmp")?;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
@@ -367,6 +370,7 @@ mod tests {
             let (_live, closed) = tokio::sync::watch::channel(false);
             let conn = relay::Shared::new(
                 Admission::new(until, until),
+                supported,
                 || Box::pin(async { anyhow::bail!("no channels") }),
                 closed,
             );
@@ -374,9 +378,11 @@ mod tests {
             let master = run(&mut listener, first, &key, Duration::ZERO, &host, &conn);
             let exchange = async {
                 wire::send(&mut lease, &Request::Attach(key.clone())).await?;
-                let Reply::Attached(generation, ..) = wire::recv(&mut lease).await? else {
+                let Reply::Attached(generation, .., passed_on) = wire::recv(&mut lease).await?
+                else {
                     panic!("no lease");
                 };
+                assert_eq!(passed_on, supported);
                 let generation = quish_proto::lowercase_hex(&generation);
                 if stopped {
                     let mut control = runtime.connect(&key).await?.unwrap();
@@ -439,6 +445,7 @@ mod tests {
         let (_live, closed) = tokio::sync::watch::channel(false);
         let conn = relay::Shared::new(
             Admission::new(until, until),
+            Capabilities::default(),
             move || {
                 let opens = opens.clone();
                 Box::pin(async move {

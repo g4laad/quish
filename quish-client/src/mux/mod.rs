@@ -304,6 +304,12 @@ impl Connection for Session<'_> {
             Self::Shared(c) => c.admission(),
         }
     }
+    fn capabilities(&self) -> quish_proto::Capabilities {
+        match self {
+            Self::Direct(c) => c.capabilities(),
+            Self::Shared(c) => c.capabilities(),
+        }
+    }
     async fn open_channel(&self, open: &quish_proto::ChannelOpen) -> Result<Channel> {
         match self {
             Self::Direct(c) => c.open_channel(open).await,
@@ -348,8 +354,8 @@ pub(crate) async fn run(
                 wire::recv(&mut lease).await
             };
             match reply.await {
-                Ok(Reply::Attached(generation, lease_id, lifetime)) => {
-                    return Ok((lease, generation, lease_id, lifetime));
+                Ok(Reply::Attached(generation, lease_id, lifetime, capabilities)) => {
+                    return Ok((lease, generation, lease_id, lifetime, capabilities));
                 }
                 Ok(Reply::Untrusted) => {
                     bail!("shared host trust changed; refusing attachment")
@@ -369,7 +375,7 @@ pub(crate) async fn run(
             }
         }
     });
-    let (mut lease, generation, lease_id, lifetime) =
+    let (mut lease, generation, lease_id, lifetime, capabilities) =
         interruptible(async { attach.await.context("master startup timed out")? })
             .await
             .inspect_err(|_| tracing::debug!("master admission denied"))?;
@@ -385,6 +391,7 @@ pub(crate) async fn run(
     let (tickets, requests) = mpsc::channel(8);
     let shared = relay::Shared::new(
         Admission::new(deadline, deadline),
+        capabilities,
         move || {
             let runtime = runtime.clone();
             let id = id.clone();

@@ -1759,7 +1759,9 @@ fn totp_composite_login_requires_both_factors() {
 #[ignore]
 async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
     use http::StatusCode;
-    use quish_proto::{ChallengeAnswer, HEADER_CHALLENGE, HEADER_CHALLENGE_RESPONSE};
+    use quish_proto::{
+        ChallengeAnswer, HEADER_CAPABILITIES, HEADER_CHALLENGE, HEADER_CHALLENGE_RESPONSE,
+    };
 
     lifecycle::bounded(async {
         let (secret, raw) = totp_secret();
@@ -1770,6 +1772,7 @@ async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
         let response = owner.exchange(login.clone()).await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);
         assert!(!response.headers.contains_key(quish_proto::HEADER_ACCOUNT));
+        assert!(!response.headers.contains_key(HEADER_CAPABILITIES));
         let challenge =
             quish_proto::decode_challenge(response.headers[HEADER_CHALLENGE].to_str().unwrap())
                 .unwrap();
@@ -1788,6 +1791,7 @@ async fn lifecycle_totp_challenge_is_connection_bound_and_single_use() {
         let foreign = stranger.exchange(login.clone()).await;
         assert_eq!(foreign.status, StatusCode::UNAUTHORIZED);
         assert!(!foreign.headers.contains_key(HEADER_CHALLENGE));
+        assert!(!foreign.headers.contains_key(HEADER_CAPABILITIES));
         stranger.expect_unauthorized_channel().await;
         let success = owner.exchange(login.clone()).await;
         assert_eq!(success.status, StatusCode::OK);

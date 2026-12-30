@@ -46,6 +46,25 @@ stream of the session, without credentials or a further round trip. Streams carr
 length-prefixed postcard frames (64 KiB cap). A stream that ends early has a reset
 code that says why, for example an expired login.
 
+#### Capabilities
+
+A server lists its optional features in the answer to a successful login, never in a
+refusal:
+
+```http
+quish-capabilities: exec-terminal
+```
+
+The names are lowercase and separated by commas, at most 1 KiB altogether. A client
+ignores names that it does not know. Without the header, as from every server before
+0.5.0, there are none. The client checks for a feature before it opens a channel
+that needs it, and otherwise says which server version has it. It never tries and
+guesses, because an older server only drops a request that it does not know.
+
+A new name may only add something and describes what the server can do, not which
+settings are on. A change that breaks older peers needs a new protocol version
+instead.
+
 #### Conformance
 
 `quish-webtransport` implements

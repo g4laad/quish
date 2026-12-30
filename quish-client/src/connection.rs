@@ -5,7 +5,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, StatusCode};
-use quish_proto::{ChannelOpen, single_header};
+use quish_proto::{Capabilities, ChannelOpen, single_header};
 use quish_webtransport::{Answer, ConnectRequest, Session, Url, code::H3_NO_ERROR};
 use tokio::time::Instant;
 use tracing::info;
@@ -30,6 +30,7 @@ pub(crate) struct Direct {
     /// Closes the QUIC connection when dropped, so it comes after the session.
     connection: quish_webtransport::Connection,
     admission: Admission,
+    capabilities: Capabilities,
 }
 
 /// Waiting for a sent close takes three probe timeouts, normally far less.
@@ -116,7 +117,7 @@ impl Driver {
         let connection = quish_webtransport::Connection::new(socket.transport.clone())
             .await
             .context("HTTP/3 handshake")?;
-        let (session, earliest, deadline) =
+        let (session, earliest, deadline, capabilities) =
             match login(&connection, host, &url, authorization, shared_user).await {
                 Ok(login) => login,
                 Err(error) => {
@@ -132,6 +133,7 @@ impl Driver {
                 session,
                 connection,
                 admission,
+                capabilities,
             },
         })
     }
@@ -302,7 +304,7 @@ async fn login(
     url: &Url,
     authorization: HeaderValue,
     shared_user: Option<&str>,
-) -> Result<(Session, Instant, Instant)> {
+) -> Result<(Session, Instant, Instant, Capabilities)> {
     let mut answer = None;
     for round in 0..=MAX_CHALLENGE_ROUNDS {
         let req = login_request(url, &authorization, answer.take());
@@ -330,11 +332,13 @@ async fn login(
                 let deadline = received
                     .checked_add(lifetime)
                     .context("login lifetime overflow")?;
+                let capabilities = Capabilities::from_headers(&resp.headers)
+                    .context("invalid server capabilities")?;
                 if let Some(login) = pending {
                     login.confirm()?;
                 }
                 info!(challenge_rounds = round, "session authenticated");
-                return Ok((session, sent + lifetime, deadline));
+                return Ok((session, sent + lifetime, deadline, capabilities));
             }
             Answer::Refused(resp) => resp,
         };
@@ -403,6 +407,10 @@ impl Connection for Direct {
 
     fn admission(&self) -> &Admission {
         &self.admission
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
     }
 
     /// The server only answers with the channel's own frames. If it does not admit

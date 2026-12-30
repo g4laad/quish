@@ -240,6 +240,8 @@ impl Client {
             quish_proto::account_header(expected_user.as_ref())
         );
         assert!(values.next().is_none(), "duplicate authenticated account");
+        let capabilities = response.headers.get(quish_proto::HEADER_CAPABILITIES);
+        assert!(capabilities.is_some(), "missing capabilities");
         let lifetimes = response.headers.get_all(quish_proto::HEADER_LIFETIME_MS);
         let mut values = lifetimes.iter();
         let value = values
@@ -456,7 +458,12 @@ async fn failed_login_does_not_admit_channels() {
         let request = client.login_request(quish_auth::basic_header("nonexistent", "wrong"));
         let response = client.exchange(request).await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);
-        assert!(!response.headers.contains_key(quish_proto::HEADER_ACCOUNT));
+        for header in [
+            quish_proto::HEADER_ACCOUNT,
+            quish_proto::HEADER_CAPABILITIES,
+        ] {
+            assert!(!response.headers.contains_key(header), "{header}");
+        }
         client.expect_unauthorized_channel().await;
     })
     .await;

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use quish_proto::{ChannelMessage, ChannelOpen, FrameDecoder, ResetCode};
+use quish_proto::{Capabilities, ChannelMessage, ChannelOpen, FrameDecoder, ResetCode};
 use quish_webtransport::{RecvStream, SendStream, StreamError};
 use tokio::{
     io::AsyncWriteExt,
@@ -18,6 +18,9 @@ pub trait Connection: Sync {
     /// Transport loss cancels work. A draining session only ends admission.
     fn closed(&self) -> impl Future<Output = ()> + Send;
     fn admission(&self) -> &Admission;
+    /// What the server supports. Check it before opening a channel that not every
+    /// server knows: an older one just drops such a request.
+    fn capabilities(&self) -> Capabilities;
 }
 
 /// A server-side expiry can precede the local deadline. Wake listeners but

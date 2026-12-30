@@ -533,6 +533,9 @@ pub(crate) async fn timeout_then_retry(
             Answer::Accepted(response, _) | Answer::Refused(response) => response,
         };
         assert_eq!(response.status, status);
+        // A refusal says nothing about the server.
+        let capabilities = response.headers.get(quish_proto::HEADER_CAPABILITIES);
+        assert_eq!(capabilities.is_some(), status == StatusCode::OK);
         if status == StatusCode::UNAUTHORIZED {
             assert!(!response.headers.contains_key(quish_proto::HEADER_CHALLENGE));
             assert_eq!(context.server.limiter.backoff(peer.ip()), delay);
