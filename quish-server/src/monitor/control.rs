@@ -760,6 +760,12 @@ mod tests {
 
     impl Log {
         fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing::{Dispatch, subscriber::NoSubscriber};
+            // While only one subscriber exists, a record that another test's thread
+            // reaches first is disabled for good, because that thread has none.
+            static SECOND: std::sync::LazyLock<Dispatch> =
+                std::sync::LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
+            std::sync::LazyLock::force(&SECOND);
             let log = self.clone();
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
