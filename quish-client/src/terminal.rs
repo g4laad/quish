@@ -136,7 +136,7 @@ pub(crate) async fn run_channel(
     tokio::select! {
         biased;
         // Before the input, which has ended by then.
-        Ok(()) = left => {
+        Ok(_input) = left => {
             // The cursor is somewhere in the output.
             show(format_args!("\r\n"));
             Err(anyhow::Error::msg(Disconnected))
@@ -268,7 +268,8 @@ async fn resized(winch: &mut Option<tokio::signal::unix::Signal>) {
     }
 }
 
-type Stdin = mpsc::Receiver<std::io::Result<Option<Vec<u8>>>>;
+type Chunk = std::io::Result<Option<Vec<u8>>>;
+type Stdin = mpsc::Receiver<Chunk>;
 
 async fn read_stdin(stdin: &mut Option<Stdin>) -> Result<Option<Vec<u8>>> {
     match stdin {
@@ -398,11 +399,12 @@ fn hang_up(signal: Signal) -> anyhow::Error {
 /// Send EOF explicitly; a lost reader thread is not a successful read.
 ///
 /// Look for escape sequences here and not where the input is sent: that can be
-/// stuck, which is when the user needs `leave`.
+/// stuck, which is when the user needs `leave`. That gets the sender: closing the
+/// input would look like a lost reader to whoever polls it first.
 fn spawn_stdin(
     mut stdin: impl Read + Send + 'static,
     mut filter: Filter,
-    leave: oneshot::Sender<()>,
+    leave: oneshot::Sender<mpsc::Sender<Chunk>>,
 ) -> Stdin {
     let (tx, rx) = mpsc::channel(64);
     std::thread::spawn(move || {
@@ -415,7 +417,7 @@ fn spawn_stdin(
                         show(format_args!("{}", filter.help()));
                     }
                     if typed.disconnect {
-                        let _ = leave.send(());
+                        let _ = leave.send(tx);
                         return;
                     }
                     if typed.data.is_empty() {
@@ -466,6 +468,18 @@ async fn read_output(mut reader: ChannelReader, tx: mpsc::Sender<Result<ChannelM
 mod tests {
     use super::*;
     use std::io::{self, ErrorKind};
+
+    #[test]
+    fn disconnecting_does_not_look_like_a_lost_reader() {
+        let (leave, left) = oneshot::channel();
+        let escape = Filter::new(Escape::Char(b'~'));
+        let mut input = spawn_stdin(io::Cursor::new(b"~."), escape, leave);
+        let _input = left.blocking_recv().unwrap();
+        assert_eq!(
+            input.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty
+        );
+    }
 
     #[test]
     fn printable_escapes_controls_and_keeps_text() {
