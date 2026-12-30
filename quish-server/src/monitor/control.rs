@@ -241,7 +241,8 @@ async fn control_loop(
                     continue;
                 }
                 let user = quish_auth::claimed_user(authorization.as_deref());
-                if !auth.has_capacity(user.as_deref()) {
+                let password = quish_auth::is_password(authorization.as_deref());
+                if !auth.has_capacity(user.as_deref(), password) {
                     info!(parent: &span, failure_category = "capacity", "authentication denied");
                     reply(&sock, id, Response::Denied).await?;
                     continue;
@@ -249,7 +250,7 @@ async fn control_loop(
                 let registry = registry.clone();
                 let verdict =
                     async move { registry.verdict(authorization.as_deref(), &conn).await };
-                auth.start(id, conn_id, peer, user, verdict.instrument(span));
+                auth.start(id, conn_id, peer, user, password, verdict.instrument(span));
             }
             Request::Admit { grant } => {
                 let response = match st.login(grant) {
@@ -797,7 +798,9 @@ mod tests {
         )
         .with_account_ids(test_uid)
         .unwrap()
-        .with_account_check(|_, peer, _| peer != IpAddr::from([192, 0, 2, 9]));
+        .with_account_check(|_, peer, _| {
+            Box::pin(async move { peer != IpAddr::from([192, 0, 2, 9]) })
+        });
         run_sessions([], Arc::new(registry), async |client, []| {
             let attempt = async |conn_id, peer: &str, name: &str| {
                 let request = Request::Authenticate {
@@ -1861,13 +1864,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saturated_auth_reserves_control_and_shutdown_cancels_jobs() {
+    async fn stalled_passwords_leave_room_for_keys_and_control_and_end_at_shutdown() {
         let gate = Arc::new(Gate::default());
         let registry = test_registry(vec![Box::new(Delayed(gate.clone()))]);
         run_sessions([1], registry, async |client, [session_id]| {
             let client = Arc::new(client);
             let mut jobs = JoinSet::new();
-            for index in 0..ipc::AUTH_LIMIT {
+            for index in 0..ipc::PASSWORD_LIMIT {
                 let client = client.clone();
                 jobs.spawn(async move { call(&client, auth(10 + index as u64)).await });
                 gate.entered.notified().await;
@@ -1876,8 +1879,13 @@ mod tests {
             tokio::pin!(overflow);
             tokio::select! {
                 biased;
-                _ = &mut overflow => panic!("auth capacity exceeded"),
+                _ = &mut overflow => panic!("password capacity exceeded"),
                 _ = async {
+                    let mut token = auth(200);
+                    if let Request::Authenticate { authorization, .. } = &mut token {
+                        *authorization = Some(quish_auth::bearer_header("a.b.c"));
+                    }
+                    assert!(matches!(call(&client, token).await, Response::Denied));
                     let ack = call(&client, Request::Signal {session_id, signal:quish_proto::Signal::Int}).await;
                     assert!(matches!(ack, Response::Closed));
                     assert!(matches!(call(&client, Request::Status {session_id}).await, Response::Exited(37)));

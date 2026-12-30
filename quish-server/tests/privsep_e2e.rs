@@ -2486,25 +2486,113 @@ fn locked_account_cannot_log_in_without_pam_privsep() {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// A changed PAM policy, restored when dropped.
+struct PamPolicy(String);
+
+impl PamPolicy {
+    const FILE: &str = "/etc/pam.d/quish";
+
+    fn change(change: impl FnOnce(&str) -> String) -> Self {
+        let original = std::fs::read_to_string(Self::FILE).unwrap();
+        std::fs::write(Self::FILE, change(&original)).unwrap();
+        Self(original)
+    }
+
+    /// Runs `script` before anything else.
+    #[cfg(feature = "pam")]
+    fn with_module(script: &Path) -> Self {
+        let line = format!("auth required pam_exec.so quiet {}\n", script.display());
+        Self::change(|policy| format!("{line}{policy}"))
+    }
+}
+
+impl Drop for PamPolicy {
+    fn drop(&mut self) {
+        std::fs::write(Self::FILE, &self.0).unwrap();
+    }
+}
+
+/// PAM runs outside the monitor, so a faulty module refuses only its own login.
+#[cfg(feature = "pam")]
+#[test]
+#[ignore]
+fn crashing_or_hanging_pam_module_refuses_only_its_own_login_privsep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (user, password) = (test_user(), test_password());
+    let server = PrivsepServer::start();
+    let key = TestKey::authorize();
+    let target = format!("{user}@{}", server.addr);
+    let login = || {
+        let started = Instant::now();
+        let output = run_client(&server, &[&target, "true"], Some(&password));
+        (output, started.elapsed())
+    };
+    let (mut shell, mut input) = spawn_interactive_client(&server, &user, &password);
+
+    let dir = private_dir();
+    let module = dir.path().join("module");
+    let install = |script: &str| {
+        std::fs::write(&module, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let marks = dir.path().join("marks");
+    install("kill -SEGV $PPID; sleep 60");
+    let policy = PamPolicy::with_module(&module);
+    assert_login_refused(&login().0);
+
+    // The helper is the parent of this program. Nobody else can see the password.
+    let marks = marks.display();
+    install(&format!(
+        "tr '\\0' ' ' </proc/$PPID/cmdline >{marks}; tr '\\0' ' ' </proc/$PPID/environ >>{marks}\n\
+         exec sleep 60"
+    ));
+    thread::scope(|scope| {
+        let hanging = scope.spawn(login);
+        thread::sleep(Duration::from_secs(1));
+        let started = Instant::now();
+        let out = key.login(&server);
+        assert!(out.status.success(), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let (out, elapsed) = hanging.join().unwrap();
+        assert_login_refused(&out);
+        let limit = Duration::from_secs(25);
+        assert!(
+            elapsed >= limit && elapsed < limit + Duration::from_secs(4),
+            "{elapsed:?}"
+        );
+    });
+    let visible = std::fs::read_to_string(dir.path().join("marks")).unwrap();
+    assert!(visible.contains("--internal-check-login"), "{visible}");
+    assert!(!visible.contains(&password), "{visible}");
+    drop(policy);
+
+    let (out, _) = login();
+    assert!(out.status.success(), "{out:?}");
+    let mut timings: Vec<_> = (0..10).map(|_| login().1).collect();
+    timings.sort();
+    println!("password login: median {:?}", timings[timings.len() / 2]);
+    input.write_all(b"exit 7\n").unwrap();
+    assert_eq!(shell.wait().unwrap().code(), Some(7));
+}
+
 #[test]
 #[ignore]
 fn empty_password_is_refused_even_if_pam_allows_it_privsep() {
-    const POLICY: &str = "/etc/pam.d/quish";
-    struct Restore(String);
-    impl Drop for Restore {
+    struct RestorePassword;
+    impl Drop for RestorePassword {
         fn drop(&mut self) {
-            std::fs::write(POLICY, &self.0).unwrap();
             let command = format!("echo '{}:{}' | chpasswd", test_user(), test_password());
             let _ = Command::new("sh").args(["-c", &command]).status();
         }
     }
     let server = PrivsepServer::start();
-    let restore = Restore(std::fs::read_to_string(POLICY).unwrap());
-    let lax = restore
-        .0
-        .replace("pam_unix.so nodelay", "pam_unix.so nodelay nullok");
-    assert_ne!(lax, restore.0);
-    std::fs::write(POLICY, lax).unwrap();
+    let restore = RestorePassword;
+    let policy = PamPolicy::change(|policy| {
+        let lax = policy.replace("pam_unix.so nodelay", "pam_unix.so nodelay nullok");
+        assert_ne!(lax, policy);
+        lax
+    });
     let status = Command::new("passwd")
         .args(["-d", &test_user()])
         .status()
@@ -2512,7 +2600,7 @@ fn empty_password_is_refused_even_if_pam_allows_it_privsep() {
     assert!(status.success());
     let target = format!("{}@{}", test_user(), server.addr);
     assert_login_refused(&run_client(&server, &[&target, "true"], Some("")));
-    drop(restore);
+    drop((policy, restore));
     let out = run_client(&server, &[&target, "true"], Some(&test_password()));
     assert!(out.status.success(), "{out:?}");
 }
@@ -2550,21 +2638,12 @@ fn etc_nologin_admits_only_root_privsep() {
 #[test]
 #[ignore]
 fn failed_pam_session_refuses_commands_privsep() {
-    const POLICY: &str = "/etc/pam.d/quish";
-    struct Restore(String);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            std::fs::write(POLICY, &self.0).unwrap();
-        }
-    }
     let (user, password) = (test_user(), test_password());
     let server = PrivsepServer::start();
     let target = format!("{user}@{}", server.addr);
     let exec = || run_client(&server, &[&target, "echo ran"], Some(&password));
 
-    let original = Restore(std::fs::read_to_string(POLICY).unwrap());
-    let denying = format!("{}session required pam_deny.so\n", original.0);
-    std::fs::write(POLICY, denying).unwrap();
+    let policy = PamPolicy::change(|policy| format!("{policy}session required pam_deny.so\n"));
     let refused = exec();
     let dir = private_dir();
     let dest = dir.path().join("copy");
@@ -2575,7 +2654,7 @@ fn failed_pam_session_refuses_commands_privsep() {
         &["cp", "-P", &port, &source, dest.to_str().unwrap()],
         Some(&password),
     );
-    drop(original);
+    drop(policy);
     let restored = exec();
 
     assert!(!refused.status.success(), "{refused:?}");

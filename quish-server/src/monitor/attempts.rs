@@ -1,9 +1,10 @@
 //! Authentication attempts in progress.
 //!
-//! PAM, home directories and NSS can block for good, for example on a dead
-//! network filesystem, and a blocked call cannot be cancelled. After
-//! [`STUCK_AFTER`] an attempt stops using shared capacity. Its account is refused
-//! until the call returns, so no account can hold more threads than one burst.
+//! Home directories and NSS can block for good, for example on a dead network
+//! filesystem, and a blocked call cannot be cancelled. After [`STUCK_AFTER`] an
+//! attempt stops using shared capacity. Its account is refused until the call
+//! returns, so no account can hold more threads than one burst. PAM runs in a
+//! process of its own, which is killed before that.
 
 use std::collections::HashMap;
 use std::future::pending;
@@ -27,6 +28,7 @@ struct Attempt {
     peer: IpAddr,
     /// The unverified name in the credentials, if they carry one.
     user: Option<String>,
+    password: bool,
     deadline: Instant,
 }
 
@@ -56,9 +58,10 @@ impl Attempts {
         self.active.contains_key(&conn_id)
     }
 
-    /// Whether another attempt for `user` may start.
-    pub(super) fn has_capacity(&self, user: Option<&str>) -> bool {
-        self.running.len() < ipc::AUTH_LIMIT
+    /// Whether another attempt for `user` may start. Passwords have their own limit.
+    pub(super) fn has_capacity(&self, user: Option<&str>, password: bool) -> bool {
+        let running = self.running.values().filter(|a| a.password == password);
+        running.count() < ipc::auth_limit(password)
             && (user.is_none() || !self.stuck.values().any(|stuck| stuck.as_deref() == user))
     }
 
@@ -68,6 +71,7 @@ impl Attempts {
         conn_id: u64,
         peer: IpAddr,
         user: Option<String>,
+        password: bool,
         verdict: impl Future<Output = Verdict<Account>> + Send + 'static,
     ) {
         let id = self.jobs.spawn(verdict).id();
@@ -79,6 +83,7 @@ impl Attempts {
                 conn_id,
                 peer,
                 user,
+                password,
                 deadline: Instant::now() + STUCK_AFTER,
             },
         );
@@ -138,7 +143,7 @@ impl Attempts {
                     tracing::warn!(
                         conn_id = attempt.conn_id,
                         peer = %attempt.peer,
-                        "a login is stuck, probably on an account's home or PAM"
+                        "a login is stuck, probably on an account lookup or home directory"
                     );
                     self.stuck.insert(id, attempt.user);
                     return Ok(Event::Stuck { rpc: attempt.rpc });
@@ -162,26 +167,28 @@ mod tests {
         for n in 0..ipc::AUTH_LIMIT as u64 {
             let (release, wait) = oneshot::channel::<()>();
             blocked.push(release);
-            attempts.start(n, 100 + n, PEER, Some("alice".into()), async move {
+            attempts.start(n, 100 + n, PEER, Some("alice".into()), false, async move {
                 let _ = wait.await;
                 Verdict::Deny
             });
         }
-        assert!(!attempts.has_capacity(Some("bob")));
+        assert!(!attempts.has_capacity(Some("bob"), false));
+        assert!(attempts.has_capacity(Some("bob"), true));
         for _ in 0..ipc::AUTH_LIMIT {
             assert!(matches!(
                 attempts.next().await.unwrap(),
                 Event::Stuck { .. }
             ));
         }
-        assert!(attempts.has_capacity(Some("bob")));
-        assert!(attempts.has_capacity(None));
-        assert!(!attempts.has_capacity(Some("alice")));
+        assert!(attempts.has_capacity(Some("bob"), false));
+        assert!(attempts.has_capacity(None, false));
+        assert!(!attempts.has_capacity(Some("alice"), false));
+        assert!(!attempts.has_capacity(Some("alice"), true));
         assert!(!attempts.is_active(100));
 
         // A late verdict must not answer the request again or log anyone in.
         blocked.clear();
-        attempts.start(50, 200, PEER, Some("bob".into()), async {
+        attempts.start(50, 200, PEER, Some("bob".into()), true, async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             Verdict::Deny
         });
@@ -194,6 +201,6 @@ mod tests {
                 verdict: Some(Verdict::Deny)
             }
         ));
-        assert!(attempts.has_capacity(Some("alice")));
+        assert!(attempts.has_capacity(Some("alice"), true));
     }
 }

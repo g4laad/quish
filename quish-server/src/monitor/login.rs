@@ -79,7 +79,7 @@ pub(super) fn open(user: &User, program: &Program, peer: IpAddr) -> Result<Openi
 
 /// Monitor side. Owns the helper until it has been reaped.
 async fn drive(
-    mut child: Child,
+    child: Child,
     sock: UnixSeqpacket,
     ready: oneshot::Sender<()>,
     start: oneshot::Receiver<(Start, [OwnedFd; 3])>,
@@ -92,26 +92,33 @@ async fn drive(
         Ok(Ok(Recv::Msg(Event::Opened, _))) => converse(&sock, ready, start, signals).await,
         Ok(_) => Err(anyhow!("login helper refused the session")),
         Err(_) => {
-            // Its modules may have started processes in its group.
-            let _ = process::kill_process_group(
-                process::Pid::from_child(&child),
-                process::Signal::KILL,
-            );
+            kill(&child);
             Err(anyhow!("PAM took too long to open a session"))
         }
     };
     drop(sock);
-    let pid = process::Pid::from_child(&child);
-    match timeout(limit, observe_exit(pid)).await {
+    reap(child, limit).await?;
+    result
+}
+
+/// Kill a helper, including processes that its PAM modules started. It must lead
+/// its own process group and not have been reaped.
+pub(super) fn kill(child: &Child) {
+    let _ = process::kill_process_group(process::Pid::from_child(child), process::Signal::KILL);
+}
+
+/// Wait for a helper that has nothing left to do but close PAM.
+pub(super) async fn reap(mut child: Child, limit: Duration) -> Result<()> {
+    match timeout(limit, observe_exit(process::Pid::from_child(&child))).await {
         Ok(exited) => exited?,
         Err(_) => {
-            warn!("PAM took too long to close a session; killing its helper");
-            let _ = process::kill_process_group(pid, process::Signal::KILL);
+            warn!("PAM took too long to close; killing its helper");
+            kill(&child);
         }
     }
     // Reap off the reactor: a killed helper may still be leaving the kernel.
     tokio::task::spawn_blocking(move || child.wait()).await??;
-    result
+    Ok(())
 }
 
 async fn converse(
@@ -145,13 +152,19 @@ async fn converse(
     }
 }
 
+/// The socket to the monitor, which starts a helper with it as descriptor 0. There
+/// it would leak into the children of PAM modules.
+pub(super) fn take_control() -> Result<OwnedFd> {
+    let control = std::io::stdin().as_fd().try_clone_to_owned()?;
+    nix::unistd::dup2_stdin(File::open("/dev/null")?)?;
+    Ok(control)
+}
+
 /// `--internal-login-session` entry. Stays root and single-threaded while PAM
 /// opens, then supervises the session that drops to the user.
 pub(crate) fn run_login_helper() -> Result<()> {
     crate::nofile::restore()?;
-    // Descriptor 0 would otherwise leak the socket into PAM's own children.
-    let control = std::io::stdin().as_fd().try_clone_to_owned()?;
-    nix::unistd::dup2_stdin(File::open("/dev/null")?)?;
+    let control = take_control()?;
     let mut report = File::from(control.try_clone()?);
 
     #[cfg(feature = "pam")]

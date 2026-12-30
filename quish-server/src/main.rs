@@ -1,10 +1,12 @@
 //! `quishd` — the quish server.
 //!
-//! Runs in one of five process modes:
+//! Runs in one of six process modes:
 //!   * **monitor** (default): root parent; owns the host key + auth registry,
 //!     re-execs and serves the worker (see `monitor`).
 //!   * **worker** (`--internal-worker`): unprivileged chrooted child running all
 //!     QUIC/TLS/HTTP/3 (see `worker.rs`).
+//!   * **login check** (`--internal-check-login`): asks PAM about one login, so that
+//!     no PAM module runs in the monitor (see `monitor/check.rs`).
 //!   * **login helper** (`--internal-login-session`): root parent of one shell or
 //!     command; holds its PAM session (see `monitor/login.rs`).
 //!   * **session helper** (`--internal-run-session`): setuids to the target user
@@ -166,6 +168,10 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    #[cfg(feature = "pam")]
+    if raw.iter().any(|a| a == "--internal-check-login") {
+        return monitor::run_check_helper();
+    }
     if raw.iter().any(|a| a == "--internal-login-session") {
         return monitor::run_login_helper();
     }

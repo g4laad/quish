@@ -113,9 +113,13 @@ fork+exec — `nix::fork` is `unsafe`, which the workspace forbids):
   pubkey), and session spawning (setuids each session to its authenticated user).
   A login is bound to the account's numeric UID. If the name disappears or
   resolves to another UID, new sessions and file operations require a fresh login.
-  With `--features pam`, the PAM **account** stack decides every login, including
-  keys and OIDC, so an expired account is refused. Each shell and command checks
-  it again. Copies and forwards on an existing login do not.
+- **login check** (root, one per login) — with `--features pam`, asks PAM about the
+  password and the account, and answers the monitor with yes or no. The PAM
+  **account** stack decides every login, including keys and OIDC, so an expired
+  account is refused. Each shell and command checks it again. Copies and forwards on
+  an existing login do not. A PAM module that crashes or hangs, for at most 25
+  seconds, therefore only refuses its own login. This does not protect against a
+  hostile module, which is still root.
 - **login helper** (root, one per shell or command) — with `--features pam`, runs
   the PAM **session** stack (`pam_open_session`/`setcred`, held for the session and
   closed at logout) so the login integrates with the host — `pam_limits`,

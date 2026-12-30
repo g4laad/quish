@@ -162,7 +162,15 @@ pub fn env_bool(key: &str) -> bool {
 
 /// Correlates a packet and its SCM_RIGHTS payload with one outstanding RPC.
 pub(crate) type Packet<T> = (u64, T);
+/// Logins with keys and tokens that may be checked at the same time.
 pub(crate) const AUTH_LIMIT: usize = 8;
+/// The same for passwords. PAM can take seconds to refuse one, so a few wrong ones
+/// would otherwise block every login. PAM needs no thread of the monitor.
+pub(crate) const PASSWORD_LIMIT: usize = 32;
+
+pub(crate) fn auth_limit(password: bool) -> usize {
+    if password { PASSWORD_LIMIT } else { AUTH_LIMIT }
+}
 pub(crate) const SPAWN_LIMIT: usize = 32;
 /// Live sessions per account. Bounds the descriptors one user can hold.
 pub(crate) const USER_SESSION_LIMIT: usize = 256;

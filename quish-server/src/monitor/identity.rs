@@ -152,7 +152,10 @@ pub(super) fn build_registry(
     let mut backends = vec![pubkey];
     #[cfg(feature = "pam")]
     {
-        let mut password: Box<dyn AuthBackend> = Box::new(quish_auth::pam::PamBackend);
+        let mut password: Box<dyn AuthBackend> =
+            Box::new(quish_auth::pam::PamBackend::new(|user, password, peer| {
+                Box::pin(super::check::password(user, password, peer))
+            }));
         if totp {
             password = Box::new(TotpBackend::new(password, verifier));
         }
@@ -167,16 +170,33 @@ pub(super) fn build_registry(
         )
         .context("resolving require_composite_users")?;
     let registry = registry.with_account_check(|user, peer, factor| {
-        check_account(user, peer, factor)
-            .inspect_err(|error| tracing::warn!(%user, %error, "refused a login"))
-            .is_ok()
+        Box::pin(async move {
+            check_account(&user, peer, factor)
+                .await
+                .inspect_err(|error| tracing::warn!(%user, %error, "refused a login"))
+                .is_ok()
+        })
     });
     Ok(Arc::new(registry))
 }
 
 /// Refuse the same accounts as OpenSSH: without an executable shell, refused by
 /// PAM or, without PAM, locked.
-fn check_account(name: &str, peer: IpAddr, factor: FirstFactor) -> Result<()> {
+async fn check_account(name: &str, peer: IpAddr, factor: FirstFactor) -> Result<()> {
+    let user = name.to_owned();
+    // The lookup may block.
+    tokio::task::spawn_blocking(move || check_local_account(&user)).await??;
+    #[cfg(feature = "pam")]
+    // The PAM password backend already includes the account stage.
+    if factor != FirstFactor::Password {
+        super::check::account(name, peer).await?;
+    }
+    #[cfg(not(feature = "pam"))]
+    let _ = (peer, factor);
+    Ok(())
+}
+
+fn check_local_account(name: &str) -> Result<()> {
     let user = crate::privdrop::lookup_user(name)?;
     let shell = if user.shell.as_os_str().is_empty() {
         Path::new("/bin/sh")
@@ -191,14 +211,8 @@ fn check_account(name: &str, peer: IpAddr, factor: FirstFactor) -> Result<()> {
         "login shell {} is not executable",
         shell.display()
     );
-    #[cfg(feature = "pam")]
-    // The PAM password backend already includes the account stage.
-    if factor != FirstFactor::Password {
-        quish_auth::pam::check_account(name, peer).context("PAM account check")?;
-    }
     #[cfg(not(feature = "pam"))]
     {
-        let _ = (peer, factor);
         let shadow = match std::fs::read("/etc/shadow") {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             result => result.context("reading /etc/shadow")?,

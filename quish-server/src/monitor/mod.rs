@@ -1,8 +1,11 @@
 //! The monitor: the root parent process. Owns the host private key (signs via a
-//! proxy so it never reaches the worker), the auth registry (PAM + pubkey), and
-//! session spawning. Re-execs the worker and serves its control + signing RPCs.
+//! proxy so it never reaches the worker), the auth registry, and session spawning.
+//! Re-execs the worker and serves its control + signing RPCs. PAM modules run only
+//! in helper processes (see `check` and `login`).
 
 mod attempts;
+#[cfg(any(feature = "pam", test))]
+mod check;
 mod control;
 mod identity;
 mod login;
@@ -24,6 +27,8 @@ use tokio_seqpacket::UnixSeqpacketListener;
 use tracing::info;
 
 use crate::ipc;
+#[cfg(feature = "pam")]
+pub(crate) use check::run_check_helper;
 use control::serve_control;
 use identity::{HostIdentity, build_registry, host_identity};
 pub(crate) use identity::{generate_identity, provision};

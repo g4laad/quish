@@ -149,6 +149,7 @@ struct Pending {
 pub struct MonitorClient {
     outgoing: mpsc::Sender<(Request, Pending)>,
     auth: Arc<Semaphore>,
+    passwords: Arc<Semaphore>,
     logins: Arc<Semaphore>,
     spawns: Arc<Semaphore>,
     urgent: Arc<Semaphore>,
@@ -165,7 +166,8 @@ impl MonitorClient {
         });
         Self {
             outgoing,
-            auth: Arc::new(Semaphore::new(ipc::AUTH_LIMIT)),
+            auth: Arc::new(Semaphore::new(ipc::auth_limit(false))),
+            passwords: Arc::new(Semaphore::new(ipc::auth_limit(true))),
             logins: Arc::new(Semaphore::new(ipc::SPAWN_LIMIT)),
             spawns: Arc::new(Semaphore::new(ipc::SPAWN_LIMIT)),
             urgent: Arc::new(Semaphore::new(32)),
@@ -237,10 +239,21 @@ impl MonitorClient {
         self.exchange(req, permit).await
     }
 
+    /// Passwords wait only for each other: checking one can take seconds.
+    fn auth_slots(&self, authorization: Option<&str>) -> &Arc<Semaphore> {
+        if quish_auth::is_password(authorization) {
+            &self.passwords
+        } else {
+            &self.auth
+        }
+    }
+
     /// Wait for capacity to send `req`, if its kind is limited.
     async fn reserve(&self, req: &Request) -> Result<Option<OwnedSemaphorePermit>> {
         let slots = match req {
-            Request::Authenticate { .. } => &self.auth,
+            Request::Authenticate { authorization, .. } => {
+                self.auth_slots(authorization.as_deref())
+            }
             // Lasts as long as the command, and each live session has one at most.
             // A shared limit would let one user's commands block everyone's exits.
             Request::Status { .. } => return Ok(None),
@@ -267,7 +280,8 @@ impl MonitorClient {
     ) -> Result<crate::transport::AuthOutcome> {
         use crate::transport::AuthOutcome;
         // Don't duplicate credentials for requests waiting for monitor capacity.
-        let permit = self.auth.clone().acquire_owned().await?;
+        let slots = self.auth_slots(authorization);
+        let permit = slots.clone().acquire_owned().await?;
         let req = Request::Authenticate {
             conn_id,
             authorization: authorization.map(str::to_string),

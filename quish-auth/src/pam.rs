@@ -1,6 +1,6 @@
-//! PAM password backend. Runs in the monitor (needs root); service name `quish`
-//! (see `dist/pam.d/quish`). The blocking PAM C calls run on a `spawn_blocking`
-//! thread so they never stall the async runtime.
+//! PAM password backend; service name `quish` (see `dist/pam.d/quish`). The functions
+//! that call PAM need root and block. Modules can crash or change their process, so
+//! the server calls them only in helper processes.
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use pam_client::{Context, ConversationHandler, Flag, conv_mock, conv_null};
 use zeroize::Zeroizing;
 
-use crate::{AuthBackend, ConnInfo, Credentials, Verdict};
+use crate::{AuthBackend, ConnInfo, Credentials, Decision, Verdict};
 
 /// PAM service name; maps to `/etc/pam.d/quish`.
 const SERVICE: &str = "quish";
@@ -25,9 +25,20 @@ fn context<C: ConversationHandler>(
     Ok(ctx)
 }
 
+/// Runs [`check_login`] with this name, password and address in another process.
+pub type PasswordCheck = fn(String, Zeroizing<String>, IpAddr) -> Decision;
+
 /// Authenticates `Password` credentials against PAM.
-#[derive(Debug, Default)]
-pub struct PamBackend;
+#[derive(Debug)]
+pub struct PamBackend {
+    check: PasswordCheck,
+}
+
+impl PamBackend {
+    pub fn new(check: PasswordCheck) -> Self {
+        Self { check }
+    }
+}
 
 #[async_trait::async_trait]
 impl AuthBackend for PamBackend {
@@ -43,40 +54,12 @@ impl AuthBackend for PamBackend {
         let Credentials::Password { username, password } = creds else {
             return Verdict::Deny;
         };
-        let username = username.clone();
-        let password = Zeroizing::new(password.to_string());
         let peer = conn.peer_addr.ip();
-
-        // PAM is blocking C; keep it off the reactor.
-        let ok = tokio::task::spawn_blocking(move || {
-            let mut ctx = match context(
-                None,
-                peer,
-                // Borrow the inner String for the C conversation; `password`
-                // (Zeroizing) is moved into the closure and wiped when it drops
-                // at closure end. pam_client takes an owned copy it may not
-                // scrub — residual outside our control.
-                conv_mock::Conversation::with_credentials(username.clone(), &*password),
-            ) {
-                Ok(c) => c,
-                Err(_) => return false,
-            };
-            // Policies often allow empty passwords for local logins (`nullok`).
-            // Like OpenSSH, never accept one from the network.
-            let flags = Flag::DISALLOW_NULL_AUTHTOK;
-            ctx.authenticate(flags).is_ok() && ctx.acct_mgmt(flags).is_ok()
-        })
-        .await
-        .unwrap_or(false);
-
-        if ok {
+        if (self.check)(username.clone(), password.clone(), peer).await {
             // PAM authenticated the name we passed in.
-            match creds {
-                Credentials::Password { username, .. } => Verdict::Allow {
-                    user: username.clone(),
-                    expires_at: None,
-                },
-                _ => unreachable!(),
+            Verdict::Allow {
+                user: username.clone(),
+                expires_at: None,
             }
         } else {
             Verdict::Deny
@@ -84,12 +67,22 @@ impl AuthBackend for PamBackend {
     }
 }
 
-/// Account stage only: expiry, `pam_access`, `pam_nologin` and similar. Logins
-/// without a password never pass through [`PamBackend`], so they need this.
-/// Blocking PAM C calls.
-pub fn check_account(username: &str, peer: IpAddr) -> anyhow::Result<()> {
-    let mut ctx = context(Some(username), peer, conv_null::Conversation::new())?;
-    Ok(ctx.acct_mgmt(Flag::NONE)?)
+/// Whether PAM lets `username` log in from `peer`: the password, then the account
+/// stage (expiry, `pam_access`, `pam_nologin` and similar). Without a password,
+/// another method has verified the user and only the account stage runs.
+pub fn check_login(username: &str, peer: IpAddr, password: Option<&str>) -> anyhow::Result<()> {
+    let Some(password) = password else {
+        let mut ctx = context(Some(username), peer, conv_null::Conversation::new())?;
+        return Ok(ctx.acct_mgmt(Flag::NONE)?);
+    };
+    // pam_client keeps a copy of the password that it may not wipe.
+    let conversation = conv_mock::Conversation::with_credentials(username, password);
+    let mut ctx = context(None, peer, conversation)?;
+    // Policies often allow empty passwords for local logins (`nullok`).
+    // Like OpenSSH, never accept one from the network.
+    let flags = Flag::DISALLOW_NULL_AUTHTOK;
+    ctx.authenticate(flags)?;
+    Ok(ctx.acct_mgmt(flags)?)
 }
 
 /// Run `session` inside a PAM login session for an authenticated user, passing

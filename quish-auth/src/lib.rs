@@ -10,6 +10,7 @@
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     time::{Duration, SystemTime},
 };
 
@@ -207,9 +208,12 @@ pub struct Account {
 /// Resolves a login name to its UID, or to `None` if there is no such account.
 pub type AccountLookup = fn(&str) -> anyhow::Result<Option<u32>>;
 
+/// Whether to allow a login, once decided.
+pub type Decision = Pin<Box<dyn Future<Output = bool> + Send>>;
+
 /// Whether host policy lets an account log in from an address. The factor tells
 /// which checks the credential already passed.
-pub type AccountCheck = fn(&str, IpAddr, FirstFactor) -> bool;
+pub type AccountCheck = fn(String, IpAddr, FirstFactor) -> Decision;
 
 /// A monitor must never commit a name-only verdict or resolve the name again
 /// between checking UID-based policy and committing the login.
@@ -231,11 +235,9 @@ impl AccountRegistry {
     pub async fn verdict(&self, authorization: Option<&str>, conn: &ConnInfo) -> Verdict<Account> {
         self.registry
             .evaluate(authorization, conn, async |name, factor| {
-                // NSS and PAM may block. Unresolved users cannot own a login, even if
+                // NSS may block. Unresolved users cannot own a login, even if
                 // the proof is composite or there are no protected accounts.
                 let lookup = self.lookup;
-                let check = self.account_check;
-                let peer = conn.peer_addr.ip();
                 let denied = self.registry.policy.deny_users.clone();
                 let account = tokio::task::spawn_blocking(move || {
                     let uid = lookup(&name).ok()??;
@@ -252,12 +254,15 @@ impl AccountRegistry {
                             }
                         }
                     }
-                    check
-                        .is_none_or(|check| check(&name, peer, factor))
-                        .then_some(Account { name, uid })
+                    Some(Account { name, uid })
                 })
                 .await
                 .ok()??;
+                if let Some(check) = self.account_check
+                    && !check(account.name.clone(), conn.peer_addr.ip(), factor).await
+                {
+                    return None;
+                }
                 let composite = factor == FirstFactor::Composite;
                 (composite || !self.composite_uids.contains(&account.uid)).then_some(account)
             })
@@ -404,7 +409,7 @@ fn denied<U>(
 /// `None` for anything we don't understand — the registry treats it as failure.
 fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
     let header = header?;
-    if let Some(rest) = header.strip_prefix("Basic ") {
+    if let Some(rest) = header.strip_prefix(BASIC) {
         let decoded = Zeroizing::new(BASE64_STANDARD.decode(rest.trim()).ok()?);
         let s = std::str::from_utf8(&decoded).ok()?;
         let (user, pass) = s.split_once(':')?;
@@ -428,6 +433,11 @@ fn parse_authorization(header: Option<&str>) -> Option<Credentials> {
     }
 }
 
+/// Whether the client chose to log in with a password.
+pub fn is_password(authorization: Option<&str>) -> bool {
+    authorization.is_some_and(|header| header.starts_with(BASIC))
+}
+
 /// The local name that credentials claim, before anything is verified. `None`
 /// for malformed credentials and for bearer tokens, whose name is a signed claim.
 pub fn claimed_user(authorization: Option<&str>) -> Option<String> {
@@ -439,17 +449,19 @@ pub fn claimed_user(authorization: Option<&str>) -> Option<String> {
     }
 }
 
+/// How a header with a password starts.
+const BASIC: &str = "Basic ";
+
 /// Build an `Authorization: Basic ...` value (client side).
 pub fn basic_header(username: &str, password: &str) -> String {
-    const PREFIX: &str = "Basic ";
     // Size both buffers up front so growth cannot leave discarded secret copies.
     let mut plain = Zeroizing::new(String::with_capacity(username.len() + 1 + password.len()));
     plain.push_str(username);
     plain.push(':');
     plain.push_str(password);
 
-    let mut header = String::with_capacity(PREFIX.len() + plain.len().div_ceil(3) * 4);
-    header.push_str(PREFIX);
+    let mut header = String::with_capacity(BASIC.len() + plain.len().div_ceil(3) * 4);
+    header.push_str(BASIC);
     BASE64_STANDARD.encode_string(plain.as_bytes(), &mut header);
     header
 }
@@ -782,12 +794,20 @@ mod tests {
         // Refuse by origin, so the check must receive the real peer.
         let checks: [(AccountCheck, bool, bool); 3] = [
             (
-                |user, peer, _| user == "alice" && peer.is_loopback(),
+                |user, peer, _| Box::pin(async move { user == "alice" && peer.is_loopback() }),
                 true,
                 true,
             ),
-            (|_, peer, _| !peer.is_loopback(), false, false),
-            (|_, _, factor| factor == FirstFactor::Password, false, true),
+            (
+                |_, peer, _| Box::pin(async move { !peer.is_loopback() }),
+                false,
+                false,
+            ),
+            (
+                |_, _, factor| Box::pin(async move { factor == FirstFactor::Password }),
+                false,
+                true,
+            ),
         ];
         for (check, others, by_password) in checks {
             let backend = Box::new(Any("alice"));

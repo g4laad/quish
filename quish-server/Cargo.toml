@@ -99,6 +99,7 @@ tokio-seqpacket = "0.9.3"
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+zeroize = "1.9.2"
 
 [lints]
 workspace = true
