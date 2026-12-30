@@ -42,7 +42,7 @@ impl Net {
             home
         };
         let homes = [authorized(), authorized()];
-        let target = DevServer::start_full("testuser", target, homes[1].path());
+        let target = DevServer::listen("testuser", target, homes[1].path(), "127.0.0.2:0");
         let config = home.path().join("server.toml");
         let allow = allow.replace("PORT", &target.addr.port().to_string());
         std::fs::write(&config, format!("allow_jump_to = {allow}\n")).unwrap();
@@ -58,12 +58,12 @@ impl Net {
         net
     }
 
-    /// The target is called `localhost`, so that messages tell the two apart.
+    /// The target has another address, so that messages tell the two apart.
     fn configure(&self, bastion: &str) {
         let dir = private_config(self.home.path());
         let [near, far] = [&self.bastion, &self.target].map(|server| server.addr.port());
         let pins = format!(
-            "127.0.0.1:{near} {}\nlocalhost:{far} {}\n",
+            "127.0.0.1:{near} {0}\nlocalhost:{near} {0}\n127.0.0.2:{far} {1}\n",
             self.bastion.fingerprint, self.target.fingerprint
         );
         write(&dir.join("known_hosts"), pins).unwrap();
@@ -80,11 +80,10 @@ impl Net {
             ),
             host(
                 "web",
-                "localhost",
+                "127.0.0.2",
                 far,
                 &format!("identity='{key}'\njump='bastion'"),
             ),
-            host("plain", "localhost", far, "jump='bastion'"),
         ];
         write(&dir.join("config.toml"), config.concat()).unwrap();
     }
@@ -111,10 +110,10 @@ impl Net {
 #[ignore]
 async fn everything_works_through_a_jump_host() {
     lifecycle::bounded(async {
-        let net = Net::new("['localhost:PORT']", &[], &["--allow-forward"]);
+        let net = Net::new("['127.0.0.2:PORT']", &[], &["--allow-forward"]);
         let home = net.home.path();
         assert_eq!(ok(&mut net.client(&["web", "echo $((40 + 2))"])), "42\n");
-        let spec = format!("localhost:{}", net.target.addr.port());
+        let spec = format!("127.0.0.2:{}", net.target.addr.port());
         let key = home.join("key").display().to_string();
         let args = [
             "-J",
@@ -163,7 +162,7 @@ async fn everything_works_through_a_jump_host() {
 #[ignore]
 fn jump_refusals_say_why_and_reach_nobody() {
     let net = Net::new(
-        "['localhost:PORT', 'no-such-name.invalid:1', '255.255.255.255:9']",
+        "['127.0.0.2:PORT', 'no-such-name.invalid:1', '255.255.255.255:9']",
         &[],
         &[],
     );
@@ -172,8 +171,8 @@ fn jump_refusals_say_why_and_reach_nobody() {
     let handshakes = || net.target.handshakes.load(Ordering::Relaxed);
     for target in [
         format!("testuser@127.0.0.1:{port}"),
-        "testuser@localhost:1".into(),
-        format!("testuser@localhost.:{port}"),
+        "testuser@127.0.0.2:1".into(),
+        format!("testuser@localhost:{port}"),
         "testuser@evil\u{1b}[2J:1".into(),
     ] {
         let error = through(&target);
@@ -223,6 +222,18 @@ fn jump_refusals_say_why_and_reach_nobody() {
     assert_eq!(net.logins(), [logins[0] + 1, logins[1] + 1]);
 }
 
+/// Where `localhost` is IPv6 first, nobody listens on the first address.
+#[test]
+#[ignore]
+fn jump_host_resolves_the_name_and_tries_every_address() {
+    let net = Net::new("['LocalHost:*']", &[], &[]);
+    let target = format!("testuser@localhost:{}", net.bastion.addr.port());
+    let key = net.home.path().join("key").display().to_string();
+    let args = ["-J", "bastion", "-i", &key, &target, "echo in"];
+    assert_eq!(ok(&mut net.client(&args)), "in\n");
+    assert_eq!(net.logins(), [2, 0]);
+}
+
 #[test]
 #[ignore]
 fn jumps_are_off_by_default() {
@@ -246,7 +257,7 @@ fn question_for_a_passphrase_names_the_login() {
     let mut session = identity::Session::start(net.home.path(), &["web", "echo in"]);
     let passphrase = format!("{}\n", identity::PASSPHRASE);
     session.reply("127.0.0.1: Passphrase for ", &passphrase);
-    session.reply("localhost: Passphrase for ", &passphrase);
+    session.reply("127.0.0.2: Passphrase for ", &passphrase);
     let output = session.finish();
     assert_eq!(output.stdout, b"in\n", "{output:?}");
 }
@@ -288,8 +299,8 @@ fn each_login_asks_for_itself_and_the_environment_is_for_the_target() {
     let mut session = identity::Session::start(net.home.path(), &["web", "echo in"]);
     session.reply("127.0.0.1: testuser's password: ", "near\n");
     session.reply("127.0.0.1: ", &code());
-    session.reply("localhost: testuser's password: ", "far\n");
-    session.reply("localhost: ", &code());
+    session.reply("127.0.0.2: testuser's password: ", "far\n");
+    session.reply("127.0.0.2: ", &code());
     let output = session.finish();
     assert_eq!(output.stdout, b"in\n", "{output:?}");
 
@@ -297,7 +308,7 @@ fn each_login_asks_for_itself_and_the_environment_is_for_the_target() {
     let mut session = identity::Session::start_with(net.home.path(), &["web", "echo in"], password);
     session.reply("127.0.0.1: testuser's password: ", "near\n");
     session.reply("127.0.0.1: ", &code());
-    session.reply("localhost: ", &code());
+    session.reply("127.0.0.2: ", &code());
     let output = session.finish();
     assert_eq!(output.stdout, b"in\n", "{output:?}");
 }

@@ -27,11 +27,11 @@ fn fresh_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-/// Pull a `127.0.0.1:PORT` token out of a log line, tolerating a wrapper like
+/// Pull a `127.x.x.x:PORT` token out of a log line, tolerating a wrapper like
 /// `addr=Some(127.0.0.1:49873)`.
 fn extract_addr(line: &str) -> Option<SocketAddr> {
     for tok in line.split_whitespace() {
-        if let Some(idx) = tok.find("127.0.0.1:") {
+        if let Some(idx) = tok.find("127.") {
             let rest = &tok[idx..];
             let end = rest
                 .find(|c: char| !c.is_ascii_digit() && c != '.' && c != ':')
