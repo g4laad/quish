@@ -8,6 +8,7 @@ mod config;
 mod connect;
 mod connection;
 mod cp;
+mod escape;
 mod forward;
 mod identity;
 mod known_hosts;
@@ -26,6 +27,7 @@ use quish_proto::{ChannelMessage, ChannelOpen};
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
+use escape::Escape;
 use forward::Forwards;
 
 /// quish client (HTTP/3 remote shell).
@@ -69,6 +71,12 @@ struct ConnectArgs {
     /// 0.5.0 or newer. A shell on a terminal always has one.
     #[arg(short, long)]
     terminal: bool,
+
+    /// Character for the escape sequences on a terminal, or `none`. At the start of
+    /// a line, `~.` disconnects even if the server does not answer, `~~` sends `~`
+    /// and `~?` lists them. [default: ~]
+    #[arg(short, long, value_name = "CHAR")]
+    escape: Option<Escape>,
 
     /// Run no shell or command: only forward ports until interrupted.
     #[arg(short = 'N', long, conflicts_with_all = ["command", "terminal"])]
@@ -221,6 +229,7 @@ pub(crate) struct Resolved {
     pub(crate) target: Target,
     /// Block identity → `[defaults]` identity, still unexpanded (`~/` intact).
     configured_identity: Option<String>,
+    escape: Option<Escape>,
     pub(crate) local_forward: Vec<String>,
     pub(crate) remote_forward: Vec<String>,
 }
@@ -260,6 +269,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
     let configured_identity = block
         .and_then(|b| b.identity.clone())
         .or_else(|| cfg.defaults.identity.clone());
+    let escape = block.and_then(|b| b.escape).or(cfg.defaults.escape);
     let local_forward = block.map(|b| b.local_forward.clone()).unwrap_or_default();
     let remote_forward = block.map(|b| b.remote_forward.clone()).unwrap_or_default();
     Ok(Resolved {
@@ -270,6 +280,7 @@ pub(crate) fn resolve_target(raw: RawTarget, cfg: &config::ClientConfig) -> Resu
             path,
         },
         configured_identity,
+        escape,
         local_forward,
         remote_forward,
     })
@@ -530,6 +541,7 @@ fn cli() -> Result<()> {
     let options = args.connect.mux.resolve(&raw.host, &cfg);
     let resolved = resolve_target(raw, &cfg)?;
     let source = resolved.source(args.connect.identity.as_deref())?;
+    let escape = args.connect.escape.or(resolved.escape).unwrap_or_default();
 
     // CLI `-L`/`-R` append to the block's lists (both apply; ssh semantics).
     let mut local_forward = resolved.local_forward;
@@ -545,10 +557,13 @@ fn cli() -> Result<()> {
             resolved.target,
             source,
             options,
-            args.connect.command,
-            args.connect.terminal,
-            args.connect.no_command,
-            forwards,
+            Work {
+                command: args.connect.command,
+                terminal: args.connect.terminal,
+                no_command: args.connect.no_command,
+                escape,
+                forwards,
+            },
         ),
         Duration::ZERO,
     )?;
@@ -558,15 +573,28 @@ fn cli() -> Result<()> {
     std::process::exit(code);
 }
 
+/// What to do once logged in.
+struct Work {
+    command: Vec<String>,
+    terminal: bool,
+    no_command: bool,
+    escape: Escape,
+    forwards: Forwards,
+}
+
 async fn run(
     target: Target,
     source: mux::Source,
     options: mux::Options,
-    command: Vec<String>,
-    terminal: bool,
-    no_command: bool,
-    forwards: Forwards,
+    work: Work,
 ) -> Result<i32> {
+    let Work {
+        command,
+        terminal,
+        no_command,
+        escape,
+        forwards,
+    } = work;
     anyhow::ensure!(
         !no_command || !forwards.is_empty(),
         "-N needs a forward: pass -L or -R, or configure one for this host"
@@ -590,7 +618,7 @@ async fn run(
             !matches!(open, ChannelOpen::ExecTerminal { .. }) || conn.capabilities().exec_terminal,
             "the server cannot give commands a terminal; it needs quishd 0.5.0 or newer"
         );
-        let session = terminal::run_channel(conn, open);
+        let session = terminal::run_channel(conn, open, escape);
         if forwards.is_empty() {
             return session.await;
         }
@@ -799,6 +827,7 @@ mod tests {
             user: None,
             path: None,
             identity: None,
+            escape: None,
             local_forward: vec![],
             remote_forward: vec![],
         }
@@ -897,6 +926,18 @@ mod tests {
             path,
             Path::new(&std::env::var_os("HOME").unwrap()).join("id_default")
         );
+    }
+
+    #[test]
+    fn escape_of_the_block_beats_the_defaults() {
+        let cfg: config::ClientConfig = toml::from_str(
+            "[defaults]\nescape='none'\n[hosts.a]\nhost='h'\nescape='^'\n[hosts.b]\nhost='h'",
+        )
+        .unwrap();
+        let escape = |alias: &str| resolve_target(parse_target(alias).unwrap(), &cfg).unwrap();
+        assert_eq!(escape("a").escape, Some(Escape::Char(b'^')));
+        assert_eq!(escape("b").escape, Some(Escape::Off));
+        assert!(toml::from_str::<config::ClientConfig>("[defaults]\nescape='.'").is_err());
     }
 
     #[test]

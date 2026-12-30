@@ -14,9 +14,10 @@ use quish_proto::{ChannelMessage, ChannelOpen, Signal};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 use tokio::io::{AsyncWrite, stderr, stdout};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::escape::{Escape, Filter};
 use crate::signals::{self, interruptible};
 use quish_client::{ChannelReader, ChannelWriter, Connection};
 
@@ -85,12 +86,27 @@ const SIGNAL_GRACE: Duration = Duration::from_secs(1);
 /// at least one of the server's half-second stall reports after it.
 const SIGNAL_WATCH: Duration = Duration::from_secs(2);
 
+/// The user typed `~.`.
+#[derive(Debug)]
+pub(crate) struct Disconnected;
+
+impl std::fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("disconnected")
+    }
+}
+
 /// Send the opening frame, then pump the channel through `ExitStatus` and
-/// clean FIN. Only channels with a terminal enable raw mode and SIGWINCH resize.
+/// clean FIN. Only channels with a terminal enable raw mode, SIGWINCH resize and
+/// `escape`.
 ///
 /// Input and output run side by side. The remote command may stop reading until
 /// we drain its output, and our own output may block while a signal is due.
-pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i32> {
+pub(crate) async fn run_channel(
+    conn: &impl Connection,
+    open: ChannelOpen,
+    escape: Escape,
+) -> Result<i32> {
     let (writer, recv) = interruptible(conn.open_channel(&open)).await?;
     let on_terminal = open.has_terminal();
     if !on_terminal {
@@ -105,10 +121,13 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
     let (tx, frames) = mpsc::channel(64);
     readers.spawn(read_output(recv, tx));
     let stalled = Notify::new();
+    // Input without a terminal may be binary data.
+    let filter = Filter::new(if on_terminal { escape } else { Escape::Off });
+    let (leave, left) = oneshot::channel();
     let input = Input {
         writer,
         stalled: &stalled,
-        stdin: Some(spawn_stdin(std::io::stdin())),
+        stdin: Some(spawn_stdin(std::io::stdin(), filter, leave)),
         winch: on_terminal
             .then(|| signal(SignalKind::window_change()).context("SIGWINCH handler"))
             .transpose()?,
@@ -116,8 +135,12 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
     };
     tokio::select! {
         biased;
-        // Status + response FIN ends the session. Cancel any open stdin rather
-        // than requiring the exited peer to accept another FIN.
+        // Before the input, which has ended by then.
+        Ok(()) = left => {
+            // The cursor is somewhere in the output.
+            show(format_args!("\r\n"));
+            Err(anyhow::Error::msg(Disconnected))
+        }
         code = write_output(frames, &stalled, stdout(), stderr()) => code,
         code = input.pump() => code,
         // Dying by default would skip `RawMode`'s drop and leave the terminal
@@ -138,9 +161,14 @@ pub async fn run_channel(conn: &impl Connection, open: ChannelOpen) -> Result<i3
     }
 }
 
-/// Tell the user something, if anyone is still there to read it. A full pipe
-/// must not keep us from exiting, and stderr often shares one with stdout.
+/// Tell the user something, if anyone is still there to read it.
 pub fn notice(text: std::fmt::Arguments<'_>) {
+    show(format_args!("quish: {text}\n"));
+}
+
+/// Write to stderr. A full pipe must not keep us from exiting, and stderr often
+/// shares one with stdout.
+fn show(text: std::fmt::Arguments<'_>) {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use std::io::Write;
 
@@ -152,7 +180,7 @@ pub fn notice(text: std::fmt::Arguments<'_>) {
     let stderr = std::io::stderr();
     let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
     if poll(&mut fds, Some(&wait)).is_ok_and(|ready| ready > 0) {
-        let _ = writeln!(stderr.lock(), "quish: {text}");
+        let _ = stderr.lock().write_fmt(text);
     }
 }
 
@@ -368,13 +396,43 @@ fn hang_up(signal: Signal) -> anyhow::Error {
 }
 
 /// Send EOF explicitly; a lost reader thread is not a successful read.
-fn spawn_stdin(mut stdin: impl Read + Send + 'static) -> Stdin {
+///
+/// Look for escape sequences here and not where the input is sent: that can be
+/// stuck, which is when the user needs `leave`.
+fn spawn_stdin(
+    mut stdin: impl Read + Send + 'static,
+    mut filter: Filter,
+    leave: oneshot::Sender<()>,
+) -> Stdin {
     let (tx, rx) = mpsc::channel(64);
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
-            let chunk =
-                crate::read_chunk(&mut stdin, &mut buf).map(|data| data.map(<[u8]>::to_vec));
+            let chunk = match crate::read_chunk(&mut stdin, &mut buf) {
+                Ok(Some(data)) => {
+                    let typed = filter.feed(data);
+                    if typed.help {
+                        show(format_args!("{}", filter.help()));
+                    }
+                    if typed.disconnect {
+                        let _ = leave.send(());
+                        return;
+                    }
+                    if typed.data.is_empty() {
+                        continue;
+                    }
+                    Ok(Some(typed.data))
+                }
+                Ok(None) => {
+                    if let Some(held) = filter.finish()
+                        && tx.blocking_send(Ok(Some(vec![held]))).is_err()
+                    {
+                        break;
+                    }
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            };
             let done = !matches!(chunk, Ok(Some(_)));
             if tx.blocking_send(chunk).is_err() || done {
                 break;
@@ -437,7 +495,8 @@ mod tests {
             }
         }
 
-        let mut input = spawn_stdin(Input(0));
+        let filter = Filter::new(Escape::default());
+        let mut input = spawn_stdin(Input(0), filter, oneshot::channel().0);
         assert_eq!(input.recv().await.unwrap().unwrap(), Some(vec![b'x']));
         assert_eq!(
             input.recv().await.unwrap().unwrap_err().kind(),

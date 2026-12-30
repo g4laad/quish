@@ -1275,6 +1275,83 @@ async fn killed_shell_or_command_restores_the_terminal() {
     }
 }
 
+/// Even if the server no longer answers, or the output has nowhere to go.
+#[tokio::test]
+#[ignore]
+async fn escape_sequence_disconnects_and_restores_the_terminal() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::sys::termios::tcgetattr;
+    use tokio::io::AsyncReadExt;
+    let home = tempfile::tempdir().unwrap();
+    for (dead, command) in [
+        (false, None),
+        (false, Some("echo; exec sleep 60")),
+        (false, Some("echo; exec yes")),
+        (true, Some("echo; exec sleep 60")),
+    ] {
+        let _ = std::fs::remove_file(home.path().join(".config/quish/known_hosts"));
+        let server = DevServer::start("testuser");
+        server.seed_pin(home.path());
+        let target = format!("testuser@{}", server.addr);
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let original = tcgetattr(&pty.slave).unwrap();
+        let mut child = tokio::process::Command::new(
+            Path::new(env!("CARGO_BIN_EXE_quishd")).with_file_name("quish"),
+        )
+        .args(["-t", &target])
+        .args(command)
+        .env("HOME", home.path())
+        .env("QUISH_PASSWORD", "anything")
+        .stdin(pty.slave.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        lifecycle::bounded(async {
+            let stdout = child.stdout.as_mut().unwrap();
+            assert_ne!(stdout.read(&mut [0; 64]).await.unwrap(), 0);
+            let daemon = nix::unistd::Pid::from_raw(server.child.id() as i32);
+            if dead {
+                kill(daemon, Signal::SIGSTOP).unwrap();
+            }
+            let mut keyboard = std::fs::File::from(pty.master.try_clone().unwrap());
+            keyboard.write_all(b"x~.\r~").unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(child.try_wait().unwrap().is_none());
+            keyboard.write_all(b".").unwrap();
+            // Without reading more output, which `yes` never stops sending.
+            let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .expect("still connected")
+                .unwrap();
+            assert_eq!(status.code(), Some(1));
+            assert_eq!(tcgetattr(&pty.slave).unwrap(), original);
+            let mut stderr = String::new();
+            let mut pipe = child.stderr.take().unwrap();
+            pipe.read_to_string(&mut stderr).await.unwrap();
+            assert_eq!(stderr, "\r\nquish: disconnected\n");
+            if dead {
+                kill(daemon, Signal::SIGCONT).unwrap();
+            }
+            // The remote program ends with its session.
+            let children = format!("/proc/{daemon}/task/{daemon}/children");
+            while std::fs::read_to_string(&children).is_ok_and(|pids| !pids.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+}
+
+#[test]
+#[ignore]
+fn escape_sequence_in_piped_input_is_only_data() {
+    let out = run_shell(&["-e", "~"], Stdio::piped(), b"cat <<'E'\n~~\n~.\n~?\nE\n");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"~~\n~.\n~?\n");
+}
+
 #[test]
 #[ignore]
 fn auth_rejects_unknown_user() {

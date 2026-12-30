@@ -26,6 +26,7 @@ pub(crate) struct Defaults {
     #[serde(flatten)]
     pub mux: crate::mux::Options,
     pub identity: Option<String>,
+    pub escape: Option<crate::escape::Escape>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +39,7 @@ pub(crate) struct HostBlock {
     pub user: Option<String>,
     pub path: Option<String>,
     pub identity: Option<String>,
+    pub escape: Option<crate::escape::Escape>,
     #[serde(default)]
     pub local_forward: Vec<String>,
     #[serde(default)]

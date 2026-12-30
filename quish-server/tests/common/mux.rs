@@ -728,6 +728,22 @@ async fn shared_pty_exec_and_forwards_survive_a_stalled_copy() {
         assert_eq!(fs::read(&dst).unwrap(), b"replacement");
         assert_eq!(std::io::read_to_string(old).unwrap(), "original");
 
+        // Another session on the same login leaves without ending this one.
+        let pair = nix::pty::openpty(None, None).unwrap();
+        let mut other = foreground(home)
+            .args(["-t", "work", "echo; exec sleep 60"])
+            .stdin(pair.slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let output = other.stdout.as_mut().unwrap();
+        assert_ne!(output.read(&mut [0; 8]).await.unwrap(), 0);
+        fs::File::from(pair.master).write_all(b"~.").unwrap();
+        let output = other.wait_with_output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("control exit"), "{stderr}");
+        assert!(stderr.contains("disconnected"), "{stderr}");
+
         writeln!(keyboard, "exit 23").unwrap();
         assert_eq!(shell.wait().await.unwrap().code(), Some(23));
         assert_eq!(tcgetattr(&tty).unwrap(), original);

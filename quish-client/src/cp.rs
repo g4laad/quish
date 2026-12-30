@@ -1714,6 +1714,7 @@ mod tests {
             user: None,
             path: Some(path.into()),
             identity: None,
+            escape: None,
             local_forward: vec![],
             remote_forward: vec![],
         }

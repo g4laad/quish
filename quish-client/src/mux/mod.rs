@@ -428,7 +428,17 @@ pub(crate) async fn run(
     let work = operation(&session);
     tokio::pin!(work);
     tokio::select! {
-        result = &mut work => result,
+        result = &mut work => result.map_err(|error| {
+            if error.is::<crate::terminal::Disconnected>() {
+                // On a dead network, the next command would wait for it, too.
+                error.context(
+                    "this session has ended, but the shared login stays open; \
+                     `quish control exit HOST` ends it",
+                )
+            } else {
+                error
+            }
+        }),
         _ = monitor => {
             // Give ready channel errors (in particular ambiguous uploads) priority,
             // but never wait for unrelated local I/O after losing the lease.

@@ -215,6 +215,20 @@ the size of your window. Its error output arrives mixed with its output, so leav
 out if you save or pipe the output. `quish` never guesses that a command needs a
 terminal, and `-t` without a command changes nothing.
 
+**If a session is frozen**, for example because the network is gone, press Enter and
+type `~.` to leave it. These work on every terminal session, only at the start of a line:
+
+| Typed | Effect |
+| --- | --- |
+| `~.` | Disconnect. The server ends the session as after a lost connection |
+| `~~` | Send one `~` |
+| `~?` | Show this list |
+
+`-e CHAR` or `escape = "CHAR"` in the [configuration](#client-configuration) picks another
+character. `none` turns the sequences off, which programs that send binary data through a
+terminal need, such as `rz`. With a [shared login](#sharing-a-login-linux), `~.` ends only
+your session; `quish control exit HOST` ends the login too.
+
 If the input of `quish` is not a terminal, it warns and runs the command without one.
 There are no `-tt` and `-T`. The server must be version 0.5.0 or newer; with an older one,
 `quish -t` fails without running the command.
@@ -581,6 +595,7 @@ malformed file (or an unknown key) fails loud, naming the file.
 ```toml
 [defaults]
 identity = "~/.config/quish/id_mldsa44_ed25519"   # optional; tilde-expanded
+escape = "~"                    # optional; or "none", see "Run"
 
 [hosts.prod]                    # "prod" is the alias used on the CLI
 host = "prod.example.com"       # required in every [hosts.*] block
