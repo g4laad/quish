@@ -8,6 +8,16 @@ if [ "$1" = "configure" ] && command -v systemd-sysusers >/dev/null 2>&1; then
     systemd-sysusers /usr/lib/sysusers.d/quishd.conf >/dev/null 2>&1 || true
 fi
 
+# An upgrade leaves the service alone, because a restart ends every session. Without
+# a restart, cargo-deb does not make systemd read the new unit either.
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+    if [ -n "$2" ] && systemctl --quiet is-active quishd.service; then
+        echo "quishd still runs the previous version. Restart it to finish the upgrade;"
+        echo "this ends every session: systemctl restart quishd"
+    fi
+fi
+
 # ponytail: not auto-enabled — quishd needs a host-key dir + config first.
-# Admin runs `systemctl enable --now quishd`. cargo-deb injects daemon-reload here.
+# Admin runs `systemctl enable --now quishd`.
 #DEBHELPER#

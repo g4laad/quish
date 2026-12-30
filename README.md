@@ -626,6 +626,10 @@ status. Ctrl-C ends that wait.
 `--features pam` session stack: `pam_limits`/`pam_loginuid`/`pam_env`/`pam_lastlog`),
 and a `sysusers.d` entry for the `quish` account.
 
+**Upgrading a package does not restart `quishd`**, because a restart ends every
+session. The previous version keeps running until you run `systemctl restart quishd`,
+so do that soon after a security fix.
+
 ### Cryptography rollout
 
 1. **Inventory before touching the listener.** In a restricted change record,
