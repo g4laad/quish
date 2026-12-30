@@ -113,7 +113,7 @@ async fn answer(socket: &mut UnixStream, target: &Target, source: &Source) -> Re
                     Some(secret) => secret,
                     None => secret.insert(source.read(&user).await?),
                 };
-                secret.credential(&user, &binding)?
+                secret.credential(&user, &binding).await?
             }
             Prompt::Challenge(prompt) => {
                 Zeroizing::new(crate::connection::read_prompt(&prompt).await?.into_bytes())
@@ -302,7 +302,9 @@ mod tests {
             let (pem, _) = generate_keypair("me", algorithm, None)?;
             let path = dir.path().join("key");
             std::fs::write(&path, &pem)?;
-            let fingerprint = Identity::from_openssh(pem.as_bytes())?.fingerprint();
+            let fingerprint = Identity::from_openssh(pem.as_bytes())?
+                .public()
+                .fingerprint();
             let (mut starter, mut master) = UnixStream::pair()?;
             for user in ["alice", "bob"] {
                 let request = Prompt::Credential {

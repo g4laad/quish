@@ -1,4 +1,4 @@
-//! Keys with a passphrase, on real terminals.
+//! Keys with a passphrase or in an SSH agent, on real terminals.
 
 use super::*;
 use nix::sys::termios::{LocalFlags, Termios, tcgetattr};
@@ -19,12 +19,15 @@ struct Session {
 
 impl Session {
     fn start(home: &Path, args: &[&str]) -> Self {
+        Self::start_with(home, args, |_| {})
+    }
+
+    fn start_with(home: &Path, args: &[&str], change: impl Fn(&mut Command)) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
         let original = tcgetattr(&pty.slave).unwrap();
-        let child = without_terminal(home, &["--ctty"], args)
-            .stdin(pty.slave.try_clone().unwrap())
-            .spawn()
-            .unwrap();
+        let mut cmd = without_terminal(home, &["--ctty"], args);
+        change(&mut cmd);
+        let child = cmd.stdin(pty.slave.try_clone().unwrap()).spawn().unwrap();
         let keyboard = std::fs::File::from(pty.master);
         let mut output = keyboard.try_clone().unwrap();
         let (tx, screen) = mpsc::channel();
@@ -329,4 +332,250 @@ fn slowly_unlocked_identity_logs_in_on_a_new_connection() {
     let ended = log.iter().filter(|line| line.contains("HTTP/3 handshake"));
     assert_eq!(ended.count(), 2, "{log:#?}");
     assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+}
+
+/// A throwaway `ssh-agent`.
+struct Agent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Agent {
+    /// `askpass` decides about keys that need a confirmation.
+    fn start(home: &Path, askpass: &Path) -> Self {
+        let socket = home.join("agent");
+        let child = Command::new("ssh-agent")
+            .args(["-D", "-a"])
+            .arg(&socket)
+            .env("SSH_ASKPASS", askpass)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        while !socket.exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self { child, socket }
+    }
+
+    fn add(&self, args: &[&str], key: &Path) {
+        let mut cmd = Command::new("ssh-add");
+        ok(cmd.args(args).arg(key).env("SSH_AUTH_SOCK", &self.socket));
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Write an encrypted key and its `.pub` file to `path`, and an unencrypted copy to
+/// load into an agent.
+fn agent_key(path: &Path, algorithm: KeyAlgorithm) -> (PathBuf, String) {
+    let public = encrypted_key(path, algorithm);
+    std::fs::write(path.with_extension("pub"), &public).unwrap();
+    let open = path.with_extension("open");
+    std::fs::copy(path, &open).unwrap();
+    let changed = ssh_keygen(&["-p", "-q", "-P", PASSPHRASE, "-N", ""], &open);
+    assert!(changed.status.success(), "{changed:?}");
+    (open, public)
+}
+
+#[test]
+#[ignore]
+fn agent_signs_for_encrypted_and_public_files() {
+    let home = private_home();
+    let home = home.path();
+    let dir = home.join(".config/quish");
+    let server = DevServer::start_with_home("testuser", home);
+    server.seed_pin(home);
+    let agent = Agent::start(home, Path::new("/bin/false"));
+    let port = server.addr.port().to_string();
+    let target = format!("testuser@{}", server.addr);
+    let source = dir.join("known_hosts");
+    // Without a terminal, any question would fail.
+    let run = |args: &[&str]| {
+        let mut cmd = without_terminal(home, &[], args);
+        ok(cmd.env("SSH_AUTH_SOCK", &agent.socket))
+    };
+    for (name, algorithm) in [
+        ("ed25519", KeyAlgorithm::Ed25519),
+        ("p384", KeyAlgorithm::P384),
+    ] {
+        let private = dir.join(name);
+        let (open, public) = agent_key(&private, algorithm);
+        std::fs::write(dir.join("authorized_keys"), public).unwrap();
+        agent.add(&["-q"], &open);
+        for key in [&private, &private.with_extension("pub")] {
+            let key = key.to_str().unwrap();
+            assert_eq!(run(&["-i", key, &target, "echo in"]), "in\n");
+
+            let copied = home.join("copied");
+            let remote = format!("testuser@127.0.0.1:{}", copied.display());
+            run(&[
+                "cp",
+                "-i",
+                key,
+                "-P",
+                &port,
+                source.to_str().unwrap(),
+                &remote,
+            ]);
+            std::fs::remove_file(copied).unwrap();
+
+            let shared = ["--control-master", "auto", "--control-persist", "30s"];
+            let shared = [&shared[..], &["-i", key, &target, "echo in"]].concat();
+            assert_eq!(run(&shared), "in\n");
+            let logins = server.logins.load(Ordering::Relaxed);
+            // A running login needs neither the agent nor the passphrase.
+            assert_eq!(ok(&mut without_terminal(home, &[], &shared)), "in\n");
+            assert_eq!(server.logins.load(Ordering::Relaxed), logins);
+            run(&["control", "exit", "-i", key, &target]);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn agent_without_the_key_leaves_the_passphrase_but_a_refusal_ends_the_login() {
+    let home = private_home();
+    let home = home.path();
+    let dir = home.join(".config/quish");
+    let server = DevServer::start_with_home("testuser", home);
+    server.seed_pin(home);
+    let key = dir.join("key");
+    let (open, public) = agent_key(&key, KeyAlgorithm::Ed25519);
+    std::fs::write(dir.join("authorized_keys"), public).unwrap();
+    let public = key.with_extension("pub");
+    let target = format!("testuser@{}", server.addr);
+    let login = |sharing, key: &Path| {
+        [
+            "--control-master",
+            sharing,
+            "-i",
+            key.to_str().unwrap(),
+            &target,
+            "echo in",
+        ]
+        .map(str::to_owned)
+    };
+    let agent = Agent::start(home, Path::new("/bin/false"));
+    let start = |args: &[String]| {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        Session::start_with(home, &args, |cmd| {
+            cmd.env("SSH_AUTH_SOCK", &agent.socket);
+        })
+    };
+    let fails = |args: &[String], reasons: &[&str]| {
+        let output = start(args).finish();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        for reason in reasons {
+            assert!(stderr(&output).contains(reason), "{reason}: {output:?}");
+        }
+    };
+    for sharing in ["no", "auto"] {
+        let mut session = start(&login(sharing, &key));
+        session.reply("Passphrase for ", &format!("{PASSPHRASE}\n"));
+        let output = session.finish();
+        assert_eq!(output.stdout, b"in\n", "{output:?}");
+        fails(
+            &login(sharing, &public),
+            &["only a public key", "does not hold", "ssh-add"],
+        );
+    }
+    let no_agent = login("no", &public);
+    let no_agent: Vec<_> = no_agent.iter().map(String::as_str).collect();
+    let output = Session::start(home, &no_agent).finish();
+    assert!(stderr(&output).contains("SSH_AUTH_SOCK"), "{output:?}");
+
+    let logins = server.logins.load(Ordering::Relaxed);
+    agent.add(&["-q", "-c"], &open);
+    for sharing in ["no", "auto"] {
+        for key in [&key, &public] {
+            fails(&login(sharing, key), &["refused to sign"]);
+        }
+    }
+    assert_eq!(server.logins.load(Ordering::Relaxed), logins);
+}
+
+#[test]
+#[ignore]
+fn agent_waiting_for_a_confirmation_can_be_interrupted() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = private_home();
+    let home = home.path();
+    let dir = home.join(".config/quish");
+    let server = DevServer::start_with_home("testuser", home);
+    server.seed_pin(home);
+    let key = dir.join("key");
+    let (open, public) = agent_key(&key, KeyAlgorithm::Ed25519);
+    std::fs::write(dir.join("authorized_keys"), public).unwrap();
+    let askpass = home.join("askpass");
+    let asking = home.join("asking");
+    let script = format!("#!/bin/sh\necho $$ > {}\nexec sleep 60\n", asking.display());
+    std::fs::write(&askpass, script).unwrap();
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = Agent::start(home, &askpass);
+    agent.add(&["-q", "-c"], &open);
+    let target = format!("testuser@{}", server.addr);
+    for sharing in ["no", "auto"] {
+        let key = key.to_str().unwrap();
+        let args = ["--control-master", sharing, "-i", key, &target, "true"];
+        let mut session = Session::start_with(home, &args, |cmd| {
+            cmd.env("SSH_AUTH_SOCK", &agent.socket);
+        });
+        let until = Instant::now() + Duration::from_secs(20);
+        let question = loop {
+            let pid = std::fs::read_to_string(&asking).unwrap_or_default();
+            if let Ok(pid) = pid.trim().parse() {
+                break nix::unistd::Pid::from_raw(pid);
+            }
+            assert!(Instant::now() < until, "the agent never asked");
+            thread::sleep(Duration::from_millis(10));
+        };
+        session.keyboard.write_all(b"\x03").unwrap();
+        let status = session.child.wait().unwrap();
+        nix::sys::signal::kill(question, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert_eq!(status.code(), Some(130), "{sharing}");
+        std::fs::remove_file(&asking).unwrap();
+    }
+    assert_eq!(server.logins.load(Ordering::Relaxed), 0);
+}
+
+/// Every refused key costs a delay and counts towards the server's limit.
+#[test]
+#[ignore]
+fn agent_with_other_keys_causes_one_login_attempt() {
+    let home = private_home();
+    let home = home.path();
+    let dir = home.join(".config/quish");
+    let server = DevServer::start_with_home("testuser", home);
+    server.seed_pin(home);
+    let agent = Agent::start(home, Path::new("/bin/false"));
+    for i in 0..10 {
+        let key = home.join(format!("other-{i}"));
+        let made = ssh_keygen(&["-q", "-t", "ed25519", "-N", ""], &key);
+        assert!(made.status.success(), "{made:?}");
+        agent.add(&["-q"], &key);
+    }
+    let key = dir.join("key");
+    let (open, public) = agent_key(&key, KeyAlgorithm::Ed25519);
+    agent.add(&["-q"], &open);
+    let target = format!("testuser@{}", server.addr);
+    let login = || {
+        let args = ["-i", key.to_str().unwrap(), &target, "echo in"];
+        let mut cmd = without_terminal(home, &[], &args);
+        cmd.env("SSH_AUTH_SOCK", &agent.socket).output().unwrap()
+    };
+    let count = |message: &str| {
+        let log = server.log.lock().unwrap();
+        log.iter().filter(|line| line.contains(message)).count()
+    };
+    assert!(stderr(&login()).contains("authentication failed"));
+    assert_eq!(count("authentication denied"), 1);
+    std::fs::write(dir.join("authorized_keys"), public).unwrap();
+    assert_eq!(login().stdout, b"in\n");
+    assert_eq!(count("authentication denied"), 1);
 }

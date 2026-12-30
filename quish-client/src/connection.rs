@@ -81,7 +81,7 @@ impl Driver {
         let secret = credentials.read(&target.user).await?;
         let authorization = loop {
             let binding = channel_binding(&transport)?;
-            let mut header = secret.authorization(&target.user, &binding)?;
+            let mut header = secret.authorization(&target.user, &binding).await?;
             // A person may take any time to answer, and the server does not wait
             // for it. But one that closes every connection must not keep us here.
             let closed = !replaced && transport.close_reason().is_some();

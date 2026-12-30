@@ -92,61 +92,150 @@ fn signing_payload(binding: &[u8; 32], username: &str, timestamp: u64) -> Vec<u8
     p
 }
 
-/// Sign a token with an in-memory ed25519 key. Returns the base64 blob that goes
-/// in `Authorization: Bearer <...>`.
-pub fn sign_token(
-    signing: &ed25519_dalek::SigningKey,
-    username: &str,
-    binding: &[u8; 32],
-    timestamp: u64,
-) -> String {
-    let sig = signing.sign(&signing_payload(binding, username, timestamp));
-    let token = Token {
-        username: username.to_string(),
-        pubkey: signing.verifying_key().to_bytes(),
-        timestamp,
-        signature: sig.to_bytes().to_vec(),
-    };
-    BASE64_STANDARD.encode(postcard::to_stdvec(&token).expect("token encodes"))
-}
+/// A public key that quish can log in with.
+#[derive(Clone)]
+pub struct PublicKey(KeyData);
 
-/// An OpenSSH private key file. Its public part is readable while it is locked.
-/// Dropping it wipes the private key.
-pub struct Identity(ssh_key::PrivateKey);
-
-impl Identity {
-    pub fn from_openssh(pem: &[u8]) -> anyhow::Result<Self> {
-        let key = ssh_key::PrivateKey::from_openssh(pem)
-            .map_err(|e| anyhow::anyhow!("parsing private key: {e}"))?;
+impl PublicKey {
+    fn new(key: &KeyData) -> anyhow::Result<Self> {
         anyhow::ensure!(
             matches!(
-                key.public_key().key_data(),
+                key,
                 KeyData::Ed25519(_)
                     | KeyData::MlDsa44Ed25519(_)
                     | KeyData::Ecdsa(EcdsaPublicKey::NistP384(_))
             ),
             "expected an OpenSSH ML-DSA-44/Ed25519, Ed25519 or ECDSA P-384 identity"
         );
-        Ok(Self(key))
+        Ok(Self(key.clone()))
     }
 
     /// Fingerprint the actual signing identity, not its filename, comment or
     /// independently replaceable `.pub` sidecar.
     pub fn fingerprint(&self) -> String {
-        fingerprint(self.0.public_key().key_data())
+        fingerprint(&self.0)
+    }
+
+    /// The name of the key type in OpenSSH.
+    pub fn algorithm(&self) -> String {
+        self.0.algorithm().to_string()
+    }
+
+    /// The key as SSH protocols encode it.
+    pub fn to_wire(&self) -> anyhow::Result<Vec<u8>> {
+        use ssh_key::encoding::Encode;
+
+        let mut wire = Vec::new();
+        self.0.encode(&mut wire)?;
+        Ok(wire)
+    }
+
+    /// Start a proof bound to `binding` for `username`, timestamped now.
+    pub fn unsigned<'a>(
+        &'a self,
+        username: &'a str,
+        binding: &[u8; 32],
+    ) -> anyhow::Result<Unsigned<'a>> {
+        self.unsigned_at(username, binding, now_secs())
+    }
+
+    /// Like [`unsigned`](Self::unsigned), but dated `timestamp` in Unix seconds.
+    pub fn unsigned_at<'a>(
+        &'a self,
+        username: &'a str,
+        binding: &[u8; 32],
+        timestamp: u64,
+    ) -> anyhow::Result<Unsigned<'a>> {
+        let message = match &self.0 {
+            KeyData::Ed25519(_) => signing_payload(binding, username, timestamp),
+            key => proof::message_for(key, username, timestamp, binding)?,
+        };
+        Ok(Unsigned {
+            key: self,
+            username,
+            timestamp,
+            message,
+        })
+    }
+}
+
+/// A login proof that only lacks the signature.
+pub struct Unsigned<'a> {
+    key: &'a PublicKey,
+    username: &'a str,
+    timestamp: u64,
+    message: Vec<u8>,
+}
+
+impl Unsigned<'_> {
+    /// The bytes to sign.
+    pub fn message(&self) -> &[u8] {
+        &self.message
+    }
+
+    /// Finish with a signature in SSH encoding, as an agent returns it.
+    pub fn with_wire_signature(self, signature: &[u8]) -> anyhow::Result<String> {
+        let signature = ssh_key::Signature::try_from(signature)
+            .map_err(|e| anyhow::anyhow!("parsing the signature: {e}"))?;
+        self.finish(&signature)
+    }
+
+    /// Returns the token that goes in `Authorization: Bearer <...>`.
+    fn finish(self, signature: &ssh_key::Signature) -> anyhow::Result<String> {
+        // Also refuses another algorithm than that of the key.
+        self.key
+            .0
+            .verify(&self.message, signature)
+            .map_err(|_| anyhow::anyhow!("the signature does not match the key"))?;
+        match &self.key.0 {
+            KeyData::Ed25519(key) => {
+                let token = Token {
+                    username: self.username.to_string(),
+                    pubkey: key.0,
+                    timestamp: self.timestamp,
+                    signature: signature.as_bytes().to_vec(),
+                };
+                Ok(BASE64_STANDARD.encode(postcard::to_stdvec(&token)?))
+            }
+            _ => proof::token(self.message, signature),
+        }
+    }
+}
+
+/// An OpenSSH private key file. Its public part is readable while it is locked.
+/// Dropping it wipes the private key.
+pub struct Identity {
+    key: ssh_key::PrivateKey,
+    public: PublicKey,
+}
+
+impl Identity {
+    pub fn from_openssh(pem: &[u8]) -> anyhow::Result<Self> {
+        let key = ssh_key::PrivateKey::from_openssh(pem)
+            .map_err(|e| anyhow::anyhow!("parsing private key: {e}"))?;
+        Self::new(key)
+    }
+
+    fn new(key: ssh_key::PrivateKey) -> anyhow::Result<Self> {
+        let public = PublicKey::new(key.public_key().key_data())?;
+        Ok(Self { key, public })
+    }
+
+    pub fn public(&self) -> &PublicKey {
+        &self.public
     }
 
     /// Whether the private key is encrypted and needs [`unlock`](Self::unlock).
     pub fn is_locked(&self) -> bool {
-        self.0.is_encrypted()
+        self.key.is_encrypted()
     }
 
     /// Decrypt the private key, or return `None` if the passphrase is wrong. Some
     /// damaged files look the same. This is slow on purpose, so keep it off async
     /// threads.
     pub fn unlock(&self, passphrase: &str) -> anyhow::Result<Option<Self>> {
-        match self.0.decrypt(passphrase) {
-            Ok(key) => Ok(Some(Self(key))),
+        match self.key.decrypt(passphrase) {
+            Ok(key) => Self::new(key).map(Some),
             Err(ssh_key::Error::Crypto) => Ok(None),
             Err(e) => Err(anyhow::anyhow!("decrypting private key: {e}")),
         }
@@ -154,24 +243,46 @@ impl Identity {
 
     /// Mint a token bound to `binding` for `username`, timestamped now.
     pub fn prove(&self, username: &str, binding: &[u8; 32]) -> anyhow::Result<String> {
-        use ssh_key::private::{EcdsaKeypair, KeypairData};
+        self.prove_at(username, binding, now_secs())
+    }
 
-        match self.0.key_data() {
-            KeypairData::Ed25519(pair) => {
-                let signing = ed25519_dalek::SigningKey::from_bytes(&pair.private.to_bytes());
-                Ok(sign_token(&signing, username, binding, now_secs()))
-            }
-            KeypairData::MlDsa44Ed25519(pair) => {
-                proof::sign_composite(pair, username, binding, now_secs())
-            }
-            KeypairData::Ecdsa(EcdsaKeypair::NistP384 { public, private }) => proof::sign(
-                private.as_slice(),
-                public.as_bytes(),
-                username,
-                binding,
-                now_secs(),
-            ),
-            _ => anyhow::bail!("the private key is locked"),
+    /// Like [`prove`](Self::prove), but dated `timestamp` in Unix seconds.
+    pub fn prove_at(
+        &self,
+        username: &str,
+        binding: &[u8; 32],
+        timestamp: u64,
+    ) -> anyhow::Result<String> {
+        let unsigned = self.public.unsigned_at(username, binding, timestamp)?;
+        let signature = self
+            .key
+            .try_sign(unsigned.message())
+            .map_err(|e| anyhow::anyhow!("signing the login: {e}"))?;
+        unsigned.finish(&signature)
+    }
+}
+
+/// The key named by an identity file.
+pub enum KeyFile {
+    Private(Box<Identity>),
+    Public(PublicKey),
+}
+
+impl KeyFile {
+    /// Tell a private key from a `.pub` line by the contents.
+    pub fn from_openssh(contents: &[u8]) -> anyhow::Result<Self> {
+        // As in `authorized_keys`, the comment may be in any encoding.
+        let line = zeroize::Zeroizing::new(String::from_utf8_lossy(contents).into_owned());
+        match ssh_key::PublicKey::from_openssh(line.trim()) {
+            Ok(key) => PublicKey::new(key.key_data()).map(Self::Public),
+            Err(_) => Identity::from_openssh(contents).map(|key| Self::Private(Box::new(key))),
+        }
+    }
+
+    pub fn public(&self) -> &PublicKey {
+        match self {
+            Self::Private(identity) => identity.public(),
+            Self::Public(key) => key,
         }
     }
 }
@@ -365,6 +476,18 @@ impl Token {
         )
         .is_ok()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn sign_token(
+    signing: &ed25519_dalek::SigningKey,
+    username: &str,
+    binding: &[u8; 32],
+    timestamp: u64,
+) -> String {
+    let pair = ssh_key::private::Ed25519Keypair::from_seed(&signing.to_bytes());
+    let identity = Identity::new(pair.into()).unwrap();
+    identity.prove_at(username, binding, timestamp).unwrap()
 }
 
 #[cfg(test)]
@@ -580,21 +703,9 @@ mod tests {
         assert!(BASE64_STANDARD.decode(token).is_err());
         let proof = proof::Proof::parse(token.strip_prefix(proof::PREFIX).unwrap()).unwrap();
         assert!(proof.verify(&binding));
-        let key = ssh_key::PrivateKey::from_openssh(P384_KEY).unwrap();
-        let ssh_key::private::EcdsaKeypair::NistP384 { public, private } =
-            key.key_data().ecdsa().unwrap()
-        else {
-            panic!()
-        };
+        let key = Identity::from_openssh(P384_KEY).unwrap();
         assert_eq!(
-            proof::sign(
-                private.as_slice(),
-                public.as_bytes(),
-                "alice",
-                &binding,
-                1_700_000_000
-            )
-            .unwrap(),
+            key.prove_at("alice", &binding, 1_700_000_000).unwrap(),
             token
         );
     }
@@ -803,16 +914,20 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
             assert_eq!(public.comment().as_str_lossy(), "me");
             let locked = Identity::from_openssh(pem.as_bytes()).unwrap();
             assert!(locked.is_locked());
-            assert_eq!(locked.fingerprint(), fingerprint(public.key_data()));
+            assert_eq!(
+                locked.public().fingerprint(),
+                fingerprint(public.key_data())
+            );
             assert!(locked.prove("alice", &[1; 32]).is_err());
             for wrong in ["", "Correct"] {
                 assert!(locked.unlock(wrong).unwrap().is_none(), "{wrong:?}");
             }
             let key = locked.unlock("correct").unwrap().unwrap();
             assert!(!key.is_locked());
-            assert_eq!(key.fingerprint(), locked.fingerprint());
+            let expected = locked.public().fingerprint();
+            assert_eq!(key.public().fingerprint(), expected);
             let proof = crate::bearer_header(&key.prove("alice", &[1; 32]).unwrap());
-            assert!(is_proof_of(&proof, &key.fingerprint(), "alice", &[1; 32]));
+            assert!(is_proof_of(&proof, &expected, "alice", &[1; 32]));
         }
     }
 
@@ -825,8 +940,70 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
         // Inside the private key, behind the check that a passphrase must pass.
         let index = bytes.len() - 40;
         bytes[index] ^= 1;
-        let damaged = Identity(ssh_key::PrivateKey::from_bytes(&bytes).unwrap());
+        let damaged = Identity::new(ssh_key::PrivateKey::from_bytes(&bytes).unwrap()).unwrap();
         assert!(!matches!(damaged.unlock("correct"), Ok(Some(_))));
+    }
+
+    /// An agent's ECDSA integers have no leading zeros, but the proof is fixed-width.
+    #[test]
+    fn short_ecdsa_integers_are_padded() {
+        let key = Identity::from_openssh(P384_KEY).unwrap();
+        for timestamp in 0.. {
+            let unsigned = key.public.unsigned_at("alice", &[1; 32], timestamp);
+            let unsigned = unsigned.unwrap();
+            let signature = key.key.try_sign(unsigned.message()).unwrap();
+            // Two length prefixes and two integers.
+            if signature.as_bytes().len() >= 2 * (4 + 48) {
+                continue;
+            }
+            let wire: Vec<u8> = signature.try_into().unwrap();
+            let token = unsigned.with_wire_signature(&wire).unwrap();
+            let proof = proof::Proof::parse(token.strip_prefix(proof::PREFIX).unwrap());
+            assert!(proof.unwrap().verify(&[1; 32]));
+            break;
+        }
+    }
+
+    #[test]
+    fn signatures_of_others_are_refused() {
+        let wire = |pem: &str, message: &[u8]| -> Vec<u8> {
+            let key = ssh_key::PrivateKey::from_openssh(pem).unwrap();
+            key.try_sign(message).unwrap().try_into().unwrap()
+        };
+        let pems = ALGORITHMS.map(|algorithm| generate_keypair("me", algorithm, None).unwrap().0);
+        for (i, pem) in pems.iter().enumerate() {
+            let key = Identity::from_openssh(pem.as_bytes()).unwrap();
+            let finish = |signature: &dyn Fn(&[u8]) -> Vec<u8>| {
+                let unsigned = key.public.unsigned("alice", &[1; 32]).unwrap();
+                let signature = signature(unsigned.message());
+                unsigned.with_wire_signature(&signature)
+            };
+            assert!(finish(&|message| wire(pem, message)).is_ok());
+            assert!(finish(&|_| wire(pem, b"something else")).is_err());
+            let trailing = |message: &[u8]| [&wire(pem, message)[..], &[0]].concat();
+            assert!(finish(&trailing).is_err());
+            let (same_type, _) = generate_keypair("other", ALGORITHMS[i], None).unwrap();
+            assert!(finish(&|message| wire(&same_type, message)).is_err());
+            let other_type = &pems[(i + 1) % pems.len()];
+            assert!(finish(&|message| wire(other_type, message)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_key_file_is_told_by_its_contents() {
+        let public = KeyFile::from_openssh(COMPOSITE_PUBLIC.as_bytes()).unwrap();
+        assert!(matches!(public, KeyFile::Public(_)));
+        let private = KeyFile::from_openssh(COMPOSITE_KEY).unwrap();
+        assert!(matches!(private, KeyFile::Private(_)));
+        assert_eq!(
+            public.public().fingerprint(),
+            private.public().fingerprint()
+        );
+        let latin1 = [TEST_OPENSSH_PUB.as_bytes(), b" caf\xe9\n"].concat();
+        assert!(KeyFile::from_openssh(&latin1).is_ok());
+        for unsupported in [&b""[..], include_bytes!("../tests/fixtures/p256")] {
+            assert!(KeyFile::from_openssh(unsupported).is_err());
+        }
     }
 
     #[test]
@@ -839,7 +1016,7 @@ hdCJRdj2c2cPkZBaxAutAAAAB2ZpeHR1cmUBAgMEBQY=\n\
             let (key, other) = (identity(), identity());
             let proof = crate::bearer_header(&key.prove("alice", &[1; 32]).unwrap());
             let is_proof = |key: &Identity, user, binding| {
-                is_proof_of(&proof, &key.fingerprint(), user, binding)
+                is_proof_of(&proof, &key.public().fingerprint(), user, binding)
             };
             assert!(is_proof(&key, "alice", &[1; 32]));
             assert!(!is_proof(&other, "alice", &[1; 32]));

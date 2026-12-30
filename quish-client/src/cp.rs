@@ -40,7 +40,8 @@ pub(crate) struct CpArgs {
     /// Destination: a local path, or `[user@]host:path` (remote).
     /// A trailing '/' means "into that directory".
     pub(crate) dst: OsString,
-    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Wins over
+    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key, or the .pub file of a
+    /// key that your SSH agent holds. Wins over
     /// `QUISH_OIDC_TOKEN`, which wins over a configured identity.
     #[arg(short, long)]
     pub(crate) identity: Option<std::path::PathBuf>,

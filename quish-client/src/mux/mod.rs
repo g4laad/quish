@@ -11,12 +11,12 @@ use crate::{
     Target,
     config::ClientConfig,
     connection::{Direct, Driver},
+    identity::Signer,
     signals::interruptible,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use bootstrap::{Binding, approve, challenge, master};
 pub(crate) use control::Control;
-use quish_auth::pubkey::Identity;
 use quish_client::{Admission, Channel, Connection};
 use runtime::Runtime;
 use serde::{Deserialize, Serialize};
@@ -165,9 +165,7 @@ impl Source {
     async fn read(&self, user: &str) -> Result<Secret<'static>> {
         match self {
             Self::Oidc(token) => Ok(Secret::Oidc(token.clone())),
-            Self::Key(path) => Ok(Secret::Key(Box::new(
-                crate::identity::unlocked(path).await?,
-            ))),
+            Self::Key(path) => Ok(Secret::Key(Signer::open(path).await?)),
             Self::Password => {
                 let password = match std::env::var("QUISH_PASSWORD") {
                     Ok(password) => password,
@@ -196,7 +194,9 @@ impl Method {
         match source {
             Source::Oidc(_) => Ok(Self::Oidc(profile.unwrap_or_default())),
             // Never asks for a passphrase: a running master may not need the key.
-            Source::Key(path) => Ok(Self::Key(crate::identity::read(path)?.fingerprint())),
+            Source::Key(path) => Ok(Self::Key(
+                crate::identity::read(path)?.public().fingerprint(),
+            )),
             Source::Password => Ok(Self::Password),
         }
     }
@@ -248,24 +248,28 @@ impl<'a> Credentials<'a> {
 pub(crate) enum Secret<'a> {
     Password(Zeroizing<Vec<u8>>),
     Oidc(Zeroizing<Vec<u8>>),
-    Key(Box<Identity>),
+    Key(Signer),
     /// This process is a master. Only the `quish` that started it has the secret.
     Starter(&'a Method),
 }
 
 impl Secret<'_> {
     /// The password, the token, or a key's proof for this user and connection.
-    fn credential(&self, user: &str, binding: &Binding) -> Result<Zeroizing<Vec<u8>>> {
+    async fn credential(&self, user: &str, binding: &Binding) -> Result<Zeroizing<Vec<u8>>> {
         match self {
             Self::Password(secret) | Self::Oidc(secret) => Ok(secret.clone()),
-            Self::Key(key) => Ok(Zeroizing::new(key.prove(user, binding)?.into_bytes())),
+            Self::Key(key) => Ok(Zeroizing::new(key.prove(user, binding).await?.into_bytes())),
             Self::Starter(_) => bootstrap::credential(user, binding),
         }
     }
 
     /// The value of the `Authorization` header.
-    pub(crate) fn authorization(&self, user: &str, binding: &Binding) -> Result<Zeroizing<String>> {
-        let credential = self.credential(user, binding)?;
+    pub(crate) async fn authorization(
+        &self,
+        user: &str,
+        binding: &Binding,
+    ) -> Result<Zeroizing<String>> {
+        let credential = self.credential(user, binding).await?;
         let credential = std::str::from_utf8(&credential)?;
         let header = Zeroizing::new(match self {
             Self::Password(_) | Self::Starter(Method::Password) => {

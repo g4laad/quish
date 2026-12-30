@@ -1593,6 +1593,7 @@ name = "quish-client"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "clap",
  "clap_complete",

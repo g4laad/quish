@@ -231,7 +231,8 @@ PAM modules.
   `ssh-mldsa44-ed25519` identity at `~/.config/quish/id_mldsa44_ed25519` and its
   `.pub` (0600/0644, neither overwritten). `-t p384` and `-t ed25519` still
   generate `id_ecdsa_p384` and `id_ed25519`. `-i` accepts OpenSSH
-  keys of all three types, [encrypted or not](#passphrases). Append the complete printed public
+  keys of all three types, [encrypted or not](#passphrases), and can use an
+  [SSH agent](#ssh-agent). Append the complete printed public
   line to the server's `~user/.config/quish/authorized_keys`, not SSH's file.
   The user or root must own that file and every directory up to the home, with no
   group or other write access. Otherwise its keys are ignored and the server logs
@@ -260,10 +261,42 @@ remove a passphrase, use `ssh-keygen -p -f ~/.config/quish/id_ed25519`. This nee
 OpenSSH that supports the key type, and OpenSSH 10.2 does not support the default
 `ssh-mldsa44-ed25519`.
 
-When a key is encrypted, `quish` asks for its passphrase at each login, up to three
-times. Without a terminal the login fails, and no environment variable can supply the
-passphrase. A [shared login](#sharing-a-login-linux) asks only once: the process behind
-it gets a proof for its one connection, never the key or passphrase.
+When a key is encrypted and no [SSH agent](#ssh-agent) holds it, `quish` asks for its
+passphrase at each login, up to three times. Without a terminal the login fails, and no
+environment variable can supply the passphrase. A
+[shared login](#sharing-a-login-linux) asks only once: the process behind it gets a
+proof for its one connection, never the key or passphrase.
+
+### SSH agent
+
+With an SSH agent you type the passphrase once, not at each login:
+
+```sh
+ssh-add ~/.config/quish/id_ed25519
+quish -i ~/.config/quish/id_ed25519 user@host
+```
+
+`quish` uses the agent of `SSH_AUTH_SOCK`, and only for the key named by `-i` or
+`identity`. A running agent alone changes nothing, and its other keys are never tried.
+
+| The named file is | What happens |
+| --- | --- |
+| An unencrypted private key | It is used directly, without the agent |
+| An encrypted private key | The agent signs if it holds the key. Otherwise `quish` asks for the passphrase |
+| A public key (`.pub`) | The agent must hold the key, or the login fails. The private key can stay on another computer |
+
+If the agent refuses to sign, for example because you declined a key added with
+`ssh-add -c`, the login fails without asking for the passphrase. If you take longer than
+20 seconds to confirm, `quish` reconnects, and the agent asks once more.
+
+**The default key type needs an agent that supports `ssh-mldsa44-ed25519`.** The one of
+OpenSSH 10.2 does not. If yours does not either, create a key with
+`quish keygen -t p384` or `-t ed25519`, or type the passphrase.
+
+An agent protects the key from being copied, not from being used: while it is unlocked,
+every process that can reach its socket can log in with it. `ssh-add -c` asks before each
+use, and `ssh-add -t 1h` forgets the key after an hour. With a shared login, only the
+`quish` that starts it talks to the agent.
 
 ### User proof format
 

@@ -19,6 +19,8 @@ fn client(home: &Path) -> Command {
         .env_remove("QUISH_CONFIG")
         .env_remove("QUISH_OIDC_TOKEN")
         .env_remove("QUISH_TOTP")
+        // The agent of whoever runs the tests.
+        .env_remove("SSH_AUTH_SOCK")
         .env("QUISH_PASSWORD", "starter")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

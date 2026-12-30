@@ -3,6 +3,7 @@
 //! Verify the server over QUIC, log in once, then use independent WebTransport
 //! streams as channels for shell, exec, forwarding and file transfers.
 
+mod agent;
 mod config;
 mod connect;
 mod connection;
@@ -43,7 +44,8 @@ struct ConnectArgs {
     #[command(flatten)]
     mux: mux::Options,
 
-    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Wins over an OIDC token in
+    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key, or the .pub file of a key
+    /// that your SSH agent holds. Wins over an OIDC token in
     /// `QUISH_OIDC_TOKEN`, which wins over a configured identity. Without any of these,
     /// password auth is used (prompted, or read from `QUISH_PASSWORD`).
     #[arg(short, long)]

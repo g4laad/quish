@@ -1,12 +1,8 @@
 //! Tagged user proof v1. The wire layout and independent vector are in README.md.
 use base64::prelude::{BASE64_STANDARD, Engine};
-use p384::ecdsa::{
-    Signature, SigningKey, VerifyingKey,
-    signature::{Signer, Verifier},
-};
+use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use ssh_key::{
     Algorithm,
-    private::MlDsa44Ed25519Keypair,
     public::{EcdsaPublicKey, KeyData, MlDsa44Ed25519PublicKey as Composite},
 };
 
@@ -55,47 +51,42 @@ fn valid_username(name: &str) -> bool {
     (1..=255).contains(&name.len()) && !name.contains('\0')
 }
 
-pub(super) fn sign(
-    private: &[u8],
-    public: &[u8],
+/// The bytes that a P-384 or composite key signs.
+pub(super) fn message_for(
+    key: &KeyData,
     username: &str,
-    binding: &[u8; 32],
     timestamp: u64,
-) -> anyhow::Result<String> {
+    binding: &[u8; 32],
+) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(valid_username(username), "invalid proof username");
-    let key =
-        SigningKey::from_slice(private).map_err(|_| anyhow::anyhow!("invalid P-384 secret"))?;
-    anyhow::ensure!(
-        key.verifying_key().to_sec1_point(false).as_bytes() == public,
-        "mismatched P-384 keypair"
-    );
-    let bytes = message(P384, username, public, timestamp, binding);
-    let sig: Signature = key
-        .try_sign(&bytes)
-        .map_err(|_| anyhow::anyhow!("signing P-384 proof"))?;
-    Ok(encode(bytes, &sig.to_bytes()))
+    match key {
+        KeyData::Ecdsa(key @ EcdsaPublicKey::NistP384(_)) => Ok(message(
+            P384,
+            username,
+            key.as_sec1_bytes(),
+            timestamp,
+            binding,
+        )),
+        KeyData::MlDsa44Ed25519(key) => Ok(message(
+            MLDSA44_ED25519,
+            username,
+            &key.to_bytes(),
+            timestamp,
+            binding,
+        )),
+        _ => anyhow::bail!("no proof format for this key type"),
+    }
 }
 
-// draft-ietf-sshm-composite-sigs-01: delegate both components, including
-// domain separation and prehashing, to the SSH composite signer.
-pub(super) fn sign_composite(
-    key: &MlDsa44Ed25519Keypair,
-    username: &str,
-    binding: &[u8; 32],
-    timestamp: u64,
-) -> anyhow::Result<String> {
-    anyhow::ensure!(valid_username(username), "invalid proof username");
-    let bytes = message(
-        MLDSA44_ED25519,
-        username,
-        &key.public.to_bytes(),
-        timestamp,
-        binding,
-    );
-    let sig = key
-        .try_sign(&bytes)
-        .map_err(|_| anyhow::anyhow!("signing composite proof"))?;
-    Ok(encode(bytes, sig.as_bytes()))
+/// Turn a signed message into the Bearer token.
+pub(super) fn token(message: Vec<u8>, signature: &ssh_key::Signature) -> anyhow::Result<String> {
+    // SSH encodes ECDSA as two integers of variable length.
+    if let Algorithm::Ecdsa { .. } = signature.algorithm() {
+        let signature = Signature::try_from(signature)?;
+        return Ok(encode(message, &signature.to_bytes()));
+    }
+    // draft-ietf-sshm-composite-sigs-01: the SSH signature already has both parts.
+    Ok(encode(message, signature.as_bytes()))
 }
 
 fn encode(mut bytes: Vec<u8>, signature: &[u8]) -> String {

@@ -1210,22 +1210,17 @@ fn assert_pubkey_login(server: &DevServer, key: &Path) {
 #[tokio::test]
 #[ignore]
 async fn lifecycle_key_login_outlives_the_proof_for_exec_and_copy() {
-    use base64::prelude::{BASE64_STANDARD, Engine};
+    use quish_auth::pubkey::{Identity, KeyAlgorithm, generate_keypair};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     lifecycle::bounded(async {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".config/quish");
         std::fs::create_dir_all(&dir).unwrap();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        blob.extend_from_slice(key.verifying_key().as_bytes());
+        let (key, public) = generate_keypair("me", KeyAlgorithm::Ed25519, None).unwrap();
+        let key = Identity::from_openssh(key.as_bytes()).unwrap();
         let authorized = dir.join("authorized_keys");
-        std::fs::write(
-            &authorized,
-            format!("ssh-ed25519 {}\n", BASE64_STANDARD.encode(blob)),
-        )
-        .unwrap();
+        std::fs::write(&authorized, public).unwrap();
 
         let server = DevServer::start_with_home("testuser", home.path());
         let mut client = lifecycle::Client::dial(server.addr, &server.fingerprint).await;
@@ -1241,9 +1236,7 @@ async fn lifecycle_key_login_outlives_the_proof_for_exec_and_copy() {
                 .conn
                 .export_keying_material(&mut binding, quish_proto::CHANNEL_BINDING_LABEL, &[])
                 .unwrap();
-            quish_auth::bearer_header(&quish_auth::pubkey::sign_token(
-                &key, "testuser", &binding, issued,
-            ))
+            quish_auth::bearer_header(&key.prove_at("testuser", &binding, issued).unwrap())
         };
         client.login(proof(&client), "testuser").await;
         client.sibling().await;
