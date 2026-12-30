@@ -807,7 +807,7 @@ fn identity_flag_beats_the_oidc_token() {
     std::fs::write(dir.join("authorized_keys"), good + "\n").unwrap();
     keygen(home, &["-t", "p384"]);
     let [good, bad] = ["id_ed25519", "id_ecdsa_p384"].map(|key| dir.join(key));
-    let (cfg, signing) = oidc_setup();
+    let (cfg, signing) = oidc_setup_with("[oidc.users]\n'idp|1' = 'testuser'\n");
     let server = DevServer::start_full("testuser", &["--config", cfg.to_str().unwrap()], home);
     server.seed_pin(home);
     let token = token_for(&signing, "idp|1", "testuser");

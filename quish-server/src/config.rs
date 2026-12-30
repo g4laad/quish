@@ -101,11 +101,12 @@ pub struct OidcConfig {
     pub audience: String,
     /// Path to a static JWKS document (JSON), re-read on each attempt.
     pub jwks_file: PathBuf,
-    /// Local account for each `sub` claim. If set, only these can log in.
+    /// Local account for each `sub` claim. Only these can log in. Required, but
+    /// optional here for a better error.
     pub users: Option<HashMap<String, String>>,
-    /// Without `users`: claim mapped verbatim to the local username. Defaults to
-    /// `preferred_username`.
-    pub user_claim: Option<String>,
+    /// Without meaning since `users` is required. Still accepted, so that a
+    /// leftover line does not stop the server. Remove in 0.6.0.
+    pub user_claim: Option<serde::de::IgnoredAny>,
     /// Max accepted token age (seconds), checked against the required `iat`.
     /// Defaults to 300.
     pub max_token_age_secs: Option<u64>,
@@ -117,20 +118,21 @@ impl OidcConfig {
             self.algorithm.as_deref().unwrap_or("EdDSA") == "EdDSA",
             "only EdDSA (Ed25519) is supported for oidc.algorithm"
         );
-        if self.users.is_none() {
+        let users = self.users.context(
+            "[oidc] needs a map from each token's `sub` claim to a local account; add\n\n    \
+             [oidc.users]\n    \"<sub>\" = \"<account>\"\n\n\
+             The README explains how to find a `sub` under \"OIDC bearer\"",
+        )?;
+        if self.user_claim.is_some() {
             tracing::warn!(
-                "[oidc] trusts user names from the identity provider, which people may be able \
-                 to change; add an [oidc.users] map, which 0.5.0 will require"
+                "oidc.user_claim has no effect any more and 0.6.0 will refuse it; remove it"
             );
         }
         let config = quish_auth::oidc::OidcConfig {
-            users: self.users,
+            users,
             issuer: self.issuer,
             audience: self.audience,
             jwks_file: self.jwks_file,
-            user_claim: self
-                .user_claim
-                .unwrap_or_else(|| quish_auth::oidc::DEFAULT_USER_CLAIM.to_string()),
             max_token_age_secs: self
                 .max_token_age_secs
                 .unwrap_or(quish_auth::oidc::DEFAULT_MAX_TOKEN_AGE_SECS),
@@ -177,6 +179,28 @@ mod tests {
         let users = config.oidc.unwrap().users.unwrap();
         assert_eq!(users["auth0|5f7c8ec7c33c6c004bbafe82"], "alice");
         assert!(toml::from_str::<FileConfig>(&format!("[oidc]\nuser = 1\n{example}")).is_err());
+    }
+
+    #[test]
+    fn oidc_requires_a_map_and_tolerates_a_leftover_claim() {
+        let mut jwks = tempfile::NamedTempFile::new().unwrap();
+        // The public key of RFC 8037, appendix A.
+        let key = r#"{"keys":[{"kty":"OKP","crv":"Ed25519",
+            "x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+        std::io::Write::write_all(&mut jwks, key.as_bytes()).unwrap();
+        let load = |extra: &str| {
+            let table = format!(
+                "issuer='i'\naudience='a'\njwks_file='{}'\n{extra}",
+                jwks.path().display()
+            );
+            toml::from_str::<OidcConfig>(&table).unwrap().into_backend()
+        };
+        for extra in ["", "user_claim='email'"] {
+            let error = load(extra).unwrap_err().to_string();
+            assert!(error.contains("[oidc.users]"), "{error}");
+        }
+        let config = load("user_claim='email'\n[users]\nabc='alice'").unwrap();
+        assert_eq!(config.users["abc"], "alice");
     }
 
     /// The packaged service starts from this file alone, without flags.

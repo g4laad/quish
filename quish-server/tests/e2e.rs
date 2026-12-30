@@ -2111,8 +2111,10 @@ fn cp_honors_host_block_path() {
 
 // ---- OIDC bearer (plan 027) ------------------------------------------------
 
+/// Maps the `sub` that these tests use to the dev user.
 fn oidc_setup() -> (PathBuf, ed25519_dalek::SigningKey) {
-    oidc_setup_with("")
+    let user = std::env::var("USER").expect("USER env set");
+    oidc_setup_with(&format!("[oidc.users]\nabc = '{user}'\n"))
 }
 
 /// Like [`run_client`] but supplies `QUISH_OIDC_TOKEN` (the bearer) in place of a
@@ -2136,7 +2138,7 @@ fn run_client_oidc(server: &DevServer, args: &[&str], token: &str) -> (Output, D
     (out, start.elapsed())
 }
 
-/// A valid bearer token whose `preferred_username` maps to the current OS user
+/// A valid bearer token whose `sub` maps to the current OS user
 /// authenticates a login and runs the remote command. The dev server is started
 /// with `--dev-insecure-user $USER` AND `--config <toml>`, proving the `[oidc]`
 /// table is honored in dev mode.
@@ -2296,17 +2298,12 @@ fn oidc_bad_token_fails_uniformly() {
     }
 }
 
-/// With a map, the name that the identity provider sends does not matter. Without
-/// one it does, and the operator hears about it.
+/// The name that the identity provider sends does not matter. Without a map, the
+/// server does not start.
 #[test]
 #[ignore]
 fn oidc_map_decides_the_account() {
     let user = std::env::var("USER").expect("USER env set");
-    let warnings = |server: &DevServer| {
-        let log = server.log.lock().unwrap();
-        log.iter().filter(|l| l.contains("[oidc.users]")).count()
-    };
-
     let (cfg, signing) = oidc_setup_with(&format!("[oidc.users]\n\"idp|1\" = \"{user}\"\n"));
     let server = DevServer::start_with_args(&user, &["--config", cfg.to_str().unwrap()]);
     let target = format!("{user}@{}", server.addr);
@@ -2320,11 +2317,17 @@ fn oidc_map_decides_the_account() {
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     assert_eq!(out.stderr, baseline.stderr);
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
-    assert_eq!(warnings(&server), 0);
 
-    let (cfg, _) = oidc_setup();
-    let server = DevServer::start_with_args(&user, &["--config", cfg.to_str().unwrap()]);
-    assert_eq!(warnings(&server), 1);
+    let (cfg, _) = oidc_setup_with("");
+    let output = Command::new("timeout")
+        .args(["10", env!("CARGO_BIN_EXE_quishd"), "--listen=127.0.0.1:0"])
+        .args(["--dev-insecure-user", &user, "--config"])
+        .arg(cfg)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("[oidc.users]"), "{error}");
 }
 
 /// Neither legacy nor tagged public-key proofs should be routed as OIDC tokens.

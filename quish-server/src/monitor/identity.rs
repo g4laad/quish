@@ -158,8 +158,6 @@ pub(super) fn build_registry(
         }
         backends.push(password);
     }
-    // Only the map lets the operator, not the identity provider, choose root.
-    let oidc_root = oidc.as_ref().is_some_and(|oidc| oidc.users.is_some());
     if let Some(oidc) = oidc {
         backends.push(Box::new(quish_auth::oidc::OidcBackend::new(oidc)));
     }
@@ -168,7 +166,6 @@ pub(super) fn build_registry(
             |name| Ok(crate::privdrop::find_user(name)?.map(|user| user.uid.as_raw())),
         )
         .context("resolving require_composite_users")?;
-    let registry = registry.with_oidc_root(oidc_root);
     let registry = registry.with_account_check(|user, peer, factor| {
         check_account(user, peer, factor)
             .inspect_err(|error| tracing::warn!(%user, %error, "refused a login"))

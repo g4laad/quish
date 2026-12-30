@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
 
-/// The server config written by [`oidc_setup`] and every token must agree on these.
+/// The server config written by [`oidc_setup_with`] and every token must agree on these.
 pub(super) const OIDC_ISS: &str = "https://issuer.example";
 pub(super) const OIDC_AUD: &str = "quish";
 pub(super) const OIDC_KID: &str = "k1";

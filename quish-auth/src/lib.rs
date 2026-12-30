@@ -218,17 +218,9 @@ pub struct AccountRegistry {
     lookup: AccountLookup,
     composite_uids: HashSet<u32>,
     account_check: Option<AccountCheck>,
-    oidc_root: bool,
 }
 
 impl AccountRegistry {
-    /// Whether OIDC may log in accounts with UID 0. Off by default: allow it only
-    /// if the operator, not the identity provider, chooses each token's account.
-    pub fn with_oidc_root(mut self, allowed: bool) -> Self {
-        self.oidc_root = allowed;
-        self
-    }
-
     /// Ask the host's account policy about every verified login.
     pub fn with_account_check(mut self, check: AccountCheck) -> Self {
         self.account_check = Some(check);
@@ -243,15 +235,10 @@ impl AccountRegistry {
                 // the proof is composite or there are no protected accounts.
                 let lookup = self.lookup;
                 let check = self.account_check;
-                let refuse_root = factor == FirstFactor::Oidc && !self.oidc_root;
                 let peer = conn.peer_addr.ip();
                 let denied = self.registry.policy.deny_users.clone();
                 let account = tokio::task::spawn_blocking(move || {
                     let uid = lookup(&name).ok()??;
-                    if uid == 0 && refuse_root {
-                        tracing::warn!(user = %name, "refused root over OIDC without a users map");
-                        return None;
-                    }
                     // Another name for a denied account is still that account.
                     // Denied names need not exist, now or at startup, but a
                     // failed lookup cannot rule out that this is one of them.
@@ -316,7 +303,6 @@ impl Registry {
             lookup,
             composite_uids,
             account_check: None,
-            oidc_root: false,
         })
     }
 
@@ -783,25 +769,6 @@ mod tests {
             Verdict::Allow {
                 user: self.0.into(),
                 expires_at: None,
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn oidc_reaches_uid_zero_only_if_allowed() {
-        let jwt = bearer_header("a.b.c");
-        let password = basic_header("any", "pw");
-        for (name, root) in [("root", true), ("toor", true), ("alice", false)] {
-            for allowed in [false, true] {
-                let backend = Box::new(Any(name));
-                let registry = Registry::new(vec![backend], Duration::ZERO, Default::default())
-                    .with_account_ids(|name| Ok(Some(if name == "alice" { 1000 } else { 0 })))
-                    .unwrap()
-                    .with_oidc_root(allowed);
-                for (header, accepted) in [(&jwt, !root || allowed), (&password, true)] {
-                    let verdict = registry.verdict(Some(header), &conn()).await;
-                    assert_eq!(matches!(verdict, Verdict::Allow { .. }), accepted, "{name}");
-                }
             }
         }
     }

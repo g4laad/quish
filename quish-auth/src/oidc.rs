@@ -5,8 +5,7 @@
 //! file** read from disk on every attempt. There is deliberately **no network
 //! I/O**: the monitor never fetches keys or reaches an IdP (a JWKS fetcher
 //! process is a recorded follow-up, out of this slice). The operator's map from
-//! `sub` to account decides who a validated token logs in. Without a map, a
-//! configured claim is the local username, verbatim.
+//! `sub` to account decides who a validated token logs in.
 //!
 //! ## Crypto backend
 //!
@@ -39,8 +38,6 @@ use jsonwebtoken::{
 
 use crate::{AuthBackend, ConnInfo, Credentials, Verdict};
 
-/// Default claim mapped to the local username.
-pub const DEFAULT_USER_CLAIM: &str = "preferred_username";
 /// Default maximum accepted age (seconds) of a token, measured from `iat`.
 pub const DEFAULT_MAX_TOKEN_AGE_SECS: u64 = 300;
 
@@ -118,12 +115,9 @@ pub struct OidcConfig {
     pub audience: String,
     /// Path to a static JWKS document (JSON), re-read on each attempt.
     pub jwks_file: PathBuf,
-    /// Local account for each `sub` claim. If set, no other token logs in and
-    /// `user_claim` is ignored: only `sub` is stable and unique for an issuer.
-    pub users: Option<HashMap<String, String>>,
-    /// Claim whose value becomes the local username (verbatim). Default
-    /// [`DEFAULT_USER_CLAIM`].
-    pub user_claim: String,
+    /// Local account for each `sub` claim, the only one that is stable and unique
+    /// for an issuer. No other token logs in.
+    pub users: HashMap<String, String>,
     /// Maximum age in seconds, checked against the required `iat` claim.
     /// Default [`DEFAULT_MAX_TOKEN_AGE_SECS`].
     pub max_token_age_secs: u64,
@@ -150,19 +144,13 @@ impl OidcConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(!self.issuer.trim().is_empty(), "OIDC issuer is blank");
         ensure!(!self.audience.trim().is_empty(), "OIDC audience is blank");
+        ensure!(!self.users.is_empty(), "the OIDC users map is empty");
         ensure!(
-            !self.user_claim.trim().is_empty(),
-            "OIDC user_claim is blank"
+            self.users
+                .iter()
+                .all(|(sub, user)| !sub.trim().is_empty() && !user.trim().is_empty()),
+            "the OIDC users map has a blank sub or account"
         );
-        if let Some(users) = &self.users {
-            ensure!(!users.is_empty(), "the OIDC users map is empty");
-            ensure!(
-                users
-                    .iter()
-                    .all(|(sub, user)| !sub.trim().is_empty() && !user.trim().is_empty()),
-                "the OIDC users map has a blank sub or account"
-            );
-        }
         ensure!(
             self.max_token_age_secs > 0,
             "OIDC max_token_age_secs is zero"
@@ -245,7 +233,7 @@ impl OidcBackend {
             keys.get(&header.kid)?
         };
 
-        let mut claims = decode::<serde_json::Value>(token, key, &self.validation)
+        let claims = decode::<serde_json::Value>(token, key, &self.validation)
             .ok()?
             .claims;
         // jsonwebtoken also accepts an issuer array; OIDC requires a single issuer.
@@ -264,17 +252,8 @@ impl OidcBackend {
         }
 
         let expires_at = UNIX_EPOCH.checked_add(Duration::from_secs(exp))?;
-        if let Some(users) = &self.cfg.users {
-            let user = users.get(claims.get("sub")?.as_str()?)?;
-            return Some((user.clone(), expires_at));
-        }
-        let serde_json::Value::String(user) = claims.get_mut(&self.cfg.user_claim)?.take() else {
-            return None;
-        };
-        if user.is_empty() {
-            return None;
-        }
-        Some((user, expires_at))
+        let user = self.cfg.users.get(claims.get("sub")?.as_str()?)?;
+        Some((user.clone(), expires_at))
     }
 }
 
@@ -363,8 +342,7 @@ mod tests {
             issuer: "https://issuer.example".into(),
             audience: "quish".into(),
             jwks_file: idp.jwks_path.clone(),
-            users: None,
-            user_claim: DEFAULT_USER_CLAIM.into(),
+            users: HashMap::from([("abc".into(), "alice".into())]),
             max_token_age_secs: DEFAULT_MAX_TOKEN_AGE_SECS,
         }
     }
@@ -440,7 +418,7 @@ mod tests {
     fn mapped(idp: &TestIdp, users: &[(&str, &str)]) -> OidcConfig {
         let users = users.iter().map(|&(sub, user)| (sub.into(), user.into()));
         OidcConfig {
-            users: Some(users.collect()),
+            users: users.collect(),
             ..cfg_for(idp)
         }
     }
@@ -524,7 +502,7 @@ mod tests {
         let initial = bearer_header(&mint(&idp.signing, None, &claims));
         let mut later = valid_claims();
         later["exp"] = serde_json::json!(now() + 3600);
-        later["preferred_username"] = serde_json::json!("bob");
+        later["sub"] = serde_json::json!("other");
         let replacement = bearer_header(&mint(&idp.signing, None, &later));
         let mut login = conn();
         let Verdict::Challenge { state, .. } = registry.verdict(Some(&initial), &login).await
@@ -773,24 +751,6 @@ mod tests {
         let idp = idp("k1");
         let token = mint(&idp.signing, Some("k1"), &valid_claims());
         std::fs::write(&idp.jwks_path, b"not json at all").unwrap();
-        assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
-    }
-
-    #[tokio::test]
-    async fn missing_user_claim_denies() {
-        let idp = idp("k1");
-        let mut claims = valid_claims();
-        claims.as_object_mut().unwrap().remove("preferred_username");
-        let token = mint(&idp.signing, Some("k1"), &claims);
-        assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
-    }
-
-    #[tokio::test]
-    async fn empty_user_claim_denies() {
-        let idp = idp("k1");
-        let mut claims = valid_claims();
-        claims["preferred_username"] = serde_json::json!("");
-        let token = mint(&idp.signing, Some("k1"), &claims);
         assert_eq!(verdict(cfg_for(&idp), &token).await, Verdict::Deny);
     }
 

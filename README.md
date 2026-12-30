@@ -433,19 +433,18 @@ jwks_file = "/etc/quish/jwks.json"       # static JWKS, re-read every attempt
 "auth0|5f7c8ec7c33c6c004bbafe82" = "alice"
 ```
 
-`[oidc.users]` decides which account a validated token logs in to. Tokens with any
-other `sub` are refused. Several entries may name the same account. The `sub` must
-match exactly; to see yours:
+`[oidc.users]` is required and decides which account a validated token logs in to,
+root included. Tokens with any other `sub` are refused. Several entries may name the
+same account. The `sub` must match exactly; to see yours:
 
 ```sh
 jq -Rr 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | .sub' <<<"$QUISH_OIDC_TOKEN"
 ```
 
-**Always set this table; 0.5.0 will require it.** Without it, the claim named by
-`user_claim` (default `preferred_username`) is the local account name. Many
-identity providers let people change that name, and with it the account they reach.
-`quishd` then warns at startup and refuses every account with UID 0. With the
-table, `user_claim` is ignored and root can log in if you map it.
+**`quishd` does not start with `[oidc]` but without this table.** Earlier versions
+could take the account from a name in the token instead, which many identity providers
+let people change. The setting for that name, `user_claim`, now has no effect; remove
+it, because 0.6.0 will refuse it.
 
 Every failure — bad signature, wrong `iss`/`aud`, expired, stale `iat`, unknown
 user — returns the same generic, constant-time-floored `401` as any other bad
@@ -465,7 +464,7 @@ It cannot meet `require_composite_users` or coexist with `pubkey_totp`.
 **Replay caveat:** an OIDC token is not channel-bound; keep lifetimes short. A
 captured token is replayable until it expires, so mint narrow, short-lived tokens
 and prefer a small `max_token_age_secs`. The account map keeps the rest of an IdP
-tenant out; without it, use `allow_users` (see [Hardening](#hardening)).
+tenant out.
 
 ### Root logins
 

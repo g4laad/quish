@@ -639,6 +639,8 @@ fn check_config_refuses_what_a_start_refuses_privsep() {
     Startup::new("privsep_user = 'nosuchuser'").assert_refused("no such user: nosuchuser");
     Startup::new("privsep_user = 'root'").assert_refused("as root user");
     Startup::new("require_composite_users = ['nosuchuser']").assert_refused("no such user");
+    Startup::new("[oidc]\nissuer = 'i'\naudience = 'a'\njwks_file = '/nonexistent'")
+        .assert_refused("[oidc.users]");
     let key = good.dir.path().join("host.der");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     good.assert_refused("ownership or permissions");
@@ -683,12 +685,14 @@ mod oidc;
 
 #[test]
 #[ignore]
-fn oidc_reaches_root_only_through_the_map_privsep() {
-    let whoami = |map: &str, name: &str| {
+fn oidc_accounts_come_only_from_the_map_privsep() {
+    // The name in the token never matters, not even `root`.
+    let whoami = |account: &str, name: &str| {
+        let map = &format!("[oidc.users]\n'idp|1' = '{account}'");
         let (config, signing) = oidc::oidc_setup_with(map);
         let server = PrivsepServer::start_with_args(&["--config", config.to_str().unwrap()]);
         let output = Command::new(quish_client())
-            .args([&format!("{name}@{}", server.addr), "id -un"])
+            .args([&format!("{account}@{}", server.addr), "id -un"])
             .env("HOME", server.client_home())
             .env("QUISH_OIDC_TOKEN", oidc::token_for(&signing, "idp|1", name))
             .output()
@@ -696,9 +700,8 @@ fn oidc_reaches_root_only_through_the_map_privsep() {
         String::from_utf8(output.stdout).unwrap()
     };
     let user = test_user();
-    assert_eq!(whoami("", &user), format!("{user}\n"));
-    assert_eq!(whoami("", "root"), "");
-    assert_eq!(whoami("[oidc.users]\n'idp|1' = 'root'", "root"), "root\n");
+    assert_eq!(whoami(&user, "root"), format!("{user}\n"));
+    assert_eq!(whoami("root", &user), "root\n");
 }
 
 #[tokio::test]
