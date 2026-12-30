@@ -385,22 +385,28 @@ async fn jump_survives_a_change_of_the_client_address() {
     network::roam_with(net.bastion.addr, "anything", setup).await;
 }
 
+/// Each gets a service of its own: a full one drops packets of others, too.
+fn udp_echo() -> u16 {
+    let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok((len, peer)) = echo.recv_from(&mut buf) {
+            let _ = echo.send_to(&buf[..len], peer);
+        }
+    });
+    port
+}
+
 /// The helper trusts nothing that the client sends, and one channel cannot harm others.
 #[tokio::test]
 #[ignore]
 async fn hostile_jump_input_ends_only_that_channel() {
     lifecycle::bounded(async {
         let net = Net::new("['*']", &[], &[]);
-        let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = echo.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let mut buf = [0; 4096];
-            while let Ok((len, peer)) = echo.recv_from(&mut buf) {
-                let _ = echo.send_to(&buf[..len], peer);
-            }
-        });
+        let [flooded, port] = [udp_echo(), udp_echo()];
         let mut client = net.bastion.lifecycle_client().await;
-        let open = || ChannelOpen::Jump {
+        let open = |port| ChannelOpen::Jump {
             host: "127.0.0.1".into(),
             port,
         };
@@ -410,13 +416,13 @@ async fn hostile_jump_input_ends_only_that_channel() {
         let mut unknown = Vec::new();
         push_packet(&mut unknown, 1, b"x");
         for bytes in [unknown, vec![0, 0xff, 0xff]] {
-            let mut stream = client.open(open()).await;
+            let mut stream = client.open(open(port)).await;
             stream.send_data(frame(bytes)).await.unwrap();
             lifecycle::expect_exit(stream, &[1], 1).await;
         }
 
         // Without reading, the client gets no more than the buffers on the way hold.
-        let mut flood = client.open(open()).await;
+        let mut flood = client.open(open(flooded)).await;
         let mut packets = Vec::new();
         while packets.len() < 40_000 {
             push_packet(&mut packets, 0, &[7; 1200]);
@@ -425,34 +431,46 @@ async fn hostile_jump_input_ends_only_that_channel() {
         for _ in 0..500 {
             flood.send_data(packets.clone()).await.unwrap();
         }
-        client.sibling().await;
-
-        let mut stream = client.open(open()).await;
-        let mut packet = Vec::new();
-        push_packet(&mut packet, 0, b"hello");
-        stream.send_data(frame(packet)).await.unwrap();
-        let mut decoder = quish_proto::FrameDecoder::default();
-        let mut received = Vec::new();
-        while received.len() < 1 + 3 + 5 {
-            decoder.feed(stream.recv_data().await.unwrap().unwrap());
-            while let Some(body) = decoder.next_frame().unwrap() {
-                let ChannelMessage::Data(data) = quish_proto::decode(&body).unwrap() else {
-                    panic!("jump ended");
-                };
-                received.extend(data);
+        // It goes on while others work.
+        let flooding = async {
+            loop {
+                flood.send_data(packets.clone()).await.unwrap();
             }
+        };
+        let others = async {
+            client.sibling().await;
+
+            let mut stream = client.open(open(port)).await;
+            let mut packet = Vec::new();
+            push_packet(&mut packet, 0, b"hello");
+            stream.send_data(frame(packet)).await.unwrap();
+            let mut decoder = quish_proto::FrameDecoder::default();
+            let mut received = Vec::new();
+            while received.len() < 1 + 3 + 5 {
+                decoder.feed(stream.recv_data().await.unwrap().unwrap());
+                while let Some(body) = decoder.next_frame().unwrap() {
+                    let ChannelMessage::Data(data) = quish_proto::decode(&body).unwrap() else {
+                        panic!("jump ended");
+                    };
+                    received.extend(data);
+                }
+            }
+            let mut decoder = PacketDecoder::default();
+            decoder.feed(&received[1..]);
+            let (address, payload) = decoder.next_packet().unwrap().unwrap();
+            assert_eq!((address, &payload[..]), (0, &b"hello"[..]));
+            stream.finish().unwrap();
+            lifecycle::expect_exit(stream, b"", 0).await;
+        };
+        tokio::select! {
+            never = flooding => never,
+            () = others => {}
         }
-        let mut decoder = PacketDecoder::default();
-        decoder.feed(&received[1..]);
-        let (address, payload) = decoder.next_packet().unwrap().unwrap();
-        assert_eq!((address, &payload[..]), (0, &b"hello"[..]));
-        stream.finish().unwrap();
-        lifecycle::expect_exit(stream, b"", 0).await;
 
         // Refused by the settings, without a helper.
         let net = Net::new("[]", &[], &[]);
         let mut client = net.bastion.lifecycle_client().await;
-        let stream = client.open(open()).await;
+        let stream = client.open(open(port)).await;
         lifecycle::expect_exit(stream, b"", JumpError::NotAllowed as i32).await;
     })
     .await;
