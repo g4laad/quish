@@ -795,6 +795,58 @@ fn starter_death_aborts_unpublished_login() {
     use std::os::unix::fs::FileTypeExt;
 }
 
+/// Whoever gets the token can reuse it, so a key given with `-i` must keep it at
+/// home, for direct and shared logins and for copies.
+#[test]
+#[ignore]
+fn identity_flag_beats_the_oidc_token() {
+    let home = private_home();
+    let home = home.path();
+    let dir = home.join(".config/quish");
+    let good = keygen(home, &["-t", "ed25519"]);
+    std::fs::write(dir.join("authorized_keys"), good + "\n").unwrap();
+    keygen(home, &["-t", "p384"]);
+    let [good, bad] = ["id_ed25519", "id_ecdsa_p384"].map(|key| dir.join(key));
+    let (cfg, signing) = oidc_setup();
+    let server = DevServer::start_full("testuser", &["--config", cfg.to_str().unwrap()], home);
+    server.seed_pin(home);
+    let token = token_for(&signing, "idp|1", "testuser");
+    let target = format!("testuser@{}", server.addr);
+    let run = |token: &str, args: &[&str]| {
+        client(home)
+            .env("QUISH_OIDC_TOKEN", token)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let [good, bad] = [&good, &bad].map(|key| key.to_str().unwrap());
+    let port = server.addr.port().to_string();
+    let copied = format!("testuser@127.0.0.1:{}/copied", home.display());
+    let copy = |key| ["cp", "-i", key, "-P", &port, cfg.to_str().unwrap(), &copied];
+
+    assert!(run("not.a.token", &["-i", good, &target, "true"]));
+    assert!(run("not.a.token", &copy(good)));
+    // A valid token must not rescue a refused key.
+    assert!(!run(&token, &["-i", bad, &target, "true"]));
+    assert!(!run(&token, &copy(bad)));
+
+    let config = format!("[defaults]\nidentity = '{bad}'\n");
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+    assert!(run(&token, &[&target, "true"]));
+
+    let shared = ["--control-master", "auto", "--control-persist", "30s"];
+    assert!(run(
+        &token,
+        &[&shared[..], &["-i", good, &target, "true"]].concat()
+    ));
+    assert!(run(&token, &["control", "check", "-i", good, &target]));
+    let reuse = ["--control-master", "require", "-i", good, &target, "true"];
+    assert!(run(&token, &reuse));
+    assert!(run(&token, &["control", "exit", "-i", good, &target]));
+}
+
 #[test]
 #[ignore]
 fn oidc_requires_profile_and_matching_authenticated_account() {

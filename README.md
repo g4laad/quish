@@ -215,8 +215,8 @@ work — the worker binds while still root, then drops privileges.
   group or other write access. Otherwise its keys are ignored and the server logs
   a warning. If needed, run
   `chmod go-w ~ ~/.config ~/.config/quish ~/.config/quish/authorized_keys`.
-  Keep the old login open and the old key authorized. Unset `QUISH_OIDC_TOKEN`
-  and verify `quish -i ~/.config/quish/id_mldsa44_ed25519 user@host` in a fresh
+  Keep the old login open and the old key authorized. Verify
+  `quish -i ~/.config/quish/id_mldsa44_ed25519 user@host` in a fresh
   connection. Verify independent recovery access, remove separately authorized
   classical keys and set `require_composite_users = ["user"]` in server TOML
   (or repeat `--require-composite-user USER`). Restart and test again. The
@@ -389,6 +389,10 @@ key logins):
 QUISH_OIDC_TOKEN="$(get-my-id-token)" quish user@host 'echo hi'
 ```
 
+The token goes to every server you connect to while the variable is set, unless you
+name a key with `-i`: the flag wins over the token, the token over an `identity` in
+the configuration, and that over a password. A refused login never tries the next one.
+
 The server validates the token against an operator-provisioned **static JWKS
 file** — there is deliberately no network I/O; the monitor never fetches keys or
 reaches an IdP. Configure it with an `[oidc]` table (config-file only this slice;
@@ -502,8 +506,7 @@ timeout (`0` by default, or seconds/minutes/hours such as `30s`, `10m`, `1h`,
 maximum `24h`). Sharing needs a private mode-0700 `$XDG_RUNTIME_DIR`.
 
 **Any process with your local UID can use a live login.** Leave sharing off
-for sensitive accounts or shared UIDs. A nonempty `QUISH_OIDC_TOKEN` wins
-over an identity, which wins over password authentication. Set a distinct
+for sensitive accounts or shared UIDs. With `QUISH_OIDC_TOKEN`, set a distinct
 non-secret `oidc_profile` (`--oidc-profile`) per OIDC account; without one,
 `auto` connects directly and `require` fails. A shared login must match the
 requested remote user. Reuse checks the current host trust and selected public

@@ -14,10 +14,7 @@ mod prompt;
 mod signals;
 mod terminal;
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -45,7 +42,8 @@ struct ConnectArgs {
     #[command(flatten)]
     mux: mux::Options,
 
-    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Without a configured key,
+    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Wins over an OIDC token in
+    /// `QUISH_OIDC_TOKEN`, which wins over a configured identity. Without any of these,
     /// password auth is used (prompted, or read from `QUISH_PASSWORD`).
     #[arg(short, long)]
     identity: Option<std::path::PathBuf>,
@@ -213,13 +211,9 @@ pub(crate) struct Resolved {
 }
 
 impl Resolved {
-    /// The `-i` flag, or else the configured identity.
-    pub(crate) fn identity(&self, flag: Option<&Path>) -> Result<Option<PathBuf>> {
-        match (flag, &self.configured_identity) {
-            (Some(flag), _) => Ok(Some(flag.to_owned())),
-            (None, Some(configured)) => config::expand_tilde(configured).map(Some),
-            (None, None) => Ok(None),
-        }
+    /// What to log in with, given the `-i` flag.
+    pub(crate) fn source(&self, flag: Option<&Path>) -> Result<mux::Source> {
+        mux::Source::select(flag, self.configured_identity.as_deref())
     }
 }
 
@@ -510,7 +504,7 @@ fn cli() -> Result<()> {
     let raw = parse_target(&target_str)?;
     let options = args.connect.mux.resolve(&raw.host, &cfg);
     let resolved = resolve_target(raw, &cfg)?;
-    let identity = resolved.identity(args.connect.identity.as_deref())?;
+    let source = resolved.source(args.connect.identity.as_deref())?;
 
     // CLI `-L`/`-R` append to the block's lists (both apply; ssh semantics).
     let mut local_forward = resolved.local_forward;
@@ -522,7 +516,7 @@ fn cli() -> Result<()> {
     let code = block_on(
         run(
             resolved.target,
-            identity,
+            source,
             options,
             args.connect.command,
             args.connect.no_command,
@@ -539,7 +533,7 @@ fn cli() -> Result<()> {
 
 async fn run(
     target: Target,
-    identity: Option<std::path::PathBuf>,
+    source: mux::Source,
     options: mux::Options,
     command: Vec<String>,
     no_command: bool,
@@ -554,7 +548,7 @@ async fn run(
         "-N needs a forward: pass -L or -R, or configure one for this host"
     );
 
-    mux::run(&target, identity.as_deref(), options, async |conn| {
+    mux::run(&target, &source, options, async |conn| {
         if no_command {
             return forward::run(conn, forwards).await;
         }
@@ -794,25 +788,30 @@ mod tests {
     }
 
     #[test]
-    fn identity_chain_flag_then_block_then_defaults() {
+    fn identity_of_the_block_beats_the_defaults() {
         let mut cfg = config::ClientConfig::default();
         cfg.defaults.identity = Some("~/id_default".into());
         let mut b = empty_block("h");
         b.identity = Some("~/id_block".into());
         cfg.hosts.insert("prod".into(), b);
-        // Block identity beats [defaults].
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let r = resolve_target(parse_target("prod").unwrap(), &cfg).unwrap();
-        assert_eq!(r.identity(None).unwrap(), Some(home.join("id_block")));
+        assert_eq!(r.configured_identity.as_deref(), Some("~/id_block"));
         // With no block identity, [defaults] is used.
         let mut cfg2 = config::ClientConfig::default();
         cfg2.defaults.identity = Some("~/id_default".into());
         cfg2.hosts.insert("prod".into(), empty_block("h"));
         let r2 = resolve_target(parse_target("prod").unwrap(), &cfg2).unwrap();
-        assert_eq!(r2.identity(None).unwrap(), Some(home.join("id_default")));
-        // The `-i` flag wins over both.
-        let flag = Path::new("/flag/id");
-        assert_eq!(r.identity(Some(flag)).unwrap().as_deref(), Some(flag));
+        assert_eq!(r2.configured_identity.as_deref(), Some("~/id_default"));
+        // Only a source that is used needs expanding.
+        let mux::Source::Key(path) =
+            mux::Source::choose(None, None, r2.configured_identity.as_deref()).unwrap()
+        else {
+            panic!("configured identity ignored");
+        };
+        assert_eq!(
+            path,
+            Path::new(&std::env::var_os("HOME").unwrap()).join("id_default")
+        );
     }
 
     #[test]

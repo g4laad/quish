@@ -43,9 +43,8 @@ impl Selector {
         let cfg = crate::config::load()?;
         let options = Options::default().resolve(&raw.host, &cfg);
         let resolved = crate::resolve_target(raw, &cfg)?;
-        let identity = resolved.identity(self.identity.as_deref())?;
-        let method = Method::select(
-            identity.as_deref(),
+        let method = Method::new(
+            &resolved.source(self.identity.as_deref())?,
             self.oidc_profile.clone().or(options.oidc_profile),
         )?;
         Ok(Some(method.id(&resolved.target)?))

@@ -40,7 +40,8 @@ pub(crate) struct CpArgs {
     /// Destination: a local path, or `[user@]host:path` (remote).
     /// A trailing '/' means "into that directory".
     pub(crate) dst: OsString,
-    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key (else password auth).
+    /// OpenSSH composite, ECDSA P-384 or Ed25519 private key. Wins over
+    /// `QUISH_OIDC_TOKEN`, which wins over a configured identity.
     #[arg(short, long)]
     pub(crate) identity: Option<std::path::PathBuf>,
     /// Server UDP port. [default: host block `port`, else 4433]
@@ -200,8 +201,8 @@ fn wire_path(path: &Path) -> Result<&str> {
 }
 
 /// Resolve a cp remote spec (`user`/`host` + `--port`) through the config
-/// aliases (the same merge matrix as the connect path), and compute the
-/// identity chain (`-i` flag → block identity → `[defaults]` identity → none).
+/// aliases (the same merge matrix as the connect path), and choose what to log
+/// in with (see [`mux::Source`]).
 /// `--port` is `Option<u16>` so a missing flag lets a host block's `port` win,
 /// with 4433 as the final fallback. `--connect-path` is `Option<String>` for the
 /// same reason: a missing flag lets a host block's `path` win, with `/quish` as
@@ -211,7 +212,7 @@ fn resolve_cp_target(
     host: String,
     args: &CpArgs,
     cfg: &crate::config::ClientConfig,
-) -> Result<(crate::Target, Option<std::path::PathBuf>)> {
+) -> Result<(crate::Target, mux::Source)> {
     let raw = crate::RawTarget {
         user,
         host,
@@ -219,8 +220,8 @@ fn resolve_cp_target(
         path: args.connect_path.clone(),
     };
     let resolved = crate::resolve_target(raw, cfg)?;
-    let identity = resolved.identity(args.identity.as_deref())?;
-    Ok((resolved.target, identity))
+    let source = resolved.source(args.identity.as_deref())?;
+    Ok((resolved.target, source))
 }
 
 /// Entry point from `main()`. Parses both specs, enforces exactly-one-remote
@@ -262,7 +263,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             CpSpec::Local(local),
         ) => {
             let options = args.mux.resolve(&host, &cfg);
-            let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
+            let (target, source) = resolve_cp_target(user, host, &args, &cfg)?;
             let (remote, final_path, is_tree) = spawn_blocking(move || -> Result<_> {
                 let remote = if remote.is_empty() {
                     ".".into()
@@ -281,7 +282,7 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
                 Ok((remote, final_path, is_tree))
             })
             .await??;
-            mux::run(&target, identity.as_deref(), options, async |conn| {
+            mux::run(&target, &source, options, async |conn| {
                 interruptible(async {
                     if !is_tree {
                         let code =
@@ -322,8 +323,8 @@ async fn copy(args: CpArgs, progress: &mut Progress) -> Result<i32> {
             })
             .await??;
             let options = args.mux.resolve(&host, &cfg);
-            let (target, identity) = resolve_cp_target(user, host, &args, &cfg)?;
-            mux::run(&target, identity.as_deref(), options, async |conn| {
+            let (target, source) = resolve_cp_target(user, host, &args, &cfg)?;
+            mux::run(&target, &source, options, async |conn| {
                 if meta.is_dir() {
                     let root_mode = meta.permissions().mode() & 0o777;
                     progress.start_tree();

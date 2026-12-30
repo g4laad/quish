@@ -1,6 +1,6 @@
 //! The inherited socket is the only prompt route. It becomes the starter's
 //! lease after login; the public listener never accepts bootstrap messages.
-use super::{Credentials, Driver, Method, Runtime, STARTUP, Target, service, wire};
+use super::{Credentials, Driver, Method, Runtime, STARTUP, Source, Target, service, wire};
 use anyhow::{Context, Result, bail, ensure};
 use close_fds::CloseFdsBuilder;
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,7 @@ pub(super) async fn start(
     lock: File,
     target: &Target,
     method: &Method,
-    identity: Option<&std::path::Path>,
+    source: &Source,
     persist: Duration,
 ) -> Result<UnixStream> {
     let (parent, child) = Socket::pair()?;
@@ -89,12 +89,7 @@ pub(super) async fn start(
                 let accepted = crate::prompt::accept_host(&host, &fp).await;
                 Zeroizing::new(vec![u8::from(accepted)])
             }
-            Prompt::Secret => {
-                Credentials::Foreground(identity)
-                    .read(&target.user)
-                    .await?
-                    .1
-            }
+            Prompt::Secret => Credentials::Foreground(source).read(&target.user).await?.1,
             Prompt::Challenge(prompt) => {
                 Zeroizing::new(crate::connection::read_prompt(&prompt).await?.into_bytes())
             }

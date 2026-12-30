@@ -19,7 +19,11 @@ pub(crate) use control::Control;
 use quish_client::{Admission, Channel, Connection};
 use runtime::Runtime;
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::Path, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -123,18 +127,38 @@ impl Options {
     }
 }
 
-enum Source<'a> {
+/// What to log in with. Chosen once, before connecting. A refused login never
+/// falls back to another source.
+pub(crate) enum Source {
     Oidc(Zeroizing<Vec<u8>>),
-    Key(&'a Path),
+    Key(PathBuf),
     Password,
 }
 
-impl<'a> Source<'a> {
-    fn select(identity: Option<&'a Path>) -> Self {
-        match std::env::var("QUISH_OIDC_TOKEN") {
-            Ok(token) if !token.is_empty() => Self::Oidc(Zeroizing::new(token.into_bytes())),
-            _ => identity.map_or(Self::Password, Self::Key),
+impl Source {
+    /// `configured` is the identity from the config file, if any.
+    pub(crate) fn select(flag: Option<&Path>, configured: Option<&str>) -> Result<Self> {
+        let token = std::env::var("QUISH_OIDC_TOKEN").ok().map(Zeroizing::new);
+        Self::choose(flag, token, configured)
+    }
+
+    /// Anyone who receives the token can reuse it, so a key named for this very
+    /// invocation must keep the token from being sent.
+    pub(crate) fn choose(
+        flag: Option<&Path>,
+        token: Option<Zeroizing<String>>,
+        configured: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(key) = flag {
+            return Ok(Self::Key(key.to_owned()));
         }
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            return Ok(Self::Oidc(Zeroizing::new(token.as_bytes().to_vec())));
+        }
+        Ok(match configured {
+            Some(key) => Self::Key(crate::config::expand_tilde(key)?),
+            None => Self::Password,
+        })
     }
 }
 
@@ -145,8 +169,8 @@ pub(crate) enum Method {
     Oidc(String),
 }
 impl Method {
-    fn select(identity: Option<&Path>, profile: Option<String>) -> Result<Self> {
-        match Source::select(identity) {
+    fn new(source: &Source, profile: Option<String>) -> Result<Self> {
+        match source {
             Source::Oidc(_) => Ok(Self::Oidc(profile.unwrap_or_default())),
             Source::Key(path) => Ok(Self::Key(quish_auth::pubkey::identity_fingerprint(
                 &Zeroizing::new(std::fs::read(path).context("reading identity")?),
@@ -184,7 +208,7 @@ impl Method {
 }
 
 pub(crate) enum Credentials<'a> {
-    Foreground(Option<&'a Path>),
+    Foreground(&'a Source),
     Bootstrap(&'a Method),
 }
 
@@ -212,8 +236,8 @@ impl Credentials<'_> {
                 };
                 Ok((kind, secret))
             }
-            Self::Foreground(identity) => match Source::select(*identity) {
-                Source::Oidc(token) => Ok((Kind::Oidc, token)),
+            Self::Foreground(source) => match source {
+                Source::Oidc(token) => Ok((Kind::Oidc, token.clone())),
                 Source::Key(path) => Ok((
                     Kind::Key,
                     Zeroizing::new(std::fs::read(path).context("reading identity")?),
@@ -263,16 +287,16 @@ impl Connection for Session<'_> {
 
 pub(crate) async fn run(
     target: &Target,
-    identity: Option<&Path>,
+    source: &Source,
     options: Options,
     operation: impl AsyncFnOnce(&Session<'_>) -> Result<i32>,
 ) -> Result<i32> {
     let mode = options.control_master.unwrap_or_default();
     let method = (mode != Mode::No)
-        .then(|| Method::select(identity, options.oidc_profile))
+        .then(|| Method::new(source, options.oidc_profile))
         .transpose()?;
     let Some(method) = method.filter(|m| mode == Mode::Require || m.shareable()) else {
-        let login = Driver::connect(target, Credentials::Foreground(identity));
+        let login = Driver::connect(target, Credentials::Foreground(source));
         let (driver, _) = interruptible(login).await?;
         return driver
             .run(async |direct| operation(&Session::Direct(direct)).await)
@@ -288,7 +312,7 @@ pub(crate) async fn run(
                 Election::Running(lease) => (lease, false),
                 Election::Won(lock) => {
                     runtime::begin_election(&lock)?;
-                    let lease = bootstrap::start(lock, target, &method, identity, persist).await?;
+                    let lease = bootstrap::start(lock, target, &method, source, persist).await?;
                     (lease, true)
                 }
             };
@@ -559,6 +583,29 @@ mod tests {
             "18446744073709551615h",
         ] {
             assert!(invalid.parse::<Persist>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn identity_flag_beats_the_token_which_beats_a_configured_identity() {
+        let flag = Some(Path::new("flag"));
+        for (flag, token, configured, expected) in [
+            (flag, Some("t.o.k"), Some("configured"), "key flag"),
+            (flag, None, None, "key flag"),
+            (None, Some("t.o.k"), Some("configured"), "token t.o.k"),
+            (None, Some("t.o.k"), None, "token t.o.k"),
+            (None, Some(""), Some("configured"), "key configured"),
+            (None, None, Some("configured"), "key configured"),
+            (None, Some(""), None, "password"),
+            (None, None, None, "password"),
+        ] {
+            let token = token.map(|token| Zeroizing::new(token.to_owned()));
+            let chosen = match Source::choose(flag, token, configured).unwrap() {
+                Source::Oidc(token) => format!("token {}", str::from_utf8(&token).unwrap()),
+                Source::Key(path) => format!("key {}", path.display()),
+                Source::Password => "password".into(),
+            };
+            assert_eq!(chosen, expected);
         }
     }
 
