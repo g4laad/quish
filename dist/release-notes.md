@@ -1,3 +1,20 @@
+## Changes since 0.4.1
+
+This version works with 0.3.0 to 0.4.1, so clients and servers can be upgraded in any order. Upgrading the Debian package does not restart `quishd`: run `systemctl restart quishd` to get the server's fixes, which ends every session.
+
+Check these before upgrading:
+
+- **OIDC: say who may log in as whom.** Until now the server trusted the user name from the identity provider, which people can often change themselves. Add an `[oidc.users]` table that maps each token's `sub` to a local account. **0.5.0 will not start with `[oidc]` but without this table**, which would block key and password logins too. Until then, `quishd` warns at startup. See **Client auth → OIDC bearer** in the README. Version 0.4.1 refuses to start with the table, so remove it before going back.
+- **OIDC: root needs an entry in that table.** Without it, tokens no longer log in to any account with UID 0.
+- **Client: forwards in services and cron jobs need `-N`.** `quish -L … host` without `-N` stayed open there only because its shell hung. It now ends as soon as its input does.
+- **Client: `-i` now wins over `QUISH_OIDC_TOKEN`.** The token was sent even if you named a key, and whoever receives it can reuse it. Remove `-i` from scripts that should use the token. The token still wins over an `identity` in the configuration.
+
+Other fixes:
+
+- **Client: `echo uptime | quish host` runs the input and ends.** It used to hang. A shell whose input is not a terminal no longer gets one, so there is no prompt or echo. Accounts with `rbash` must pass the command as an argument instead.
+- **A stalled LDAP or SSSD server no longer blocks everyone.** Looking up one account could stop all logins, signals and exits. A lookup now fails after 10 seconds, and only for the account concerned. It no longer keeps `quishd` from stopping either.
+- **The README no longer suggests that certificates from public CAs work.** They need an intermediate certificate, which `quishd` cannot send yet. Pin the certificate instead.
+
 ## Changes since 0.4.0
 
 This version works with 0.3.0 to 0.4.0, so clients and servers can be upgraded in any order.
